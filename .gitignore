@@ -1,0 +1,5 @@
+.DS_Store
+node_modules/
+# Written by Herdr's runtime next to each mod
+*.d.ts
+jsconfig.json

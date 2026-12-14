@@ -1,0 +1,24 @@
+name: Bug report
+description: Something doesn't work
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the steps to make it happen again.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Herdr and Claude Code versions, and operating system
+      placeholder: Herdr 0.1.21, Claude Code 2.1.346, macOS 26
+    validations:
+      required: true
+  - type: textarea
+    id: errors
+    attributes:
+      label: Errors
+      description: The "errors" part of `herdr-app status`, or the installer's output. Remove private paths, names and tasks first. Never attach Claude Code transcripts.
+      render: text
