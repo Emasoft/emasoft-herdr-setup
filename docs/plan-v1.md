@@ -86,6 +86,7 @@ Every 2 seconds, while the panel is visible, the mod runs one read-only shell sc
 | `mods/subagents/script.js` | The shell script, as text |
 | `mods/subagents/model.js` | Builds the tree, statuses, folding and usage totals. No Herdr imports |
 | `mods/subagents/place.js` | Positions boxes and lines for a given width. No Herdr imports |
+| `mods/subagents/labels.js` | Writes names, times and token counts. No Herdr imports |
 | `mods/subagents/chart.js` | Draws boxes, lines and the details strip |
 | `mods/subagents/usage.js` | Draws the usage bars |
 | `scripts/install.mjs` | Copies the mod and adds the shortcut |
@@ -149,16 +150,16 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 
 ### 5. Chart panel [5]
 
-- [ ] Draws boxes, initials, lines and statuses with the user's theme colors, light and dark.
+- [x] Draws boxes, initials, lines and statuses with the user's theme colors, light and dark.
 - [ ] Clicking a box shows its details. Clicking the "done" box opens it.
 - [ ] Scrolls when it doesn't fit.
-- [ ] Clear messages for: no Claude in this tab, no subagents yet, remote terminal, and unreadable session.
-- [ ] Keeps the last session on screen when the panel itself has focus.
+- [x] Clear messages for: no Claude in this tab, no subagents yet, remote terminal, and unreadable session.
+- [x] Keeps the last session on screen when the panel itself has focus.
 
 ### 6. Model usage panel [2]
 
-- [ ] One bar per model below the chart, split by agent, with totals.
-- [ ] A model it doesn't know appears under its own name.
+- [x] One bar per model below the chart, split by agent, with totals.
+- [x] A model it doesn't know appears under its own name.
 
 ### 7. Open, install and document [2]
 
