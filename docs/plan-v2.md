@@ -139,13 +139,13 @@ Points are in brackets. Total: 23.
 
 ### 4. The plugin [3]
 
-- [ ] First, a real install from a local copy of this repo, with your OK, to confirm its data folder, that it can write there without a permission prompt, and whether uninstalling deletes it.
-- [ ] Saves a reading after each reply, in one atomic step. Claude Code doesn't wait for it, and a failed save is ignored.
-- [ ] Reloading plugins in a session that has been idle doesn't replace a newer reading from another one.
-- [ ] The newest reading wins when several sessions are open.
-- [ ] Saves only if its data folder still exists, so a session left open can't bring the file back after an uninstall.
-- [ ] States the minimum Claude Code version, in the plugin and the README: 2.1.333, or newer if the real install shows it.
-- [ ] `claude plugin test` and `claude plugin validate` pass. They run on your Mac, because CI doesn't have Claude Code.
+- [ ] First, a real install from a local copy of this repo, with your OK, to confirm its data folder, that it can write there without a permission prompt, and whether uninstalling deletes it. Waits for your OK. Tried so far in a separate configuration folder, without an account: the file is `plugins/data/bc-plan-limits-bc-herdr-subagents/plan-limits.json` inside Claude Code's folder, nothing asked for permission, updating keeps it and uninstalling deletes it.
+- [ ] Saves a reading after each reply, in one atomic step. Claude Code doesn't wait for it, and a failed save is ignored. Works in a real session with made-up numbers. Left: the account's own numbers.
+- [x] Reloading plugins in a session that has been idle doesn't replace a newer reading from another one.
+- [x] The newest reading wins when several sessions are open.
+- [x] Saves only if its data folder still exists, so a session left open can't bring the file back after an uninstall.
+- [x] States the minimum Claude Code version, in the plugin and the README: 2.1.333, or newer if the real install shows it. 2.1.332 refuses to install it and 2.1.334 runs it. From a local folder, Claude Code only warns.
+- [x] `claude plugin test` and `claude plugin validate` pass. They run on your Mac, because CI doesn't have Claude Code.
 
 ### 5. Plan limits section [3]
 
