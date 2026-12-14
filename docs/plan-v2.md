@@ -30,6 +30,7 @@ Measured on 2026-12-14 on one Mac with a Max plan.
 | The agent's latest folder is often outside any repo | 14 of 24 subagents in this project |
 | Nothing fresh on disk has the plan limits | The only copy is written by `/usage`, and it was 9 days old |
 | A plugin can save them | A prototype did, with the same numbers as the status line after each of 3 turns, no permission prompt and no extra request |
+| The limits are up to date when a turn ends | In 4 turns of 2 probes, Claude Code's own figures (`$.session.usage()`) already had those of the reply. Asking took 0 to 14 ms and sent no request |
 | Several sessions can write the same file | 6,000 saves from 2 sessions: none failed and none was ever half-written |
 
 Not known yet: what a reading looks like when a window resets or reaches 100%, with an API key, or on a Team or Enterprise account. A real install of the plugin is also untested.
@@ -55,7 +56,7 @@ Claude Code ──► plugin bc-plan-limits ──► plan-limits.json ──►
 8. **The box describes the last reply:** model, effort and context all come from it, so they always belong together. In v1 the model was the one with the most output. Usage totals don't change.
 9. **What isn't known is left out.** No effort, no branch, or no context right after a compaction: that part of the line disappears. Before the first reply, the line says "waiting for first reply".
 10. **The plugin's file holds only** a format version, the time of the reading, and each window's percentage and reset time. No account, email, folders or session names.
-11. **An old reading is never shown as current.** The plugin saves one only after a reply in its own session. The figures it finds when it loads may be hours old, so it never saves them. The section shows the age, and hides a percentage once its window has reset.
+11. **An old reading is never shown as current.** The plugin saves one only after a reply in its own session, with the time and the figures of that moment, however long saving takes. The figures it finds when it loads may be hours old, so it never saves them. Nor does it save a reading dated in the future, after the clock goes back. The section shows the age, and hides a percentage once its window has reset.
 12. **Plan limits and settings work without a session.** Messages such as "No Claude Code session in this tab" move inside the Agents section. The mod reads the limits file with Herdr's own file function, not through the collector.
 13. **Section settings live in Herdr's shared state,** under one key. Herdr's `localStorage` would give each tab its own settings. Unknown sections are ignored and new ones are added at the end, so updates don't break saved settings. By default all three are on, in this order: Agents, Plan limits, Model usage.
 
@@ -180,6 +181,7 @@ All work happens on a local branch. Nothing is pushed, and nothing is installed 
 |---|---|
 | Claude Code changes its plugin API or files | Both readers check a format version or shape, and say when they can't read |
 | The limits look frozen during a long turn | The section shows the reading's age |
+| A turn refused at the limit ends as an error | Known limit: the plugin doesn't save after a failed turn, because Claude Code doesn't say whether its figures are from the refusal or from an earlier reply. So the panel may stay just under 100% until the next reply, or until the window resets |
 | Two Claude accounts on one Mac | Known limit: the latest reading wins. Told in the README |
 | An agent works in a repo other than its folder | Known limit: it shows its folder's branch, or none |
 | macOS asks for permission to read a repo's folder | Accepted: once per folder, such as Desktop or Downloads. Explained in the README. If denied, there is no branch |

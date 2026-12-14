@@ -44,7 +44,6 @@ async function save($: EngineInterface, folder: string, reading: Reading) {
 
 export const register: Register = (on) => {
   let folder: string | undefined;
-  let repliedAt: number | null = null;
 
   // One job at a time, in order. A failed one is dropped: the next reply brings new numbers.
   let last: Promise<unknown> = Promise.resolve();
@@ -62,19 +61,21 @@ export const register: Register = (on) => {
   // Only a turn that ends with an answer has just heard from Claude. One that fails or is interrupted may have waited for
   // hours since its last reply.
   on("turn.complete", ($, e, next) => {
-    if (!e.agentId && e.reason === "answer") later(async () => { repliedAt = await $.clock.now(); });
-    return next(e);
-  });
-
-  on("session.measure", ($, e, next) => {
-    later(async () => {
-      // Before the first reply, the numbers may be hours old.
-      if (repliedAt === null || !folder || !(await $.fs.exists(folder))) return; // Writing would create the folder again.
-      const reading = { v: FORMAT, readAt: repliedAt, fiveHour: windowOf(e.rateLimits, "five_hour"), sevenDay: windowOf(e.rateLimits, "seven_day") };
-      if (!reading.fiveHour && !reading.sevenDay) return;
-      const saved = await savedIn($, folder, await $.clock.now());
-      if (!saved || saved.readAt < repliedAt) await save($, folder, reading);
-    });
+    if (!e.agentId && e.reason === "answer") {
+      // Asked now, because the queue may be slow. These are the figures of the last response, and asking sends no request.
+      const asked = Promise.all([$.clock.now(), $.session.usage()]);
+      asked.catch(() => undefined); // The job may get to it much later, and nothing else would handle a failure.
+      later(async () => {
+        const [readAt, { rateLimits }] = await asked;
+        if (!folder || !(await $.fs.exists(folder))) return; // Writing would create the folder again.
+        const reading = { v: FORMAT, readAt, fiveHour: windowOf(rateLimits, "five_hour"), sevenDay: windowOf(rateLimits, "seven_day") };
+        if (!reading.fiveHour && !reading.sevenDay) return;
+        const now = await $.clock.now();
+        if (readAt > now) return; // The clock went back since, so it would look newer than the next ones.
+        const saved = await savedIn($, folder, now);
+        if (!saved || saved.readAt < readAt) await save($, folder, reading);
+      });
+    }
     return next(e);
   });
 };
