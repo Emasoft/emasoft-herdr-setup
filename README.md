@@ -38,7 +38,7 @@ Once `keys.json` has been edited, Herdr no longer adds new default shortcuts to 
 Press `Cmd+Shift+A`, or choose "Show subagents" in the command palette. The panel opens beside the terminal and the keyboard stays where it was. Do the same again to close it. Each tab has at most one panel.
 
 - Click a box for its caller, model, tokens and current tool.
-- Each caller shows its working agents and the 3 that finished last. Older ones go into a "✓ 12 done" box: click it to open it, and **Fold done** at the top to close it.
+- Each caller shows its working agents, plus up to 3 that finished in the last 5 minutes. The rest go into a "✓ 12 done" box: click it to open it, and **Fold done** at the top to close it.
 - The color of the circle is the model. The bars show output tokens per model, split by agent.
 - When the boxes don't fit side by side, they go in rows of 3 or 2 under their caller. An agent that called others gets its own row, with its agents right below. In a very narrow panel, the chart becomes an indented tree.
 - With several Claude sessions in one tab, the panel shows the one you used last.

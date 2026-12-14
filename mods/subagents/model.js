@@ -1,7 +1,8 @@
 // Turns what the collector found into what the panel draws. No Herdr imports, so Node can test it.
 
 const QUIET_MS = 5 * 60 * 1000;
-const RECENT = 3; // Finished agents each caller keeps on screen.
+// A finished agent stays on screen this long, if it's one of its caller's last 3.
+const RECENT_MS = 5 * 60 * 1000, RECENT = 3;
 
 /** Never remembered between runs: a finished agent that is resumed goes back to working. */
 export function statusOf({ finished, stopped, last }, startedAt, now) {
@@ -53,12 +54,12 @@ const isLive = (node) => !isOver(node) || node.children.some(isLive);
 /** The tree without each caller's older finished agents. One box stands for them: its `folded` counts them
  *  and everything below them. A single one stays, as its box would take the same room. `open` holds the ids of
  *  callers whose box was opened. */
-export function foldTree(node, open = new Set()) {
-  const recent = node.children.filter(isOver).sort((a, b) => b.last - a.last).slice(0, RECENT);
+export function foldTree(node, now, open = new Set()) {
+  const recent = node.children.filter((child) => isOver(child) && now - child.last < RECENT_MS).sort((a, b) => b.last - a.last).slice(0, RECENT);
   // An agent that called one still running stays, or the running one would have nowhere to hang from.
   const shown = node.children.filter((child) => open.has(node.id) || recent.includes(child) || isLive(child));
   const folded = node.children.reduce((sum, child) => (shown.includes(child) ? sum : sum + size(child)), 0);
-  const children = (folded === 1 ? node.children : shown).map((child) => foldTree(child, open));
+  const children = (folded === 1 ? node.children : shown).map((child) => foldTree(child, now, open));
   if (folded > 1) children.push({ id: `done:${node.id}`, caller: node.id, folded, children: [] });
   return { ...node, children };
 }

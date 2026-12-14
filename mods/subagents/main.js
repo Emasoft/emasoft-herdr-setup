@@ -74,7 +74,7 @@ export default class Subagents extends View {
 
   /** Everything the panel draws, with numbers as the text or whole pixels they become. */
   describe(data) {
-    const root = buildTree(data, Date.now()), all = flat(root), byId = new Map(all.map((node) => [node.id, node]));
+    const now = Date.now(), root = buildTree(data, now), all = flat(root), byId = new Map(all.map((node) => [node.id, node]));
     root.task = this.title;
     const box = (node) => {
       const name = agentName(node.type);
@@ -87,7 +87,7 @@ export default class Subagents extends View {
     const sum = (...kinds) => tokens(spent.reduce((total, model) => total + kinds.reduce((part, kind) => part + model[kind], 0), 0));
     const count = (status) => all.filter((each) => each !== root && each.status === status).length;
     return {
-      tree: draw(foldTree(root, this.session.open)),
+      tree: draw(foldTree(root, now, this.session.open)),
       counts: ["working", "quiet", "done", "stopped"].filter(count).map((status) => `${count(status)} ${status}`).join(", "),
       selected: {
         id: node.id, name: agentName(node.type), task: node.task,

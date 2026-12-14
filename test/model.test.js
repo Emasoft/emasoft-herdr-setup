@@ -8,6 +8,7 @@ const tokens = (output, input = 0, cacheRead = 0, cacheWrite = 0) => ({ output, 
 const agent = (id, { first = 0, last = 59, ...fields } = {}) => ({ id, type: "Explore", task: `Task ${id}`, parent: null, model: null, finished: false, stopped: false, models: {}, tool: null,
   ...fields, first: START + first * MINUTE, last: START + last * MINUTE });
 const done = (id, last, fields) => agent(id, { last, finished: true, ...fields });
+const at = (minute) => START + minute * MINUTE;
 const data = (...agents) => ({ state: "ok", session: { id: "s", startedAt: START, status: "busy" }, main: { first: START, last: NOW, models: {}, tool: null }, agents });
 const shape = (node) => (node.children.length ? { [node.id]: node.children.map(shape) } : node.folded ? `${node.id}=${node.folded}` : node.id);
 
@@ -67,29 +68,37 @@ test("the model is the one with the most output, or the one asked for", () => {
 test("each caller keeps its running agents and the 3 that finished last", () => {
   const agents = [done("a", 1), done("b", 9), done("c", 3), agent("w"), agent("q", { last: 10 }), done("d", 7), agent("s", { last: 2, stopped: true }), done("e", 5)];
   const root = buildTree(data(...agents), NOW);
-  const folded = foldTree(root);
+  const folded = foldTree(root, at(9.5));
   assert.deepEqual(shape(folded), { main: ["b", "d", "e", "q", "w", "done:main=3"] });
   assert.equal(folded.children.at(-1).caller, "main");
-  assert.equal(foldTree(root, new Set(["main"])).children.length, agents.length);
+  assert.equal(foldTree(root, NOW, new Set(["main"])).children.length, agents.length);
   assert.equal(root.children.length, agents.length, "the tree itself doesn't change");
 });
 
 test("a single older finished agent doesn't fold, but two do", () => {
-  const fold = (...agents) => shape(foldTree(buildTree(data(...agents), NOW)));
+  const fold = (...agents) => shape(foldTree(buildTree(data(...agents), NOW), at(14)));
   const recent = [done("x", 11), done("y", 12), done("z", 13)];
   assert.deepEqual(fold(done("a", 9), ...recent).main.toSorted(), ["a", "x", "y", "z"]);
   assert.deepEqual(fold(done("a", 9), done("b", 8), ...recent).main.at(-1), "done:main=2");
   assert.deepEqual(fold(done("a", 9), done("b", 8, { parent: "a" }), ...recent).main.at(-1), "done:main=2", "one with an agent below it makes two");
 });
 
-test("3 finished agents don't fold", () => {
-  assert.deepEqual(shape(foldTree(buildTree(data(done("a", 1), done("b", 2), done("c", 3)), NOW))), { main: ["a", "b", "c"] });
+test("3 agents that just finished don't fold", () => {
+  assert.deepEqual(shape(foldTree(buildTree(data(done("a", 1), done("b", 2), done("c", 3)), NOW), at(4))), { main: ["a", "b", "c"] });
+});
+
+test("finished agents fold 5 minutes after they end, though nothing new finishes", () => {
+  const root = buildTree(data(done("a", 1), done("b", 2), done("c", 3), agent("w")), NOW);
+  const fold = (minute) => shape(foldTree(root, at(minute))).main.toSorted();
+  assert.deepEqual(fold(6.99), ["a", "b", "c", "w"], "a is over 5 minutes old, but a box for one saves nothing");
+  assert.deepEqual(fold(7), ["c", "done:main=2", "w"]);
+  assert.deepEqual(fold(8), ["done:main=3", "w"]);
 });
 
 test("a finished agent stays while something below it runs", () => {
-  const recent = [done("x", 50), done("y", 51), done("z", 52)];
+  const recent = [done("x", 56), done("y", 57), done("z", 58)];
   const chain = (leaf) => [done("a", 1), done("b", 2, { parent: "a" }), leaf];
-  const fold = (...agents) => shape(foldTree(buildTree(data(...agents), NOW)));
+  const fold = (...agents) => shape(foldTree(buildTree(data(...agents), NOW), NOW));
   assert.deepEqual(fold(...recent, ...chain(agent("c", { parent: "b" }))), { main: [{ a: [{ b: ["c"] }] }, "x", "y", "z"] });
   assert.deepEqual(fold(...recent, ...chain(done("c", 3, { parent: "b" }))), { main: ["x", "y", "z", "done:main=3"] }, "the box counts everything below it");
 });

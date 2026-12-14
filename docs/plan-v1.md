@@ -62,7 +62,7 @@ Every 2 seconds, while the panel is visible, the mod runs one read-only shell sc
 
 - **Lines don't move.** Herdr can't animate dashes without redrawing the whole window, which drains the battery. Working agents get a dashed line and a pulsing status dot, which Herdr animates natively.
 - **Narrow panes get rows, not an indented tree.** Agents go in rows of 3, or 2, under their caller. One that called others gets its own row, with its agents right below. The tree stays only for when 2 columns of 176 px don't fit, also inside a nested group.
-- **Finished agents fold.** Each caller shows its working agents and its 3 most recently finished ones. The rest go into a "✓ 12 done" box that opens on click. The number includes the agents below them. A finished agent also stays visible while anything below it is still running.
+- **Finished agents fold.** Each caller shows its working agents and up to 3 that finished in the last 5 minutes. The rest go into a "✓ 12 done" box that opens on click. The number includes the agents below them. A finished agent also stays visible while anything below it is still running.
 
 ### Statuses
 
@@ -196,5 +196,5 @@ Task 1 decides whether the rest goes ahead. Then 2, 3 and 4, then 5, then 6 and 
 ## Decided with the user
 
 1. The shortcut is `Cmd+Shift+A`.
-2. Finished agents fold: the last 3 per caller stay visible, and the rest go into a "done" box.
+2. Finished agents fold: up to 3 per caller stay visible for 5 minutes, and the rest go into a "done" box. At first the last 3 stayed with no time limit; the user changed it after trying it.
 3. When the chart doesn't fit side by side, it goes in rows instead of an indented tree (2026-12-13).
