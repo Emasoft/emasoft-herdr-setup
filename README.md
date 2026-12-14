@@ -1,5 +1,7 @@
 # bc-herdr-subagents
 
+[![CI](https://github.com/nemesis312/bc-herdr-subagents/actions/workflows/ci.yml/badge.svg)](https://github.com/nemesis312/bc-herdr-subagents/actions/workflows/ci.yml)
+
 A panel for the [Herdr](https://herdr.dev) desktop app that shows the subagents of the Claude Code session in the current tab: which ones are running, who called whom, and how many tokens each model has used.
 
 ![The panel: a chart of agents with lines from caller to callee, the details of one, and token bars per model](docs/images/panel.png)
@@ -12,11 +14,13 @@ You need:
 
 - The Herdr desktop app on macOS. Built against version 0.1.21 and Claude Code 2.1.346.
 - The `herdr-app` command. Check with `herdr-app status`, which must work while Herdr is open.
-- [Node.js](https://nodejs.org) 20 or newer.
+- [Node.js](https://nodejs.org) 20 or newer, and Git.
 
-With Herdr open, run this in a copy of this repo:
+With Herdr open, run:
 
 ```sh
+git clone https://github.com/nemesis312/bc-herdr-subagents.git
+cd bc-herdr-subagents
 npm run install-mods
 ```
 

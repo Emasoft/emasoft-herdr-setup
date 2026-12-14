@@ -2,8 +2,6 @@
 
 Status: **approved 2026-12-13**. Written the same day against Herdr app 0.1.21 and Claude Code 2.1.346 on macOS.
 
-Mockup: https://claude.ai/artifact/E65DrhyGtekz6qUVkTLvWC (private)
-
 ## Goal
 
 A panel beside the terminal that shows, for the Claude Code session in the current tab, which subagents are running, who called whom, and how many tokens each model has used.
@@ -142,7 +140,7 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 - [x] The script returns the registry match, the agent list, and tokens, times and current tool for changed files only.
 - [x] Session and agent IDs are validated before they are used in a path, and passed as arguments, never pasted into the script.
 - [x] Runs don't overlap. A run that takes over 10 s is dropped and retried.
-- [ ] It pauses when the window or tab isn't visible.
+- [x] It pauses when the window or tab isn't visible.
 - [x] Tests for every row in the task 1 results that the script handles.
 - [x] Tests against made-up files: repeated message IDs, a half-written last line, a missing field, an empty folder, and text inside a message that imitates a token count.
 - [x] A test proves that no other environment value, command or prompt appears in the output.
@@ -159,7 +157,7 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 
 - [x] Draws boxes, initials, lines and statuses with the user's theme colors, light and dark.
 - [x] Clicking a box shows its details. Clicking the "done" box opens it.
-- [ ] Scrolls when it doesn't fit.
+- [x] Scrolls when it doesn't fit.
 - [x] Clear messages for: no Claude in this tab, no subagents yet, remote terminal, and unreadable session.
 - [x] Keeps the last session on screen when the panel itself has focus.
 
@@ -171,21 +169,19 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 ### 7. Open, install and document [2]
 
 - [x] The shortcut opens the panel in the current tab and the keyboard stays on the terminal. Using it again closes it.
-- [ ] The palette entry does the same.
-- [ ] The installer is safe to run twice, backs up `keys.json`, and leaves the shortcut alone if it's taken. It ran once for real and changed only its one line in `keys.json`. A second run is pending.
+- [x] The palette entry does the same.
+- [x] The installer is safe to run twice, backs up `keys.json`, and leaves the shortcut alone if it's taken. It ran twice for real: the first run added its one line to `keys.json`, and the second changed nothing there.
 - [x] README with install, use, limits, privacy and uninstall.
 
 ### 8. Live check [1]
 
-- [ ] A real session with parallel subagents and one nested subagent, compared by hand with Claude's own output.
-- [ ] Checked in light and dark, in wide and narrow panes, and with two sessions at once.
+- [x] A real session with parallel subagents and one nested subagent, compared by hand with Claude's own output.
+- [ ] Checked in light and dark, in wide and narrow panes, and with two sessions at once. Dark, wide and narrow are checked live. Light was checked with sample data only, and two sessions at once only with the task 1 prototype.
 - [ ] Left open for 30 minutes with no errors in `herdr-app status`.
 
 ## Order
 
 Task 1 decides whether the rest goes ahead. Then 2, 3 and 4, then 5, then 6 and 7, then 8. Tasks 5 and 6 are checked with you in Herdr before moving on.
-
-Tracked in bc-board (HRD): one epic, one story per task.
 
 ## Risks
 
