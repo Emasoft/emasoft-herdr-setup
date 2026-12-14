@@ -90,6 +90,7 @@ The plugin saves a "waiting" mark when it starts with no file. Used is rounded f
 |---|---|
 | `mods/subagents/script.js` | Also reads the last reply's model, effort and context, and compactions. A second, separate script reads branches |
 | `mods/subagents/collect.js`, `model.js` | Carry the new fields, and apply decisions 4 to 8 |
+| `mods/subagents/branches.js` | New. Decides when each agent's branch is looked up, and keeps the last one seen. No Herdr imports |
 | `mods/subagents/place.js` | New sizes: boxes of 204 to 240 by 96, 92 high in the tree, and a "done" box of 36 |
 | `mods/subagents/chart.js`, `labels.js` | Draw and write the new lines |
 | `mods/subagents/limits.js` | New. Decides what the section says from a reading and the time. No Herdr imports |
@@ -109,15 +110,15 @@ Points are in brackets. Total: 23.
 ### 1. Collect the new agent data [5]
 
 - [x] First, find out whether reading `.git/HEAD` in Documents, Desktop and Downloads opens a macOS permission dialog. Documents doesn't on this Mac, because Herdr already has permission. Desktop and Downloads probably do, once each: there was no dialog to see, but Herdr has no recorded permission for them. The user chose to allow it (2026-12-14).
-- [ ] A folder waiting for that permission, or denied it, doesn't hold up other agents' branches and isn't asked about over and over.
-- [ ] Model, effort and context come from the last real reply. Synthetic messages are ignored.
-- [ ] After a compaction, there is no context until the next reply.
-- [ ] The branch is right in a repo, a subfolder, a submodule and a worktree, with absolute and relative `gitdir:` lines, and in folders with spaces, quotes, backslashes and accents.
-- [ ] There is no branch on a detached HEAD, outside any repo, or where Git keeps only a placeholder in `HEAD` (reftable).
-- [ ] A branch lookup that hangs or fails doesn't affect the tokens or the rest of the panel.
-- [ ] Decision 5 holds when the agent ends while its tab is hidden, after `/clear`, when Claude is closed with it running, and when the panel is reopened.
-- [ ] A test proves that the agent's working folder never appears in the output or in an error message.
-- [ ] Results match a full JSON parse on 10 real sessions, and v1's speed limits still hold: first load under 3 s, refreshes under 0.3 s.
+- [x] A folder waiting for that permission, or denied it, doesn't hold up other agents' branches and isn't asked about over and over.
+- [x] Model, effort and context come from the last real reply. Synthetic messages are ignored.
+- [x] After a compaction, there is no context until the next reply.
+- [x] The branch is right in a repo, a subfolder, a submodule and a worktree, with absolute and relative `gitdir:` lines, and in folders with spaces, quotes, backslashes and accents.
+- [x] There is no branch on a detached HEAD, outside any repo, or where Git keeps only a placeholder in `HEAD` (reftable).
+- [x] A branch lookup that hangs or fails doesn't affect the tokens or the rest of the panel.
+- [x] Decision 5 holds when the agent ends while its tab is hidden, after `/clear`, when Claude is closed with it running, and when the panel is reopened.
+- [x] A test proves that the agent's working folder never appears in the output or in an error message.
+- [x] Results match a full JSON parse on 10 real sessions, and v1's speed limits still hold: first load under 3 s, refreshes under 0.3 s.
 
 ### 2. Show it in the boxes and details [5]
 
