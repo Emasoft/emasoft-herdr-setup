@@ -108,7 +108,8 @@ Points are in brackets. Total: 23.
 
 ### 1. Collect the new agent data [5]
 
-- [ ] First, a check inside Herdr: reading `.git/HEAD` in Documents, Desktop and Downloads opens no macOS permission dialog. **If it does, stop and discuss.**
+- [x] First, find out whether reading `.git/HEAD` in Documents, Desktop and Downloads opens a macOS permission dialog. Documents doesn't on this Mac, because Herdr already has permission. Desktop and Downloads probably do, once each: there was no dialog to see, but Herdr has no recorded permission for them. The user chose to allow it (2026-12-14).
+- [ ] A folder waiting for that permission, or denied it, doesn't hold up other agents' branches and isn't asked about over and over.
 - [ ] Model, effort and context come from the last real reply. Synthetic messages are ignored.
 - [ ] After a compaction, there is no context until the next reply.
 - [ ] The branch is right in a repo, a subfolder, a submodule and a worktree, with absolute and relative `gitdir:` lines, and in folders with spaces, quotes, backslashes and accents.
@@ -178,7 +179,7 @@ All work happens on a local branch. Nothing is pushed, and nothing is installed 
 | The limits look frozen during a long turn | The section shows the reading's age |
 | Two Claude accounts on one Mac | Known limit: the latest reading wins. Told in the README |
 | An agent works in a repo other than its folder | Known limit: it shows its folder's branch, or none |
-| macOS asks for permission to read a repo's folder | The first check of task 1 |
+| macOS asks for permission to read a repo's folder | Accepted: once per folder, such as Desktop or Downloads. Explained in the README. If denied, there is no branch |
 | Claude Code's plugin folder was moved with a setting | Known limit: Plan limits won't find its file. Told in the README |
 | Bigger boxes make busy sessions taller | The chart already scrolls and folds finished agents |
 
@@ -186,4 +187,5 @@ All work happens on a local branch. Nothing is pushed, and nothing is installed 
 
 1. Context in tokens only, without a percentage.
 2. The limits must not depend on the status line.
-3. The mockup's layout, approved on 2026-12-14, with the warning from 90% used and "Waiting for Claude's next reply." before the first reading.
+3. The branch shows in every folder, even if macOS asks for permission the first time.
+4. The mockup's layout, approved on 2026-12-14, with the warning from 90% used and "Waiting for Claude's next reply." before the first reading.
