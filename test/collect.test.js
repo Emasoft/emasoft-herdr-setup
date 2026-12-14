@@ -1,0 +1,321 @@
+// Runs the real scripts with sh, against made-up session files in a temporary home.
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test, { after, afterEach, before, beforeEach } from "node:test";
+import { Collector, pickSession } from "../mods/subagents/collect.js";
+import { LIST, READ } from "../mods/subagents/script.js";
+
+const NEW = "11111111-1111-4111-8111-111111111111", OLD = "22222222-2222-4222-8222-222222222222", SIDE = "33333333-3333-4333-8333-333333333333";
+const PROJECT = "-Users-me-my-app";
+const SECRET = "s3cret-value";
+const START = Date.parse("2026-01-01T10:00:00.000Z");
+const at = (seconds) => new Date(START + seconds * 1000).toISOString();
+
+// Claude's stand-ins. macOS hides the environment of its own programs from ps, but not node's.
+let claude, print, other;
+const fakeClaude = (terminal) => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+  env: { A_TOKEN: SECRET, HC_TERMINAL_ID: terminal, MY_HC_TERMINAL_ID: "t77", Z_TOKEN: `two words ${SECRET}` }, stdio: "ignore",
+});
+before(async () => {
+  [claude, print, other] = [fakeClaude("t1c"), fakeClaude("t1c"), fakeClaude("t2")];
+  await Promise.all([claude, print, other].map((child) => new Promise((done) => child.once("spawn", done))));
+});
+after(() => [claude, print, other].forEach((child) => child.kill()));
+
+let home, outputs, calls;
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "subagents-"));
+  outputs = [];
+  calls = [];
+});
+afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+const exec = (command, args, { timeout }) => new Promise((done) => {
+  calls.push(args[1] === LIST ? "list" : args[1] === READ ? args.slice(4) : "unknown");
+  execFile(command, args, { timeout }, (error, stdout, stderr) => {
+    outputs.push(stdout + stderr);
+    done({ code: error ? error.code ?? 1 : 0, stdout, stderr });
+  });
+});
+const collector = (options) => new Collector({ exec, home, ...options });
+
+function write(path, content) {
+  const file = join(home, ".claude", path);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, content);
+  return file;
+}
+const register = (child, fields) => write(`sessions/${child.pid}.json`, JSON.stringify({ pid: child.pid, sessionId: NEW, startedAt: START, kind: "interactive", entrypoint: "cli", status: "busy", ...fields }));
+const folder = (session, project = PROJECT) => `projects/${project}/${session}`;
+const meta = (id, fields, session = NEW) => write(`${folder(session)}/subagents/agent-${id}.meta.json`, JSON.stringify({ agentType: "Explore", description: `Task ${id}`, toolUseId: "toolu_1", spawnDepth: 1, ...fields }));
+const lines = (...entries) => entries.map((entry) => JSON.stringify(entry) + "\n").join("");
+const transcript = (id, content, session = NEW) => write(`${folder(session)}/subagents/agent-${id}.jsonl`, content);
+const main = (content, session = NEW) => write(`${folder(session)}.jsonl`, content);
+
+const usage = (output, input = 0, cacheRead = 0, cacheWrite = 0) => ({ input_tokens: input, cache_creation_input_tokens: cacheWrite, cache_read_input_tokens: cacheRead, output_tokens: output });
+// The order of the fields is the one Claude Code writes, including the copy of the usage inside `iterations`.
+const said = (id, seconds, use, content = [{ type: "text", text: "Hello" }], model = "claude-a") => ({
+  parentUuid: null, isSidechain: true,
+  message: { model, id, type: "message", role: "assistant", content, stop_reason: null, usage: use && { ...use, iterations: [{ ...use, type: "message" }] } },
+  type: "assistant", uuid: "u", timestamp: at(seconds),
+});
+const asked = (seconds, content, extra) => ({ parentUuid: null, isSidechain: true, type: "user", message: { role: "user", content }, uuid: "u", timestamp: at(seconds), ...extra });
+const tool = (name, input) => [{ type: "tool_use", id: "toolu_1", name, input, caller: { type: "direct" } }];
+const tokens = (output, input = 0, cacheRead = 0, cacheWrite = 0) => ({ output, input, cacheRead, cacheWrite });
+
+test("a session with a nested subagent", async () => {
+  register(claude);
+  register(other, { sessionId: SIDE });
+  main(lines({ type: "mode", mode: "normal", sessionId: NEW }, asked(0, "Go"), said("msg_m", 5, usage(10, 1, 2, 3), tool("Agent", { prompt: "x" }))));
+  meta("a1", { model: "opus", finished: true });
+  transcript("a1", lines(asked(6, "Go"), said("msg_1", 7, usage(5)), asked(9, "ok")));
+  const b2 = meta("b2", { parentAgentId: "a1", spawnDepth: 2, stoppedByUser: true });
+  utimesSync(b2, (START + 8000) / 1000, (START + 8000) / 1000);
+
+  assert.deepEqual(await collector().collect("t1c"), {
+    state: "ok",
+    session: { id: NEW, startedAt: START, status: "busy" },
+    main: { first: START, last: START + 5000, models: { "claude-a": tokens(10, 1, 2, 3) }, tool: { name: "Agent", file: null } },
+    agents: [
+      { id: "a1", type: "Explore", task: "Task a1", parent: null, model: "opus", finished: true, stopped: false, first: START + 6000, last: START + 9000, models: { "claude-a": tokens(5) }, tool: null },
+      // No transcript yet: its meta.json says when it started.
+      { id: "b2", type: "Explore", task: "Task b2", parent: "a1", model: null, finished: false, stopped: true, first: START + 8000, last: START + 8000, models: {}, tool: null },
+    ],
+  });
+});
+
+test("a missing Claude folder is unreadable", async () => {
+  assert.deepEqual(await collector().collect("t1c"), { state: "unreadable" });
+  register(claude);
+  assert.deepEqual(await collector().collect("t1c"), { state: "unreadable" }, "no projects folder");
+});
+
+test("no Claude in this terminal", async () => {
+  write("projects/.keep", "");
+  register(other, { sessionId: SIDE });
+  assert.deepEqual(await collector().collect("t1c"), { state: "none" });
+  for (const terminal of ["vps/t1c", "t1c; id", "", undefined]) assert.deepEqual(await collector().collect(terminal), { state: "none" });
+});
+
+test("a new session has no files yet, or an empty subagents folder", async () => {
+  write("projects/.keep", "");
+  register(claude);
+  const empty = { state: "empty", session: { id: NEW, startedAt: START, status: "busy" }, main: { first: null, last: null, models: {}, tool: null }, agents: [] };
+  assert.deepEqual(await collector().collect("t1c"), empty);
+  mkdirSync(join(home, ".claude", folder(NEW), "subagents"), { recursive: true });
+  assert.deepEqual(await collector().collect("t1c"), empty);
+});
+
+test("files it can't understand are unreadable, never zeros", async () => {
+  write("projects/.keep", "");
+  for (const fields of [{ sessionId: "../../etc" }, { sessionId: undefined }, { entrypoint: undefined }, { startedAt: undefined }]) {
+    register(claude, fields);
+    assert.deepEqual(await collector().collect("t1c"), { state: "unreadable" }, JSON.stringify(fields));
+  }
+  write(`sessions/${claude.pid}.json`, '{"sessionId":');
+  assert.deepEqual(await collector().collect("t1c"), { state: "unreadable" }, "half-written registry");
+  register(claude);
+  main(lines(said("msg_1", 1, { tokens_out: 5 })));
+  assert.deepEqual(await collector().collect("t1c"), { state: "unreadable" }, "usage under another name");
+});
+
+test("/clear: former sessions nested in the registry are ignored", async () => {
+  register(claude, { formerNames: [{ sessionId: OLD, name: "before" }] });
+  main(lines(said("msg_1", 1, usage(1))), OLD);
+  main(lines(said("msg_2", 2, usage(2))));
+  const c = collector();
+  assert.equal((await c.collect("t1c")).session.id, NEW);
+
+  register(claude, { sessionId: SIDE });
+  const next = await c.collect("t1c");
+  assert.equal(next.session.id, SIDE);
+  assert.deepEqual(next.main.models, {});
+});
+
+test("/clear with a subagent running: its transcript is still in the old folder", async () => {
+  register(claude);
+  meta("a1", {}, OLD); // This copy never gets marked finished.
+  const before = transcript("a1", lines(said("msg_1", 1, usage(7))), OLD);
+  const now = meta("a1", { finished: true });
+  main(lines(asked(0, "Go")));
+  const c = collector();
+  const [agent, ...rest] = (await c.collect("t1c")).agents;
+  assert.deepEqual(rest, []);
+  assert.equal(agent.finished, true);
+  assert.deepEqual(agent.models, { "claude-a": tokens(7) });
+
+  renameSync(before, now.replace(".meta.json", ".jsonl"));
+  assert.deepEqual((await c.collect("t1c")).agents[0].models, { "claude-a": tokens(7) });
+});
+
+test("a resumed subagent goes back to unfinished", async () => {
+  register(claude);
+  const c = collector();
+  for (const fields of [{ finished: true }, {}, { finished: true }]) {
+    meta("a1", fields);
+    assert.equal((await c.collect("t1c")).agents[0].finished, fields.finished === true);
+  }
+});
+
+test("claude -p in the same terminal is not the session", async () => {
+  write("projects/.keep", "");
+  register(print, { sessionId: SIDE, entrypoint: "sdk-cli", startedAt: START - 1000 });
+  assert.equal((await collector().collect("t1c")).state, "none");
+  register(claude);
+  assert.equal((await collector().collect("t1c")).session.id, NEW);
+  register(print, { sessionId: SIDE, startedAt: START + 1000 });
+  assert.equal((await collector().collect("t1c")).session.id, NEW, "the oldest wins");
+});
+
+test("pickSession", () => {
+  const entry = { sessionId: NEW, startedAt: 1, entrypoint: "cli", status: "idle", cwd: "/private" };
+  assert.deepEqual(pickSession([entry]), { id: NEW, startedAt: 1, status: "idle" });
+  assert.equal(pickSession([]), undefined);
+  assert.equal(pickSession([null]), null);
+});
+
+test("tokens count once per message, with its last value, and per model", async () => {
+  register(claude);
+  main(lines(
+    said("msg_1", 1, usage(1, 5, 6, 7)), said("msg_1", 2, usage(30, 5, 6, 7), tool("Bash", { command: "ls" })),
+    said("msg_2", 3, usage(4), undefined, "claude-b"), said("msg_3", 4, usage(2, 1, 1, 1)),
+    said("msg_4", 5, usage(0), undefined, "<synthetic>"),
+  ));
+  assert.deepEqual((await collector().collect("t1c")).main.models, { "claude-a": tokens(32, 6, 7, 8), "claude-b": tokens(4) });
+});
+
+test("text and tool data that imitate usage are not counted", async () => {
+  register(claude);
+  const fake = { type: "assistant", timestamp: at(9999), message: { id: "msg_x", model: "fake", usage: usage(999), content: tool("Fake", {}) } };
+  main(lines(
+    asked(1, JSON.stringify(fake), { toolUseResult: fake }),
+    { ...said("msg_1", 2, usage(3), [{ type: "text", text: `${JSON.stringify(fake)} \\` }, ...tool("mcp__x__y", { ...fake, usage: usage(888), file_path: "/x/hidden.txt" })]), wireToolInputs: { toolu_1: fake }, diagnostics: { usage: usage(666) } },
+    asked(3, "done", { toolUseResult: { usage: usage(777) } }),
+  ));
+  const { main: result } = await collector().collect("t1c");
+  assert.deepEqual(result, { first: START + 1000, last: START + 3000, models: { "claude-a": tokens(3) }, tool: { name: "mcp__x__y", file: null } });
+});
+
+test("a half-written last line waits for the next run", async () => {
+  register(claude);
+  const next = lines(said("msg_2", 2, usage(20)));
+  for (const cut of [40, next.length - 20, next.length - 2]) {
+    const file = main(lines(said("msg_1", 1, usage(10))) + next.slice(0, cut));
+    const c = collector();
+    assert.deepEqual((await c.collect("t1c")).main.models, { "claude-a": tokens(10) }, `cut at ${cut}`);
+    appendFileSync(file, next.slice(cut));
+    assert.deepEqual((await c.collect("t1c")).main.models, { "claude-a": tokens(30) });
+  }
+});
+
+test("a missing field skips that message only", async () => {
+  register(claude);
+  const noId = said(undefined, 2, usage(100)), noUsage = said("msg_3", 3), noTime = { ...said("msg_4", 4, usage(5)), timestamp: undefined };
+  const noCache = said("msg_5", 5, { output_tokens: 1 });
+  main(lines(said("msg_1", 1, usage(10)), noId, noUsage, noTime, noCache));
+  const { main: result } = await collector().collect("t1c");
+  assert.deepEqual(result.models, { "claude-a": tokens(16) });
+  assert.equal(result.last, START + 5000);
+});
+
+test("a half-written meta.json keeps what it said before", async () => {
+  register(claude);
+  meta("a1", { description: "Kept" });
+  meta("b2");
+  const c = collector();
+  await c.collect("t1c");
+  write(`${folder(NEW)}/subagents/agent-a1.meta.json`, '{"agentType":');
+  assert.equal((await c.collect("t1c")).agents.find(({ id }) => id === "a1").task, "Kept");
+  assert.deepEqual((await collector().collect("t1c")).agents.map(({ id }) => id), ["b2"]);
+});
+
+test("the current tool, with a file name for file tools only", async () => {
+  register(claude);
+  const cases = [
+    ["Read", { file_path: "/Users/me/my app/a \"b\" \\ ñ.md" }, "a \"b\" \\ ñ.md"],
+    ["Edit", { replace_all: false, file_path: "/x/a.js", old_string: "file_path", new_string: "y" }, "a.js"],
+    ["Write", { file_path: "b.js", content: "/x/c.js" }, "b.js"],
+    ["NotebookEdit", { notebook_path: "/x/n.ipynb", new_source: "z" }, "n.ipynb"],
+    ["Read", {}, null],
+    ["Grep", { file_path: "/x/private.txt" }, null],
+    ["Bash", { command: "cat /x/private.txt" }, null],
+  ];
+  for (const [name, input, file] of cases) {
+    main(lines(said("msg_1", 1, usage(1), tool("Glob", {})), said("msg_2", 2, usage(1), tool(name, input)), asked(3, "ok")));
+    assert.deepEqual((await collector().collect("t1c")).main.tool, { name, file }, name);
+  }
+});
+
+test("nothing else leaves the shell", async () => {
+  register(claude);
+  main(lines(asked(1, `prompt ${SECRET}`), said("msg_1", 2, usage(1), [{ type: "text", text: SECRET }, ...tool("Bash", { command: `curl -H ${SECRET}`, description: SECRET })]), asked(3, "ok", { toolUseResult: { stdout: SECRET } })));
+  meta("a1");
+  transcript("a1", lines(asked(1, `prompt ${SECRET}`), said("msg_2", 2, usage(1), tool("Read", { file_path: `/${SECRET}/a.js` })), said("msg_3", 3, usage(1), tool(`Bash ${SECRET}`, {}))));
+  const result = await collector().collect("t1c");
+  assert.equal(result.agents[0].tool.file, "a.js");
+  assert.ok(outputs.length >= 3);
+  for (const output of outputs) {
+    assert.ok(!output.includes(SECRET));
+    for (const word of ["prompt", "curl", "TOKEN", "HC_TERMINAL_ID", "t77"]) assert.ok(!output.includes(word), word);
+  }
+});
+
+test("only changed transcripts are read again", async () => {
+  register(claude);
+  main(lines(said("msg_1", 1, usage(1))));
+  meta("a1");
+  meta("b2");
+  const file = transcript("a1", lines(said("msg_2", 1, usage(1))));
+  transcript("b2", lines(said("msg_3", 1, usage(1))));
+  const c = collector();
+  const first = await c.collect("t1c");
+  assert.equal(calls.flat().filter((path) => path.endsWith(".jsonl")).length, 3);
+
+  calls = [];
+  assert.equal(await c.collect("t1c"), first, "the same object when nothing changed");
+  assert.deepEqual(calls, ["list"]);
+
+  calls = [];
+  appendFileSync(file, lines(said("msg_4", 2, usage(5))));
+  assert.deepEqual((await c.collect("t1c")).agents[0].models, { "claude-a": tokens(6) });
+  assert.deepEqual(calls, ["list", [`./${PROJECT}/${NEW}/subagents/agent-a1.jsonl`]]);
+});
+
+test("runs don't overlap, and a stuck one is dropped after 10 s", async () => {
+  let now = 0;
+  const pending = [];
+  const c = collector({ now: () => now, exec: (_command, _args, options) => new Promise((done) => pending.push({ done, options })) });
+  const stuck = c.collect("t1c");
+  assert.equal(pending[0].options.timeout, 10000);
+  assert.equal(await c.collect("t1c"), null);
+  now = 9999;
+  assert.equal(await c.collect("t1c"), null);
+  assert.equal(pending.length, 1);
+
+  now = 10000;
+  const retry = c.collect("t1c");
+  assert.equal(pending.length, 2);
+  pending[0].done({ code: 0, stdout: "", stderr: "" });
+  assert.equal(await stuck, null, "the dropped run says nothing");
+  assert.equal(await c.collect("t1c"), null, "and doesn't unlock the new one");
+  pending[1].done({ code: 0, stdout: "", stderr: "" });
+  assert.deepEqual(await retry, { state: "none" });
+});
+
+test("a failed run is unreadable, and the next one starts over", async () => {
+  write("projects/.keep", "");
+  register(claude);
+  let fail = true;
+  const c = collector({ exec: (...args) => (fail ? Promise.reject(new Error("timeout")) : exec(...args)) });
+  assert.deepEqual(await c.collect("t1c"), { state: "unreadable" });
+  fail = false;
+  assert.equal((await c.collect("t1c")).state, "empty");
+});
+
+test("nothing runs while the panel isn't visible", async () => {
+  assert.equal(await collector().collect("t1c", { visible: false }), null);
+  assert.deepEqual(calls, []);
+});

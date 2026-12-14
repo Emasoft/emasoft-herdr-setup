@@ -82,9 +82,9 @@ Every 2 seconds, while the panel is visible, the mod runs one read-only shell sc
 |---|---|
 | `mods/subagents/mod.json` | Title, overlay and palette entry |
 | `mods/subagents/main.js` | Entry point: opens the panel, or is the panel |
-| `mods/subagents/collect.js` | Runs the script and keeps the cache |
+| `mods/subagents/collect.js` | Runs the script, parses its rows and keeps the cache |
 | `mods/subagents/script.js` | The shell script, as text |
-| `mods/subagents/model.js` | Parses rows; builds the tree, statuses, folding and usage totals. No Herdr imports |
+| `mods/subagents/model.js` | Builds the tree, statuses, folding and usage totals. No Herdr imports |
 | `mods/subagents/place.js` | Positions boxes and lines for a given width. No Herdr imports |
 | `mods/subagents/chart.js` | Draws boxes, lines and the details strip |
 | `mods/subagents/usage.js` | Draws the usage bars |
@@ -131,14 +131,14 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 
 ### 3. Collector [5]
 
-- [ ] The script returns the registry match, the agent list, and tokens, times and current tool for changed files only.
-- [ ] Session and agent IDs are validated before they are used in a path, and passed as arguments, never pasted into the script.
-- [ ] Runs don't overlap. A run that takes over 10 s is dropped and retried.
+- [x] The script returns the registry match, the agent list, and tokens, times and current tool for changed files only.
+- [x] Session and agent IDs are validated before they are used in a path, and passed as arguments, never pasted into the script.
+- [x] Runs don't overlap. A run that takes over 10 s is dropped and retried.
 - [ ] It pauses when the window or tab isn't visible.
-- [ ] Tests for every row in the task 1 results that the script handles.
-- [ ] Tests against made-up files: repeated message IDs, a half-written last line, a missing field, an empty folder, and text inside a message that imitates a token count.
-- [ ] A test proves that no other environment value, command or prompt appears in the output.
-- [ ] On the 685 MB session: first load under 3 s, and later refreshes under 0.3 s.
+- [x] Tests for every row in the task 1 results that the script handles.
+- [x] Tests against made-up files: repeated message IDs, a half-written last line, a missing field, an empty folder, and text inside a message that imitates a token count.
+- [x] A test proves that no other environment value, command or prompt appears in the output.
+- [x] On the 685 MB session: first load under 3 s, and later refreshes under 0.3 s.
 
 ### 4. Model and positions [3]
 
