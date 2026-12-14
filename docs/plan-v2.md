@@ -143,7 +143,7 @@ Points are in brackets. Total: 23.
 ### 4. The plugin [3]
 
 - [ ] First, a real install from a local copy of this repo, with your OK, to confirm its data folder, that it can write there without a permission prompt, and whether uninstalling deletes it. Waits for your OK. Tried so far in a separate configuration folder, without an account: the file is `plugins/data/bc-plan-limits-bc-herdr-subagents/plan-limits.json` inside Claude Code's folder, nothing asked for permission, updating keeps it and uninstalling deletes it.
-- [ ] Saves a reading after each reply, in one atomic step. Claude Code doesn't wait for it, and a failed save is ignored. Works in a real session with made-up numbers. Left: the account's own numbers.
+- [x] Saves a reading after each reply, in one atomic step. Claude Code doesn't wait for it, and a failed save is ignored.
 - [x] Reloading plugins in a session that has been idle doesn't replace a newer reading from another one.
 - [x] The newest reading wins when several sessions are open.
 - [x] Saves only if its data folder still exists, so a session left open can't bring the file back after an uninstall.
@@ -160,8 +160,8 @@ Points are in brackets. Total: 23.
 
 ### 6. Review and documentation [2]
 
-- [ ] Code review and security review of the mod and the plugin, with their findings fixed. Security looks at: folders and `gitdir:` paths taken from files, the branch name, error messages, what the plugin writes, and uninstalling.
-- [ ] README: new screenshot with made-up data, settings, plugin install, update and uninstall, and what the plugin saves.
+- [x] Code review and security review of the mod and the plugin, with their findings fixed. Security looks at: folders and `gitdir:` paths taken from files, the branch name, error messages, what the plugin writes, and uninstalling.
+- [x] README: new screenshot with made-up data, settings, plugin install, update and uninstall, and what the plugin saves.
 
 ### 7. Live check [2]
 

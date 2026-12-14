@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. The mod is still being built, following the [v1 plan](docs/plan-v1.md). Please open an issue before you write code, so we can agree on the approach.
+Thanks for helping. The mod is still being built, following the [v1 plan](docs/plan-v1.md) and the [v2 plan](docs/plan-v2.md). Please open an issue before you write code, so we can agree on the approach.
 
 ## Set up
 
@@ -12,17 +12,18 @@ Herdr's own reference for writing mods is on your machine, matched to your versi
 
 ## Where things are
 
-The [plan](docs/plan-v1.md#files) lists every file and what it does. Tests are in `test/`.
+The [v1 plan](docs/plan-v1.md#files) and the [v2 plan](docs/plan-v2.md#files) list every file and what it does. Tests of the mod are in `test/`. The plugin is in `claude-plugin/`, with its own tests in `claude-plugin/tests/`.
 
 ## Before you open a pull request
 
 Run `npm test`. CI can't run Herdr, so it only runs the tests and a syntax check. If your change affects what the mod does in the app, also run `herdr-app check mods/subagents` and try it in Herdr.
 
-If you change the Claude Code plugin, also run `claude plugin test claude-plugin` and `claude plugin validate claude-plugin`.
+`npm test` runs only the mod's tests (`test/*.test.js`), not the plugin's. If you change the Claude Code plugin, also run `claude plugin test claude-plugin` and `claude plugin validate claude-plugin`. They need Claude Code on your machine, so CI doesn't run them.
 
 Please keep to these rules:
 
-- The mod stays read-only. It never writes to `~/.claude`, and adds no hooks or settings to Claude Code.
+- The panel stays read-only. It never writes to `~/.claude`, and adds no hooks or settings to Claude Code.
+- The plugin is the only part that listens to Claude Code's events and writes in `~/.claude`, and only its one file in its own data folder. It saves only a format version, the time of the reading, and each window's percentage and reset time: no account, email, folder or session name. It makes no network requests, and it must never slow Claude Code down: a failed save is dropped.
 - Nothing else from a transcript or a process's environment may leave the shell script: no prompts, answers, commands or environment values. A test checks this.
 - Validate IDs before using them in a path, and pass them to the shell as arguments. Never paste them into a script.
 - When Claude Code's files can't be understood, say so. Never show zeros instead.
