@@ -18,16 +18,21 @@ function timeOf({ first, last }, status, now) {
   return Math.max(0, (status === "working" ? now : last) - first);
 }
 
-const mainModel = ({ models, model }) => Object.keys(models).sort((a, b) => models[b].output - models[a].output)[0] ?? model ?? null;
+/** What the box says about the last reply, and where the agent works. `context` is null after a compaction, until the
+ *  next reply. `worktree` is true only for agents that Claude Code gave their own. */
+const about = ({ reply, compacted, model, branch, worktree }) => ({
+  model: reply?.model ?? model ?? null, effort: reply?.effort ?? null, context: reply?.context ?? null,
+  replied: Boolean(reply), compacted: Boolean(compacted), branch: branch ?? worktree ?? null, worktree: Boolean(worktree),
+});
 
 /** The main session with its agents below it, each under its caller, oldest first. `data` is the collector's. */
 export function buildTree({ session, main, agents }, now) {
-  const root = { id: "main", type: "main", task: "", caller: null, model: mainModel(main), tool: main.tool,
+  const root = { id: "main", type: "main", task: "", caller: null, ...about(main), tool: main.tool,
     status: session.status === "busy" ? "working" : "idle", ms: Math.max(0, now - session.startedAt), last: main.last, children: [] };
   const nodes = new Map([["main", root]]);
   for (const agent of agents) {
     const status = statusOf(agent, session.startedAt, now);
-    nodes.set(agent.id, { id: agent.id, type: agent.type, task: agent.task, caller: agent.parent, model: mainModel(agent), tool: agent.tool,
+    nodes.set(agent.id, { id: agent.id, type: agent.type, task: agent.task, caller: agent.parent, ...about(agent), tool: agent.tool,
       status, ms: timeOf(agent, status, now), last: agent.last, children: [] });
   }
   for (const { id } of agents) {

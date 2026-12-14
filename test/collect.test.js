@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import test, { after, afterEach, before, beforeEach } from "node:test";
 import { Collector, pickSession } from "../mods/subagents/collect.js";
 import { usageByModel } from "../mods/subagents/model.js";
-import { LIST, READ } from "../mods/subagents/script.js";
+import { BRANCH, LIST, READ } from "../mods/subagents/script.js";
 
 const NEW = "11111111-1111-4111-8111-111111111111", OLD = "22222222-2222-4222-8222-222222222222", SIDE = "33333333-3333-4333-8333-333333333333";
 const PROJECT = "-Users-me-my-app";
@@ -26,22 +26,28 @@ before(async () => {
 });
 after(() => [claude, print, other].forEach((child) => child.kill()));
 
-let home, outputs, calls, env;
+let home, outputs, calls, lookups, env;
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "subagents-"));
   outputs = [];
   calls = [];
+  lookups = []; // Nothing in the mod waits for these.
   env = process.env;
 });
-afterEach(() => rmSync(home, { recursive: true, force: true }));
+afterEach(async () => {
+  await Promise.all(lookups);
+  rmSync(home, { recursive: true, force: true });
+});
 
-const exec = (command, args, { timeout }) => new Promise((done) => {
-  calls.push(args[1] === LIST ? "list" : args[1] === READ ? args.slice(4) : "unknown");
-  execFile(command, args, { timeout, env }, (error, stdout, stderr) => {
+function exec(command, args, { timeout }) {
+  const result = new Promise((done) => execFile(command, args, { timeout, env }, (error, stdout, stderr) => {
     outputs.push(stdout + stderr);
     done({ code: error ? error.code ?? 1 : 0, stdout, stderr });
-  });
-});
+  }));
+  if (args[1] === BRANCH) lookups.push(result);
+  else calls.push(args[1] === LIST ? "list" : args[1] === READ ? args.slice(4) : "unknown");
+  return result;
+}
 const collector = (options) => new Collector({ exec, home, ...options });
 
 function write(path, content) {
@@ -67,6 +73,8 @@ const said = (id, seconds, use, content = [{ type: "text", text: "Hello" }], mod
 const asked = (seconds, content, extra) => ({ parentUuid: null, isSidechain: true, type: "user", message: { role: "user", content }, uuid: "u", timestamp: at(seconds), ...extra });
 const tool = (name, input) => [{ type: "tool_use", id: "toolu_1", name, input, caller: { type: "direct" } }];
 const tokens = (output, input = 0, cacheRead = 0, cacheWrite = 0) => ({ output, input, cacheRead, cacheWrite });
+const reply = (context, model = "claude-a", effort = null) => ({ model, effort, context });
+const silent = { reply: null, compacted: false, branch: null };
 
 test("a session with a nested subagent", async () => {
   register(claude);
@@ -80,11 +88,11 @@ test("a session with a nested subagent", async () => {
   assert.deepEqual(await collector().collect("t1c"), {
     state: "ok",
     session: { id: NEW, startedAt: START, status: "busy" },
-    main: { first: START, last: START + 5000, models: { "claude-a": tokens(10, 1, 2, 3) }, tool: { name: "Agent", file: null } },
+    main: { first: START, last: START + 5000, models: { "claude-a": tokens(10, 1, 2, 3) }, tool: { name: "Agent", file: null }, reply: reply(16), compacted: false, branch: null },
     agents: [
-      { id: "a1", type: "Explore", task: "Task a1", parent: null, model: "opus", finished: true, stopped: false, first: START + 6000, last: START + 9000, models: { "claude-a": tokens(5) }, tool: null },
+      { id: "a1", type: "Explore", task: "Task a1", parent: null, model: "opus", finished: true, stopped: false, worktree: null, first: START + 6000, last: START + 9000, models: { "claude-a": tokens(5) }, tool: null, ...silent, reply: reply(5) },
       // No transcript yet: its meta.json says when it started.
-      { id: "b2", type: "Explore", task: "Task b2", parent: "a1", model: null, finished: false, stopped: true, first: START + 8000, last: START + 8000, models: {}, tool: null },
+      { id: "b2", type: "Explore", task: "Task b2", parent: "a1", model: null, finished: false, stopped: true, worktree: null, first: START + 8000, last: START + 8000, models: {}, tool: null, ...silent },
     ],
   });
 });
@@ -105,7 +113,7 @@ test("no Claude in this terminal", async () => {
 test("a new session has no files yet, or an empty subagents folder", async () => {
   write("projects/.keep", "");
   register(claude);
-  const empty = { state: "empty", session: { id: NEW, startedAt: START, status: "busy" }, main: { first: null, last: null, models: {}, tool: null }, agents: [] };
+  const empty = { state: "empty", session: { id: NEW, startedAt: START, status: "busy" }, main: { first: null, last: null, models: {}, tool: null, ...silent }, agents: [] };
   assert.deepEqual(await collector().collect("t1c"), empty);
   mkdirSync(join(home, ".claude", folder(NEW), "subagents"), { recursive: true });
   assert.deepEqual(await collector().collect("t1c"), empty);
@@ -233,7 +241,7 @@ test("text and tool data that imitate usage are not counted", async () => {
     asked(3, "done", { toolUseResult: { usage: usage(777) } }),
   ));
   const { main: result } = await collector().collect("t1c");
-  assert.deepEqual(result, { first: START + 1000, last: START + 3000, models: { "claude-a": tokens(3) }, tool: { name: "mcp__x__y", file: null } });
+  assert.deepEqual(result, { first: START + 1000, last: START + 3000, models: { "claude-a": tokens(3) }, tool: { name: "mcp__x__y", file: null }, ...silent, reply: reply(3) });
 });
 
 test("a half-written last line waits for the next run", async () => {
@@ -433,14 +441,16 @@ test("text from meta.json keeps its escapes", async () => {
 test("nothing else leaves the shell", async () => {
   register(claude, { cwd: `/${SECRET}`, name: SECRET, messagingSocketPath: `/tmp/${SECRET}`, formerNames: [{ sessionId: OLD, name: SECRET, status: SECRET }], peerFeatures: [SECRET] });
   main(lines(asked(1, `prompt ${SECRET}`), said("msg_1", 2, usage(1), [{ type: "text", text: SECRET }, ...tool("Bash", { command: `curl -H ${SECRET}`, description: SECRET })]), asked(3, "ok", { toolUseResult: { stdout: SECRET } })));
-  meta("a1", { worktreePath: `/${SECRET}`, worktreeBranch: SECRET, extra: { description: SECRET } });
+  meta("a1", { worktreePath: `/${SECRET}`, worktreeBranch: "agent-branch", extra: { description: SECRET } });
   transcript("a1", lines(asked(1, `prompt ${SECRET}`), said("msg_2", 2, usage(1), tool(`Bash ${SECRET}`, {})), said("msg_3", 3, usage(1), tool("Read", { file_path: `/${SECRET}/a.js` }))));
   const c = collector();
-  assert.deepEqual((await c.collect("t1c")).agents[0].tool, { name: "Read", file: "a.js" });
+  const [agent] = (await c.collect("t1c")).agents;
+  assert.deepEqual([agent.tool, agent.worktree], [{ name: "Read", file: "a.js" }, "agent-branch"]);
   write(`sessions/${claude.pid}.json`, `{"cwd":"/${SECRET}","name":"${SECRET}`);
   write(`${folder(NEW)}/subagents/agent-a1.meta.json`, `{"description":"${SECRET}`);
   await c.collect("t1c");
-  assert.ok(outputs.length >= 4);
+  await Promise.all(lookups);
+  assert.ok(outputs.length >= 5);
   for (const output of outputs) {
     assert.ok(!output.includes(SECRET));
     for (const word of ["prompt", "curl", "TOKEN", "HC_TERMINAL_ID", "t77", "toolu_1", OLD]) assert.ok(!output.includes(word), word);
@@ -572,4 +582,57 @@ test("one failed parallel read doesn't throw away the others", async () => {
 test("nothing runs while the panel isn't visible", async () => {
   assert.equal(await collector().collect("t1c", { visible: false }), null);
   assert.deepEqual(calls, []);
+});
+
+const compacted = (seconds) => ({ type: "system", subtype: "compact_boundary", content: "Conversation compacted", timestamp: at(seconds), compactMetadata: { trigger: "manual", preTokens: 999 } });
+const about = async () => {
+  const { reply: value, compacted: is } = (await collector().collect("t1c")).main;
+  return value && [value.model, value.effort, value.context, is];
+};
+
+test("model, effort and context come from the last real reply", async () => {
+  register(claude);
+  const last = { ...said("msg_2", 3, usage(1, 2, 30, 400), undefined, "claude-b"), effort: "high" };
+  const first = { ...said("msg_1", 1, usage(900, 1, 1, 1)), effort: "low" };
+  const cases = [
+    ["not the one with the most output", [first, last], ["claude-b", "high", 433, false]],
+    ["the last line of a message wins", [first, last, { ...last, message: { ...last.message, usage: usage(5, 2, 30, 400) } }], ["claude-b", "high", 437, false]],
+    ["synthetic messages don't count", [last, { ...said("msg_3", 4, usage(0), undefined, "<synthetic>"), effort: "low" }], ["claude-b", "high", 433, false]],
+    ["no effort, not the former one", [first, { ...last, effort: undefined }], ["claude-b", null, 433, false]],
+    ["an effort that isn't a word", [{ ...last, effort: "a b\t" }], ["claude-b", null, 433, false]],
+    ["an effort inside a tool's input", [{ ...said("msg_2", 3, usage(1), tool("Bash", { effort: "max" })), toolUseResult: { effort: "max" } }], ["claude-a", null, 1, false]],
+    ["nothing said yet", [asked(1, "Go")], null],
+    ["only a synthetic message", [asked(1, "Go"), said("msg_1", 2, usage(0), undefined, "<synthetic>")], null],
+  ];
+  for (const [name, entries, expected] of cases) {
+    main(lines(...entries));
+    assert.deepEqual(await about(), expected, name);
+  }
+});
+
+test("after a compaction there is no context until the next reply", async () => {
+  register(claude);
+  const before = { ...said("msg_1", 1, usage(10)), effort: "high" }, after = said("msg_2", 9, usage(3));
+  const unknown = ["claude-a", "high", null, true], prompts = (count) => Array.from({ length: count }, (_, i) => asked(3 + i / 100, "x".repeat(1000)));
+  const cases = [
+    ["just now", [before, compacted(2)], unknown],
+    ["many lines ago", [before, compacted(2), ...prompts(1500)], unknown],
+    ["then a synthetic message", [before, compacted(2), ...prompts(9), said("msg_x", 8, usage(0), undefined, "<synthetic>")], unknown],
+    ["then a reply", [before, compacted(2), after], ["claude-a", null, 3, false]],
+    ["then a reply, many lines ago", [before, compacted(2), after, ...prompts(1500)], ["claude-a", null, 3, false]],
+    ["twice", [before, compacted(2), after, compacted(10)], ["claude-a", null, null, true]],
+    ["only mentioned", [before, asked(2, JSON.stringify(compacted(2)), { toolUseResult: compacted(2) })], ["claude-a", "high", 10, false]],
+  ];
+  for (const [name, entries, expected] of cases) {
+    main(lines(...entries));
+    assert.deepEqual(await about(), expected, name);
+  }
+  main(lines(before, compacted(2)));
+  assert.deepEqual((await collector().collect("t1c")).main.models, { "claude-a": tokens(10) }, "the totals stay");
+});
+
+test("a compaction doesn't hide a format that changed", async () => {
+  register(claude);
+  main(lines(asked(1, "Go"), { ...said("msg_1", 2, usage(5)), type: "model" }, compacted(3), ...[4, 5, 6, 7, 8, 9].map((n) => asked(n, "Go"))));
+  assert.deepEqual(await collector().collect("t1c"), { state: "unreadable" });
 });

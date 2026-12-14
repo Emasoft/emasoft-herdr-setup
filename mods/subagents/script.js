@@ -1,5 +1,5 @@
 // The shell side of the collector, as text. All knowledge of how Claude Code lays out its files is here and
-// in collect.js. Both scripts only read, and take every value as a positional argument.
+// in collect.js. The scripts only read, and take every value as a positional argument.
 
 const $ = "$"; // ${$}{x} writes a shell ${x} inside a template literal.
 
@@ -70,7 +70,7 @@ END {
 const METAS = SCAN + String.raw`
 function flush() {
   if (path != "" && scan(text))
-    printf "A\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", path, top["agentType"], top["description"], top["model"], top["parentAgentId"], plain["finished"], plain["stoppedByUser"]
+    printf "A\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", path, top["agentType"], top["description"], top["model"], top["parentAgentId"], plain["finished"], plain["stoppedByUser"], top["worktreeBranch"]
   text = ""
 }
 FNR == 1 { flush(); path = FILENAME }
@@ -79,7 +79,7 @@ END { flush() }`;
 
 /** Arguments: home, terminal id, and the session id seen last time, or "". Prints:
  *    S <tab> session id, start, entrypoint, status    for each Claude process in that terminal. Only "S" if its file is incomplete
- *    A <tab> path, type, task, model, parent, finished, stopped    for each complete meta.json of the session
+ *    A <tab> path, type, task, model, parent, finished, stopped, worktree branch    for each complete meta.json of the session
  *    F size:mtime:inode path                          for the session's files */
 export const LIST = SETUP + String.raw`
 cd sessions || exit 3
@@ -129,13 +129,13 @@ function flush(  id, m, n, list, odd) {
   # Claude Code changed its format if no line has a type, messages have no time, answers have no usage, or
   # there are signs of an answer but no assistant line. Prompts alone are fine: they may have been interrupted.
   odd = (lines && !typed) || (talk && first == "") || (bad && !n) || (answered && !assistant) || loose
-  printf "T\t%s\t%s\t%s\t%d\t%s\t%s\n", path, first, last, odd, tool, file
+  printf "T\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%d\n", path, first, last, odd, tool, file, current, effort, context, compacted
   for (id = 1; id <= n; id++) { m = list[id]; printf "U\t%s\t%s\t%.0f\t%.0f\t%.0f\t%.0f\n", path, m, out[m], in_[m], read[m], made[m] }
 }
 /^@\t/ {
   path = substr($0, 3)
-  first = last = tool = toolId = file = ""
-  lines = typed = talk = bad = answered = assistant = loose = 0
+  first = last = tool = toolId = file = current = effort = context = ""
+  lines = typed = talk = bad = answered = assistant = loose = compacted = 0
   split("", model); split("", o); split("", i_); split("", r); split("", c)
   split("", out); split("", in_); split("", read); split("", made)
   next
@@ -152,6 +152,7 @@ $0 == "@failed" { printf "E\t%s\n", path; next }
   if (t ~ /^[0-9][0-9:.TZ-]+$/) { if (first == "" || t < first) first = t; if (t > last) last = t }
   if (type == "user" || type == "assistant") talk++
   if ((type == "user" && results) || (msg["role"] == "assistant" && use["output_tokens"] != "")) answered = 1
+  if (type == "system" && top["subtype"] == "compact_boundary") { compacted = 1; context = "" }
   if (type != "assistant") next
   assistant++
   id = msg["id"]; m = msg["model"]
@@ -165,10 +166,14 @@ $0 == "@failed" { printf "E\t%s\n", path; next }
   # The last line of a message has its final count.
   model[id] = m; o[id] = use["output_tokens"]; i_[id] = use["input_tokens"]
   r[id] = use["cache_read_input_tokens"]; c[id] = use["cache_creation_input_tokens"]
+  current = m; effort = top["effort"]; compacted = 0
+  if (effort !~ /^[A-Za-z0-9_-]+$/) effort = ""
+  context = sprintf("%.0f", i_[id] + r[id] + c[id] + o[id])
 }`;
 
 /** Arguments: home, then transcript paths as LIST printed them. Prints for each:
- *    T <tab> path, first and last timestamp, 1 if its format is not understood, current tool, its file
+ *    T <tab> path, first and last timestamp, 1 if its format is not understood, current tool, its file,
+ *            the last reply's model, effort and context in tokens, and 1 if it was compacted since
  *    U <tab> path, model, output, input, cache read and cache creation tokens
  *    E <tab> path    instead, if it couldn't be read to the end */
 export const READ = SETUP + String.raw`
@@ -186,6 +191,10 @@ transcript() {
     1) pick -F -e '"role":"assistant"' -e '"type":"tool_result"' "$1" || return 1;;
     *) return 1;;
   esac
+  # A compaction matters only until the next reply. Looking for both in the whole file would take twice as long,
+  # so look further back only when the end has no reply. What follows a compaction has been up to 1.5 MB.
+  tail -n 5 "$1" | grep -a -F '"type":"assistant"' | grep -q -a -v -F '"model":"<synthetic>"' ||
+    tail -c 4194304 "$1" | tail -n +2 | grep -a -F -e '"type":"assistant"' -e '"subtype":"compact_boundary"'
   tail -n 5 "$1" || return 1
 }
 for f; do
@@ -193,3 +202,58 @@ for f; do
   printf '@\t%s\n' "$f"
   if transcript "$f" 2>/dev/null; then printf '\n@end\n'; else printf '\n@failed\n'; fi
 done | awk '` + FILTER + `'`;
+
+// The last folder in a transcript, without JSON's escapes. One with a control character isn't worth supporting.
+// The first line may be cut in the middle of a string, and scanning text as if it were structure takes many seconds.
+// Text never starts with {", as its quotes are escaped.
+const FOLDER = SCAN + String.raw`
+/^[{]"/ && scan($0) && top["cwd"] != "" { cwd = top["cwd"] }
+END {
+  if (cwd ~ /\\/) cwd = ""
+  gsub(/\001/, "\"", cwd)
+  # Not every awk agrees on what a backslash in a replacement means.
+  n = split(cwd, part, "\002")
+  for (p = 1; p <= n; p++) printf "%s%s", (p > 1 ? "\\" : ""), part[p]
+}`;
+
+/** Arguments: home, then one transcript path as LIST printed it. Prints the branch of the agent's latest folder, or
+ *  nothing if it has none. Ends with 5 if the transcript doesn't say the folder yet, and 4 if it couldn't look.
+ *  The folder never leaves this shell, so errors are silenced. It doesn't run git: on a Mac without Apple's developer
+ *  tools that opens an install dialog.
+ *  macOS may ask the user before a folder is opened, and that waits. So from "cd" on, only the shell itself
+ *  touches the folder: there is no other process to leave behind when the time is up. */
+export const BRANCH = "exec 2>/dev/null\n" + SETUP + String.raw`
+cd projects && [ -f "$2" ] || exit 4
+for size in 262144 4194304; do
+  dir=$(tail -c $size "$2" | grep -a -F '"cwd":"' | awk '` + FOLDER + String.raw`')
+  [ -n "$dir" ] && break
+done
+case $dir in /*) ;; *) exit 5;; esac
+cd -P "$dir" || exit 4
+dir=${$}{PWD%/}
+while :; do
+  git=$dir/.git
+  if [ -d "$git" ]; then
+    [ -x "$git" ] || exit 4
+    [ -e "$git/HEAD" ] && break
+  elif [ -f "$git" ]; then
+    # A worktree or a submodule: the file says where its data is.
+    line=
+    IFS= read -r line <"$git" || [ -n "$line" ] || exit 4
+    case $line in "gitdir: "?*) git=${$}{line#gitdir: };; *) exit 0;; esac
+    case $git in /*) ;; *) git=$dir/$git;; esac
+    [ -x "$git" ] || exit 4
+    break
+  fi
+  [ -n "$dir" ] || exit 0
+  dir=${$}{dir%/*}
+done
+[ -f "$git/HEAD" ] || exit 0
+line=
+IFS= read -r line <"$git/HEAD" || [ -n "$line" ] || exit 4
+# Where Git keeps branches in another format (reftable), HEAD always says ".invalid".
+case $line in
+  "ref: refs/heads/.invalid") ;;
+  "ref: refs/heads/"?*) printf '%s\n' "${$}{line#ref: refs/heads/}";;
+esac
+exit 0`;

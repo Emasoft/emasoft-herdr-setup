@@ -1,5 +1,7 @@
 // Runs the scripts and keeps what they said about files that haven't changed. `exec` comes in as an argument, so
 // Node can test this without Herdr.
+import { Branches, branchName } from "./branches.js";
+import { statusOf } from "./model.js";
 import { LIST, READ } from "./script.js";
 
 const RUN_MS = 10000;
@@ -11,7 +13,7 @@ const TERMINAL = /^t[0-9a-z]+$/;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const TRANSCRIPT = /^\.\/[^/]+\/(?:[0-9a-f-]{36}|[0-9a-f-]{36}\/subagents\/agent-([0-9a-f]+))\.jsonl$/;
 const META = /\/agent-([0-9a-f]+)\.meta\.json$/;
-const EMPTY = { first: null, last: null, models: {}, tool: null };
+const EMPTY = { first: null, last: null, models: {}, tool: null, reply: null, compacted: false };
 
 const text = (value) => (typeof value === "string" && value ? value : null);
 const time = (value) => Date.parse(value) || null;
@@ -38,8 +40,9 @@ function parseList(stdout) {
       const [sessionId, startedAt, entrypoint, status] = row;
       registry.push(row.length ? { sessionId, startedAt: startedAt ? Number(startedAt) : NaN, entrypoint, status } : null);
     } else if (kind === "A") {
-      const [path, type, task, model, parent, finished, stopped] = row;
-      rows.set(path, { type: decode(type) ?? "agent", task: decode(task) ?? "", parent: text(parent), model: decode(model), finished: finished === "true", stopped: stopped === "true" });
+      const [path, type, task, model, parent, finished, stopped, worktree] = row;
+      rows.set(path, { type: decode(type) ?? "agent", task: decode(task) ?? "", parent: text(parent), model: decode(model), finished: finished === "true", stopped: stopped === "true",
+        worktree: branchName(decode(worktree)) });
     }
     const [, stamp, size, mtime, inode, path] = /^F ((\d+):(\d+):(\d+)) (.+)$/.exec(line) ?? [];
     if (!path) continue;
@@ -58,8 +61,9 @@ function parseRead(stdout) {
   for (const line of stdout.split("\n")) {
     const [kind, path, ...rest] = line.split("\t");
     if (kind === "T") {
-      const [first, last, odd, tool, file] = rest;
-      files.set(path, { first: time(first), last: time(last), models: {}, odd: odd === "1", tool: tool ? { name: tool, file: decode(file) } : null });
+      const [first, last, odd, tool, file, model, effort, context, compacted] = rest;
+      files.set(path, { first: time(first), last: time(last), models: {}, odd: odd === "1", tool: tool ? { name: tool, file: decode(file) } : null,
+        reply: model ? { model, effort: text(effort), context: context ? Number(context) : null } : null, compacted: compacted === "1" });
     } else if (kind === "U") {
       const [model, ...counts] = rest;
       const [output, input, cacheRead, cacheWrite] = counts.map(Number);
@@ -89,6 +93,7 @@ export class Collector {
     this.failures = 0;
     this.files = new Map(); // path -> { stamp, size, inode, at, data, failures }
     this.agents = new Map(); // id -> the fields used from its meta.json
+    this.branches = new Branches({ exec, home, now });
   }
 
   /** Null when there is nothing new to say: not visible, a run is still going, or this run was dropped. The same
@@ -138,6 +143,8 @@ export class Collector {
       // The first run, or /clear: only now is it known which session's files to list.
       this.session = session.id;
       this.agents.clear();
+      // A subagent keeps its ID, but this may be another Claude in another folder.
+      this.branches.forget("main");
       list = parseList(await this.sh(LIST, terminal, session.id));
     }
     const { metas, transcripts } = list;
@@ -170,12 +177,17 @@ export class Collector {
       if (fields) this.agents.set(id, { id, ...fields });
       const agent = this.agents.get(id); // An empty or half-written file keeps what it said before.
       if (!agent) continue;
-      const { first, last, models, tool } = dataOf(id);
+      const { odd, first, last, ...data } = dataOf(id);
       // Until it writes its first line, it started when its meta.json did.
-      agents.push({ ...agent, first: first ?? ms, last: last ?? ms, models, tool });
+      agents.push({ ...agent, first: first ?? ms, last: last ?? ms, ...data });
     }
     if (metas.size && !agents.length) return { state: "unreadable" };
-    const { first, last, models, tool } = dataOf("main");
-    return { state: agents.length ? "ok" : "empty", session, main: { first, last, models, tool }, agents };
+    const { odd, ...main } = dataOf("main");
+
+    // The folder of an agent that ended may be on another branch by now.
+    const live = agents.filter((agent) => ["working", "quiet"].includes(statusOf(agent, session.startedAt, at)));
+    this.branches.follow(["main", ...live.map(({ id }) => id)].map((id) => [id, transcripts.get(id)?.path]).filter(([, path]) => path));
+    for (const agent of [main, ...agents]) agent.branch = this.branches.of(agent.id ?? "main");
+    return { state: agents.length ? "ok" : "empty", session, main, agents };
   }
 }

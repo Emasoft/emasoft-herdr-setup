@@ -1,0 +1,392 @@
+// Branch lookups: the real script in temporary folders, and when it runs with a made-up clock.
+import assert from "node:assert/strict";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test, { afterEach, beforeEach } from "node:test";
+import { Branches, branchName } from "../mods/subagents/branches.js";
+import { Collector } from "../mods/subagents/collect.js";
+import { BRANCH, LIST } from "../mods/subagents/script.js";
+
+const ROOT = process.getuid() === 0 && "root can read everything";
+const SECRET = "s3cret-folder";
+const TRANSCRIPT = "./-p/session.jsonl";
+
+let home;
+beforeEach(() => { home = realpathSync(mkdtempSync(join(tmpdir(), "subagents-"))); });
+afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+function write(path, content) {
+  const file = join(home, path);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, content);
+  return file;
+}
+const folder = (path) => { mkdirSync(join(home, path), { recursive: true }); return join(home, path); };
+const line = (entry) => JSON.stringify(entry) + "\n";
+const transcript = (...content) => write(".claude/projects/-p/session.jsonl", content.join(""));
+const head = (path, content = "ref: refs/heads/main\n") => write(`${path}/HEAD`, content);
+
+const run = (script = BRANCH) => new Promise((done) => execFile("/bin/sh", ["-c", script, "subagents", home, TRANSCRIPT], { timeout: 5000 }, (error, stdout, stderr) =>
+  done({ code: error ? error.code : 0, stdout, stderr })));
+/** What the script says for an agent in that folder. */
+async function look(path) {
+  transcript(line({ type: "user", cwd: path.startsWith("/") ? path : join(home, path) }));
+  const { code, stdout, stderr } = await run();
+  assert.equal(stderr, "");
+  return code || stdout.replace(/\n$/, "");
+}
+const FAILED = 4, UNKNOWN = 5;
+
+test("a repo, a subfolder, a submodule and a worktree", async () => {
+  head("repo/.git");
+  folder("repo/src/deep");
+  head("repo/.git/worktrees/wt", "ref: refs/heads/fix/a-b\n");
+  head("repo/.git/modules/sub", "ref: refs/heads/sub\n");
+  write("wt/.git", `gitdir: ${home}/repo/.git/worktrees/wt\n`);
+  folder("wt/src");
+  write("wt2/.git", "gitdir: ../repo/.git/worktrees/wt\n");
+  write("repo/sub/.git", "gitdir: ../.git/modules/sub");
+  folder("repo/empty/.git");
+  symlinkSync(join(home, "repo/src"), join(home, "link"));
+  const cases = { repo: "main", "repo/src/deep": "main", wt: "fix/a-b", "wt/src": "fix/a-b", wt2: "fix/a-b", "repo/sub": "sub", "repo/empty": "main", link: "main" };
+  for (const [path, branch] of Object.entries(cases)) assert.equal(await look(path), branch, path);
+});
+
+test("the same answer as git", { skip: !hasGit() && "no git here" }, async () => {
+  const git = (...args) => execFileSync("git", ["-c", "user.name=a", "-c", "user.email=a@b.c", "-c", "protocol.file.allow=always", ...args], { cwd: home, stdio: "pipe", env: { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: "1" } });
+  git("init", "-q", "-b", "one", "repo");
+  assert.equal(await look("repo"), "one", "before the first commit");
+  git("-C", "repo", "commit", "-q", "--allow-empty", "-m", "x");
+  git("-C", "repo", "worktree", "add", "-q", "-b", "two/2", "../wt");
+  git("-C", "repo", "submodule", "--quiet", "add", "-b", "one", join(home, "repo"), "sub");
+  assert.equal(await look("wt"), "two/2");
+  assert.equal(await look("repo/sub"), "one");
+  git("-C", "repo", "checkout", "-q", "--detach");
+  assert.equal(await look("repo"), "");
+});
+function hasGit() { try { execFileSync("git", ["--version"]); return true; } catch { return false; } }
+
+test("folders with spaces, quotes, backslashes and accents", async () => {
+  for (const name of ["my app", `it's "q"`, "a\\b\\", "\\n", "ñandú é", "$(touch x) `id` *", "-n", " x "]) {
+    head(`${name}/.git`, `ref: refs/heads/b-${name}\n`);
+    assert.equal(await look(name), `b-${name}`, name);
+    write(`wt-${name}/.git`, `gitdir: ../${name}/.git\n`);
+    assert.equal(await look(`wt-${name}`), `b-${name}`, `worktree of ${name}`);
+  }
+});
+
+test("no branch on a detached HEAD, outside a repo, or with reftable", async () => {
+  folder("none/src");
+  assert.equal(await look("none/src"), "");
+  assert.equal(await look("/"), "");
+  for (const [name, content] of Object.entries({ detached: `${"a1b2".repeat(10)}\n`, reftable: "ref: refs/heads/.invalid\n", tag: "ref: refs/tags/v1\n", nothing: "ref: refs/heads/\n" })) {
+    head(`${name}/.git`, content);
+    assert.equal(await look(name), "", name);
+  }
+  write("odd/.git", "something else\n");
+  assert.equal(await look("odd"), "");
+});
+
+test("only regular files are read", async () => {
+  folder("fifo/.git");
+  folder("dir/.git/HEAD");
+  execFileSync("mkfifo", [join(home, "fifo/.git/HEAD")]);
+  assert.equal(await look("fifo"), "");
+  assert.equal(await look("dir"), "");
+  folder("fifo2");
+  execFileSync("mkfifo", [join(home, "fifo2/.git")]);
+  assert.equal(await look("fifo2"), "");
+});
+
+test("a folder it can't look in is a failure, not a missing branch", { skip: ROOT }, async () => {
+  assert.equal(await look("gone"), FAILED);
+  head("repo/.git");
+  head("repo/inner/.git");
+  for (const path of ["repo/inner", "repo/inner/.git", "repo/inner/.git/HEAD"]) {
+    chmodSync(join(home, path), 0);
+    assert.equal(await look("repo/inner"), FAILED, path);
+    chmodSync(join(home, path), 0o755);
+  }
+  assert.equal(await look("repo/inner"), "main");
+});
+
+test("the latest folder in the transcript, also far from its end", async () => {
+  head("old/.git", "ref: refs/heads/old\n");
+  head("new/.git", "ref: refs/heads/new\n");
+  const cwd = (name) => line({ type: "user", cwd: join(home, name), gitBranch: "wrong" });
+  const fake = line({ type: "user", message: { content: JSON.stringify({ cwd: join(home, "old") }) }, toolUseResult: { cwd: join(home, "old") } });
+  const branch = async (...content) => { transcript(...content); const { code, stdout } = await run(); return code || stdout.trim(); };
+  assert.equal(await branch(cwd("old"), cwd("new")), "new");
+  assert.equal(await branch(cwd("new"), fake, line({ type: "mode" })), "new", "lines without one");
+  assert.equal(await branch(cwd("new"), cwd("old").slice(0, -5)), "new", "a half-written line");
+  assert.equal(await branch(cwd("new"), line({ type: "x", text: "x".repeat(1e6) })), "new", "a huge line after it");
+  assert.equal(await branch(line({ type: "mode" })), UNKNOWN);
+  assert.equal(await branch(""), UNKNOWN);
+  assert.equal(await branch(line({ cwd: "new" })), UNKNOWN, "not absolute");
+  assert.equal(await branch(line({ cwd: `${home}/new\nx` })), UNKNOWN, "a line break");
+  rmSync(join(home, ".claude/projects/-p/session.jsonl"));
+  assert.equal((await run()).code, FAILED);
+});
+
+test("a long line cut in the middle doesn't slow it down", async () => {
+  head("repo/.git");
+  // The last 4 MB start inside the first line's text, which then takes the place of structure.
+  transcript(line({ text: "{ a [b] ".repeat(4e5), cwd: home }), line({ cwd: join(home, "repo") }), line({ text: "x".repeat(2e6) }));
+  const started = performance.now();
+  assert.equal((await run()).stdout, "main\n");
+  assert.ok(performance.now() - started < 2000);
+});
+
+test("the folder never appears in the output or in an error", async () => {
+  const outputs = [];
+  const see = async (cwd) => { transcript(line({ type: "user", cwd })); outputs.push(JSON.stringify(await run())); };
+  const base = folder(SECRET);
+  await see(base);
+  await see(join(base, "gone"));
+  await see(`relative/${SECRET}`);
+  await see(`${base}\n${SECRET}`);
+  write(`${SECRET}/.git`, `gitdir: /nowhere/${SECRET}\n`);
+  await see(base);
+  write(`${SECRET}/.git`, `${SECRET}\n`);
+  await see(base);
+  rmSync(join(base, ".git"));
+  head(`${SECRET}/.git`, `${SECRET}\n`);
+  await see(base);
+  for (const path of [`${SECRET}/.git/HEAD`, `${SECRET}/.git`, SECRET]) {
+    chmodSync(join(home, path), 0);
+    await see(base);
+  }
+  chmodSync(base, 0o755);
+  chmodSync(join(base, ".git"), 0o755);
+  assert.equal(outputs.length, 10);
+  for (const output of outputs) assert.ok(!output.includes(SECRET) && !output.includes(home), output);
+});
+
+test("a name is safe to draw", () => {
+  assert.equal(branchName(`fix/"it's"\\n\n`), `fix/"it's"\\n`);
+  assert.equal(branchName("a\u001b[31mb\u0000\tc\u202e\u2028d\u0085"), "a[31mbcd");
+  assert.equal([...branchName("😀".repeat(500))].length, 200);
+  for (const raw of ["", "\n", "\u0007", null, undefined]) assert.equal(branchName(raw), null);
+});
+
+test("a blocked lookup leaves nothing running", async () => {
+  // A FIFO nobody writes to stands for a folder waiting for the user's permission.
+  for (const path of ["a/.git", "b/.git/HEAD"]) {
+    mkdirSync(dirname(join(home, path)), { recursive: true });
+    execFileSync("mkfifo", [join(home, path)]);
+    transcript(line({ cwd: join(home, path.split("/")[0]) }));
+    const opens = BRANCH.replaceAll('[ -f "$git', '[ -e "$git');
+    assert.notEqual(opens, BRANCH);
+    // Its own process group, to find whatever it started.
+    const child = spawn("/bin/sh", ["-c", opens, "subagents", home, TRANSCRIPT], { detached: true, stdio: "ignore" });
+    const closed = new Promise((done) => child.once("close", done));
+    const group = () => execFileSync("ps", ["-A", "-o", "pid=,pgid=,stat="], { encoding: "utf8" }).trim().split("\n").map((row) => row.trim().split(/\s+/))
+      .filter(([, pgid, stat]) => Number(pgid) === child.pid && !stat.startsWith("Z")).map(([pid]) => Number(pid));
+    await new Promise((done) => setTimeout(done, 700));
+    assert.deepEqual(group(), [child.pid], "only the shell waits");
+    child.kill("SIGKILL"); // Only the shell itself, not its group.
+    await closed;
+    assert.deepEqual(group(), []);
+  }
+});
+
+// A lookup per agent, answered by hand.
+function fake() {
+  const asked = [], clock = { now: 0 };
+  const branches = new Branches({ home: "/h", now: () => clock.now, exec: (_command, args, options) => new Promise((resolve, reject) => asked.push({ path: args[4], options, resolve, reject })) });
+  const tick = () => new Promise((done) => setImmediate(done));
+  const answer = async (index, stdout, code = 0) => { asked[index].resolve({ code, stdout, stderr: "" }); await tick(); };
+  const follow = (...ids) => branches.follow(ids.map((id) => [id, `./${id}`]));
+  return { asked, clock, branches, tick, answer, follow };
+}
+
+test("a blocked folder doesn't hold up the others", async () => {
+  const { asked, clock, branches, answer, follow } = fake();
+  follow("main", "stuck", "b");
+  assert.deepEqual(asked.map(({ path, options }) => [path, options.timeout]), [["./main", 2000], ["./stuck", 2000], ["./b", 2000]]);
+  await answer(0, "one\n");
+  await answer(2, "two\n");
+  assert.deepEqual(["main", "stuck", "b"].map((id) => branches.of(id)), ["one", null, "two"]);
+  clock.now = 5000;
+  follow("main", "stuck", "b");
+  assert.deepEqual(asked.slice(3).map(({ path }) => path), ["./main", "./b"]);
+});
+
+test("a folder that doesn't answer or refuses is asked again ever less often, and a late yes is picked up", async () => {
+  const ways = {
+    "never answers": async () => {},
+    "times out": async ({ asked, tick }) => { asked.at(-1).reject(new Error("timeout")); await tick(); },
+    refuses: ({ asked, answer }) => answer(asked.length - 1, "", 4),
+    "is killed": ({ asked, answer }) => answer(asked.length - 1, "", null),
+  };
+  for (const [name, fail] of Object.entries(ways)) {
+    const all = fake(), { asked, clock, branches, answer, follow } = all, times = [];
+    for (; clock.now < 20 * 60000; clock.now += 2000) {
+      const before = asked.length;
+      follow("a");
+      if (asked.length > before) { times.push(clock.now); await fail(all); }
+    }
+    const waits = times.slice(1).map((time, i) => Math.round((time - times[i]) / 60000));
+    assert.deepEqual(waits, [1, 2, 4, 5, 5], name);
+    clock.now += 5 * 60000;
+    follow("a");
+    const late = asked.length - 1;
+    await answer(late, "main\n");
+    assert.equal(branches.of("a"), "main", name);
+    clock.now += 5000;
+    follow("a");
+    assert.equal(asked.length, late + 2, `${name}: back to normal`);
+    await answer(late + 1, "", 4);
+    assert.equal(branches.of("a"), "main", `${name}: a failure keeps the last one`);
+  }
+});
+
+test("an answer after the limit is ignored", async () => {
+  const { asked, clock, branches, answer, follow } = fake();
+  follow("a");
+  clock.now = 2001; // For example, the Mac slept.
+  await answer(0, "old\n");
+  assert.equal(branches.of("a"), null);
+  clock.now = 10000;
+  follow("a");
+  assert.equal(asked.length, 1);
+});
+
+test("a transcript that doesn't say the folder yet is asked again soon", async () => {
+  const { asked, clock, branches, answer, follow } = fake();
+  follow("a");
+  await answer(0, "", 5);
+  clock.now = 5000;
+  follow("a");
+  assert.equal(asked.length, 2);
+  await answer(1, "main\n");
+  clock.now = 10000;
+  follow("a");
+  await answer(2, "", 0);
+  assert.equal(branches.of("a"), null, "it left the repo");
+});
+
+test("many agents take turns", async () => {
+  const { asked, clock, answer, follow } = fake(), ids = Array.from({ length: 30 }, (_, i) => `a${i}`);
+  for (; clock.now < 20000; clock.now += 2000) {
+    const before = asked.length;
+    follow(...ids);
+    assert.ok(asked.length - before <= 8);
+    for (let i = before; i < asked.length; i++) await answer(i, "main\n");
+  }
+  assert.equal(new Set(asked.map(({ path }) => path)).size, 30);
+});
+
+test("an agent that ended keeps its branch, though a lookup was under way", async () => {
+  const { asked, clock, branches, answer, follow } = fake();
+  follow("a", "b");
+  await answer(0, "seen\n");
+  clock.now = 5000;
+  follow("a", "b");
+  follow();
+  for (const [i] of asked.entries()) await answer(i, "other\n");
+  assert.deepEqual([branches.of("a"), branches.of("b")], ["seen", null]);
+});
+
+// The same, through the collector: what the files say decides who is followed.
+const S1 = "11111111-1111-4111-8111-111111111111", S2 = "22222222-2222-4222-8222-222222222222";
+const START = Date.parse("2026-01-01T10:00:00.000Z");
+
+function session() {
+  const state = { now: START + 60000, id: S1, startedAt: START, branch: "one", agents: {}, claude: true, broken: false, asked: [] };
+  const list = () => {
+    if (!state.claude) return "";
+    const base = `./-p/${state.id}`, where = (id) => `./-p/${state.agents[id].in ?? state.id}/subagents/agent-${id}`;
+    const rows = [`S\t${state.id}\t${state.startedAt}\tcli\tbusy`, `F 1:${state.now}:1 ${base}.jsonl`];
+    for (const [id, agent] of Object.entries(state.agents)) {
+      rows.push(`A\t${base}/subagents/agent-${id}.meta.json\tExplore\tTask\t\t\t${agent.finished ?? ""}\t\t${agent.worktree ?? ""}`,
+        `F 1:${START / 1000}:2 ${base}/subagents/agent-${id}.meta.json`, `F 1:${START / 1000}:3 ${where(id)}.jsonl`);
+    }
+    return rows.join("\n");
+  };
+  const exec = async (_command, [, script, , , ...args]) => {
+    if (script === LIST) return { code: 0, stdout: list() };
+    if (script !== BRANCH) return { code: 0, stdout: args.map((path) => `T\t${path}\t2026-01-01T10:00:01Z\t${new Date(state.last ?? state.now).toISOString()}\t0\t\t\tclaude-a\thigh\t5\t0`).join("\n") };
+    state.asked.push(args[0]);
+    if (state.broken) return new Promise(() => {});
+    return { code: 0, stdout: `${state.branch}\n` };
+  };
+  const open = () => {
+    const c = new Collector({ exec, home: "/h", now: () => state.now });
+    return async (ms = 6000) => {
+      state.now += ms;
+      await c.collect("t1");
+      await new Promise((done) => setImmediate(done));
+      const result = await c.collect("t1"); // Found by the lookups of the one before.
+      return { ...Object.fromEntries((result.agents ?? []).map(({ id, branch }) => [id, branch])), main: result.main?.branch, result };
+    };
+  };
+  return { state, open };
+}
+
+test("an agent that ends while its tab is hidden keeps the last branch seen, or has none", async () => {
+  const { state, open } = session(), collect = open();
+  state.agents = { a1: {} };
+  assert.deepEqual([(await collect()).a1], ["one"]);
+  Object.assign(state, { branch: "two", agents: { a1: { finished: true }, b2: { finished: true } } });
+  const { a1, b2, main } = await collect(60000);
+  assert.deepEqual([a1, b2, main], ["one", null, "two"]);
+  state.agents.a1 = {}; // Resumed.
+  assert.equal((await collect()).a1, "two");
+});
+
+test("a quiet agent is followed too, and the main session though nothing changes", async () => {
+  const { state, open } = session(), collect = open();
+  state.last = state.now;
+  state.agents = { a1: {} };
+  await collect();
+  state.branch = "two";
+  const { a1, main, result } = await collect(6 * 60000);
+  assert.deepEqual([a1, main], ["two", "two"]);
+  assert.ok(state.now - result.agents[0].last > 5 * 60000);
+});
+
+test("after /clear an agent keeps its branch, and the main session starts again", async () => {
+  const { state, open } = session(), collect = open();
+  state.agents = { a1: {}, b2: {} };
+  await collect();
+  Object.assign(state, { id: S2, branch: "two", broken: true, agents: { a1: { in: S1 }, b2: { finished: true } } });
+  const { a1, b2, main } = await collect(1000);
+  assert.deepEqual([a1, b2, main], ["one", "one", null]);
+  state.broken = false;
+  const later = await collect(120000);
+  assert.deepEqual([later.a1, later.b2, later.main], ["two", "one", "two"]);
+  assert.ok(state.asked.includes(`./-p/${S1}/subagents/agent-a1.jsonl`), "its transcript is still in the old folder");
+});
+
+test("Claude closed with an agent running: its branch stays as it was", async () => {
+  const { state, open } = session(), collect = open();
+  state.agents = { a1: {} };
+  state.last = state.now + 6000;
+  await collect();
+  state.claude = false;
+  assert.equal((await collect()).result.state, "none");
+  Object.assign(state, { claude: true, startedAt: state.now, branch: "two" });
+  const { a1, main } = await collect();
+  assert.deepEqual([a1, main], ["one", "two"]);
+});
+
+test("reopening the panel forgets the branches of finished agents", async () => {
+  const { state, open } = session();
+  state.agents = { a1: {}, b2: {} };
+  await open()();
+  state.agents.a1 = { finished: true };
+  const { a1, b2, main } = await open()();
+  assert.deepEqual([a1, b2, main], [null, "one", "one"]);
+});
+
+test("a lookup that hangs or fails doesn't affect the rest", async () => {
+  const { state, open } = session(), collect = open();
+  state.agents = { a1: { worktree: "agent-a1" } };
+  state.broken = true;
+  const { result } = await collect();
+  assert.equal(result.state, "ok");
+  assert.deepEqual([result.agents[0].reply, result.agents[0].worktree, result.agents[0].branch], [{ model: "claude-a", effort: "high", context: 5 }, "agent-a1", null]);
+});

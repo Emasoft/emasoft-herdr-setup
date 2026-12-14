@@ -58,11 +58,20 @@ test("callers in a circle still show every agent once", () => {
   assert.deepEqual(shape(root), { main: [{ a: [{ b: [{ c: ["d"] }] }] }] });
 });
 
-test("the model is the one with the most output, or the one asked for", () => {
-  const model = (fields) => buildTree(data(agent("a", fields)), NOW).children[0].model;
-  assert.equal(model({ model: "opus", models: { x: tokens(1), y: tokens(5) } }), "y");
-  assert.equal(model({ model: "opus" }), "opus");
-  assert.equal(model({}), null);
+test("each node describes its last reply and its branch", () => {
+  const about = ({ model, effort, context, replied, compacted, branch, worktree }) => [model, effort, context, replied, compacted, branch, worktree];
+  const of = (fields) => about(buildTree(data(agent("a", fields)), NOW).children[0]);
+  const reply = { model: "y", effort: "high", context: 129000 };
+  assert.deepEqual(of({ model: "opus", models: { x: tokens(9), y: tokens(5) }, reply, branch: "main" }), ["y", "high", 129000, true, false, "main", false]);
+  assert.deepEqual(of({ reply: { ...reply, effort: null, context: null }, compacted: true }), ["y", null, null, true, true, null, false]);
+  assert.deepEqual(of({ model: "opus" }), ["opus", null, null, false, false, null, false], "the model asked for, until it replies");
+  assert.deepEqual(of({}), [null, null, null, false, false, null, false]);
+  assert.deepEqual(of({ worktree: "agent-1", branch: "fix" }).slice(-2), ["fix", true]);
+  assert.deepEqual(of({ worktree: "agent-1", branch: null }).slice(-2), ["agent-1", true]);
+
+  const value = data();
+  Object.assign(value.main, { reply, branch: "main" });
+  assert.deepEqual(about(buildTree(value, NOW)), ["y", "high", 129000, true, false, "main", false]);
 });
 
 test("each caller keeps its running agents and the 3 that finished last", () => {
