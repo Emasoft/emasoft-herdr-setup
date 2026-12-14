@@ -18,6 +18,8 @@ The [plan](docs/plan-v1.md#files) lists every file and what it does. Tests are i
 
 Run `npm test`. CI can't run Herdr, so it only runs the tests and a syntax check. If your change affects what the mod does in the app, also run `herdr-app check mods/subagents` and try it in Herdr.
 
+If you change the Claude Code plugin, also run `claude plugin test claude-plugin` and `claude plugin validate claude-plugin`.
+
 Please keep to these rules:
 
 - The mod stays read-only. It never writes to `~/.claude`, and adds no hooks or settings to Claude Code.

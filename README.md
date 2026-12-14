@@ -15,6 +15,7 @@ You need:
 - The Herdr desktop app on macOS. Built against version 0.1.21 and Claude Code 2.1.346.
 - The `herdr-app` command. Check with `herdr-app status`, which must work while Herdr is open.
 - [Node.js](https://nodejs.org) 20 or newer, and Git.
+- Claude Code 2.1.333 or newer, only for the optional plugin that saves your plan limits.
 
 With Herdr open, run:
 

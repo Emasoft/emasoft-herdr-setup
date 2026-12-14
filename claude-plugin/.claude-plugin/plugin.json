@@ -1,0 +1,9 @@
+{
+  "name": "bc-plan-limits",
+  "version": "0.1.0",
+  "description": "Saves the plan's 5-hour and weekly usage to a small local file for the bc-herdr-subagents panel",
+  "author": { "name": "nemesis312" },
+  "repository": "https://github.com/nemesis312/bc-herdr-subagents",
+  "license": "MIT",
+  "engines": { "claude-code": ">=2.1.333" }
+}
