@@ -142,10 +142,10 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 
 ### 4. Model and positions [3]
 
-- [ ] Builds the tree from `parentAgentId`. An agent whose caller is missing hangs from the main session.
-- [ ] Applies the status table and the folding rule.
-- [ ] Positions the chart when every box fits at 176 px or more, and the indented tree otherwise. Boxes never overlap, tested at 280, 480, 720 and 1200 px.
-- [ ] Usage totals per model and per agent match the collector.
+- [x] Builds the tree from `parentAgentId`. An agent whose caller is missing hangs from the main session.
+- [x] Applies the status table and the folding rule.
+- [x] Positions the chart when every box fits at 176 px or more, and the indented tree otherwise. Boxes never overlap, tested at 280, 480, 720 and 1200 px.
+- [x] Usage totals per model and per agent match the collector.
 
 ### 5. Chart panel [5]
 

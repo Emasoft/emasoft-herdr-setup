@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { after, afterEach, before, beforeEach } from "node:test";
 import { Collector, pickSession } from "../mods/subagents/collect.js";
+import { usageByModel } from "../mods/subagents/model.js";
 import { LIST, READ } from "../mods/subagents/script.js";
 
 const NEW = "11111111-1111-4111-8111-111111111111", OLD = "22222222-2222-4222-8222-222222222222", SIDE = "33333333-3333-4333-8333-333333333333";
@@ -185,6 +186,17 @@ test("tokens count once per message, with its last value, and per model", async 
     said("msg_4", 5, usage(0), undefined, "<synthetic>"),
   ));
   assert.deepEqual((await collector().collect("t1c")).main.models, { "claude-a": tokens(32, 6, 7, 8), "claude-b": tokens(4) });
+});
+
+test("the usage panel's totals match the transcripts", async () => {
+  register(claude);
+  main(lines(said("msg_1", 1, usage(10, 1, 2, 3)), said("msg_2", 2, usage(1), undefined, "claude-b")));
+  meta("a1");
+  transcript("a1", lines(said("msg_3", 1, usage(2)), said("msg_3", 2, usage(20, 1, 1, 1))));
+  assert.deepEqual(usageByModel(await collector().collect("t1c")), [
+    { model: "claude-a", ...tokens(30, 2, 3, 4), agents: [{ id: "a1", type: "Explore", task: "Task a1", ...tokens(20, 1, 1, 1) }, { id: "main", type: "main", task: "", ...tokens(10, 1, 2, 3) }] },
+    { model: "claude-b", ...tokens(1), agents: [{ id: "main", type: "main", task: "", ...tokens(1) }] },
+  ]);
 });
 
 test("text and tool data that imitate usage are not counted", async () => {
