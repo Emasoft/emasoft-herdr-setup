@@ -4,9 +4,9 @@
 
 A panel for the [Herdr](https://herdr.dev) desktop app that shows the subagents of the Claude Code session in the current tab: which ones are running, who called whom, which model, effort, context and branch each one has, how much of your plan limits is used, and how many tokens each model has used.
 
-![The panel: a chart of agents with lines from caller to callee, each with model, effort, context and branch, the details of one, a Plan limits section with 5-hour and weekly bars, and token bars per model](docs/images/panel.png)
+![The panel for a session with 33 finished agents: Claude's box with lines to its last two agents and to a box that says 31 done, the details of Claude, Plan limits with 28% and 10% used, and token bars per model](docs/images/panel.png)
 
-*Made-up session.*
+*A real session: the one that built this version.*
 
 ## Install
 
@@ -47,6 +47,10 @@ Press `Cmd+Shift+A`, or choose "Show subagents" in the command palette. The pane
 ### What each box shows
 
 Each agent's box has its model, effort, context and branch, for example `Sonnet 5.5 · high · CTX 129k`.
+
+![Five agents at work: lines go from each caller to the agents it called, dashed while they are working, and each box has a model, effort, context and branch](docs/images/working.png)
+
+*A made-up session.*
 
 - Model, effort and context all come from the agent's last reply, so they change only when it replies again. Context is that reply's size in tokens, not a percentage.
 - A part that isn't known is left out: no effort, no branch, or no context right after a compaction. Before the first reply, the box says it is waiting for it.
