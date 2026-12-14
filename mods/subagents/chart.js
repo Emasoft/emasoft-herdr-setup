@@ -1,5 +1,5 @@
 // Draws the boxes, the lines between them, and the details of the selected one.
-import { PathBuilder, div } from "gpui-kit";
+import { PathBuilder, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { drawOnce, place } from "./place.js";
 
@@ -26,19 +26,32 @@ export function chart({ tree, selected }, width, t, scroll, onClick) {
   return div().id("subagents-chart").w_full().h(placed.height).min_h(0).overflow_y_scrollbar().child(canvas);
 }
 
-function agentBox({ name, initials, family, task, status, text }, t) {
+function agentBox({ name, initials, family, task, status, text, reply, branch }, t) {
   const color = statusColor(status, t);
-  return h_flex().px(9).gap(9).items_center().border_color(color)
-    .child(div().flex_none().size(32).rounded(16).flex().items_center().justify_center().bg(modelColor(family, t)).text_color(t.surface).text_size(12).font_bold().child(initials))
-    .child(v_flex().flex_1().min_w(0).text_size(12).line_height("15px")
-      .child(div().truncate().text_size(13).line_height("17px").font_semibold().child(name))
-      .when(Boolean(task), (el) => el.child(div().truncate().child(task)))
-      .child(h_flex().gap(5).items_center().text_color(status === "working" || status === "done" ? color : t.muted)
-        .child(div().flex_none().size(6).rounded(3).bg(color).when(status === "working", (el) => el.loop("opacity", { from: 0.25, to: 1, period: 1400 })))
-        .child(div().flex_1().min_w(0).truncate().child(text))));
+  return v_flex().px(9).gap(5).justify_center().border_color(color).text_size(12).line_height("15px")
+    .child(h_flex().gap(9).items_center()
+      .child(div().flex_none().size(32).rounded(16).flex().items_center().justify_center().bg(modelColor(family, t)).text_color(t.surface).font_bold().child(initials))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(13).line_height("17px").font_semibold().child(name))
+        .when(Boolean(task), (el) => el.child(div().truncate().child(task)))
+        .child(h_flex().gap(5).items_center().text_color(status === "working" || status === "done" ? color : t.muted)
+          .child(div().flex_none().size(6).rounded(3).bg(color).when(status === "working", (el) => el.loop("opacity", { from: 0.25, to: 1, period: 1400 })))
+          .child(div().flex_1().min_w(0).truncate().child(text)))))
+    .when(Boolean(reply.start || reply.end || branch), (el) => el.child(v_flex().text_color(t.muted)
+      .when(Boolean(reply.start || reply.end), (el) => el.child(cut(reply.start, reply.end)))
+      .when(Boolean(branch), (el) => el.child(branchLine(branch, t)))));
 }
 
-const doneBox = ({ folded }, t) => h_flex().items_center().justify_center().border_color(t.border).text_size(12).text_color(t.muted)
+/** One line of text. When it doesn't fit, only `start` is cut. */
+const cut = (start, end) => h_flex().min_w(0)
+  .child(div().min_w(0).truncate().child(start))
+  .when(Boolean(end), (el) => el.child(div().flex_none().child(end)));
+
+const branchLine = ({ name, worktree }, t) => h_flex().min_w(0).gap(4).items_center()
+  .child(svg("mods/subagents/branch.svg").flex_none().w(10).h(12).text_color(t.muted))
+  .child(div().flex_1().min_w(0).child(cut(name, worktree ? " · worktree" : "")));
+
+const doneBox = ({ folded }, t) => h_flex().items_center().justify_center().border_color(t.input).text_size(12).text_color(t.muted)
   .hover((s) => s.text_color(t.foreground)).child(`✓ ${folded} done`);
 
 /** One element per look, not per line. Where lines overlap, the working one wins. */
@@ -70,5 +83,5 @@ export function details({ name, task, facts }, t) {
     .child(h_flex().gap(8)
       .child(div().flex_none().max_w("60%").truncate().font_semibold().child(name))
       .child(div().flex_1().min_w(0).truncate().child(task)))
-    .child(h_flex().flex_wrap().gap_x(18).gap_y(2).text_size(12).text_color(t.muted).children(facts.map((fact) => div().max_w_full().truncate().child(fact))));
+    .child(h_flex().flex_wrap().gap_x(18).gap_y(2).text_size(12).text_color(t.muted).children(facts.map((fact) => div().max_w_full().truncate().child(typeof fact === "string" ? fact : branchLine(fact, t)))));
 }

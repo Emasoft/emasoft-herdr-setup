@@ -1,12 +1,15 @@
 // Positions boxes and lines for a given width, in pixels. No Herdr imports, so Node can test it.
 
 const PAD = 12;
-const CHART = { min: 176, max: 240, height: 76, gap: 16, level: 44 }; // `level`: room for the lines between rows.
+const CHART = { min: 204, max: 240, height: 96, gap: 16, level: 44 }; // `level`: room for the lines between rows.
 const ROWS = { columns: 3, level: 32, indent: 16, trunk: 7 }; // `trunk`: how far left of its rows a caller's line goes down.
-const TREE = { min: 160, height: 56, gap: 8, indent: 24 };
+const TREE = { min: 160, height: 92, gap: 8, indent: 24 };
+const FOLDED = 36; // The height of a "done" box.
 
 const leaves = (node) => node.children.reduce((sum, child) => sum + leaves(child), 0) || 1;
 const depthOf = (node) => node.children.reduce((most, child) => Math.max(most, 1 + depthOf(child)), 0);
+
+const heightOf = (node, full) => (node.folded ? FOLDED : full);
 
 /** Where everything goes: `boxes` are { node, x, y, width, height } and `lines` are { from, to, points }, with node ids and
  *  the points from the caller to the agent.
@@ -26,11 +29,11 @@ function chart(root, width, slot) {
   const add = (node, left, depth) => {
     const count = leaves(node);
     const room = count * slot + (count - 1) * CHART.gap;
-    const placed = { node, x: left + (room - box) / 2, y: PAD + depth * (CHART.height + CHART.level), width: box, height: CHART.height };
+    const placed = { node, x: left + (room - box) / 2, y: PAD + depth * (CHART.height + CHART.level), width: box, height: heightOf(node, CHART.height) };
     boxes.push(placed);
     for (const child of node.children) {
       const to = add(child, left, depth + 1);
-      lines.push({ from: node.id, to: child.id, points: [[placed.x + box / 2, placed.y + CHART.height], [to.x + box / 2, to.y]] });
+      lines.push({ from: node.id, to: child.id, points: [[placed.x + box / 2, placed.y + placed.height], [to.x + box / 2, to.y]] });
       left += leaves(child) * (slot + CHART.gap);
     }
     return placed;
@@ -65,13 +68,15 @@ function rowsOf(children, columns) {
 
 function rows(root, width, box) {
   const boxes = [], lines = [], center = width / 2;
-  // The last box added is always the lowest.
-  const bottom = () => boxes.at(-1).y + CHART.height;
+  // A "done" box is low, so the last box added isn't always the lowest.
+  let bottom = 0;
   const add = (node, x, y, left) => {
-    boxes.push({ node, x, y, width: box, height: CHART.height });
-    const start = bottom(), first = start + ROWS.level / 2, trunk = left - ROWS.trunk;
+    const height = heightOf(node, CHART.height), start = y + height;
+    boxes.push({ node, x, y, width: box, height });
+    bottom = Math.max(bottom, start);
+    const first = start + ROWS.level / 2, trunk = left - ROWS.trunk;
     for (const row of rowsOf(node.children, columnsIn(width - 2 * left))) {
-      const bus = bottom() + ROWS.level / 2, top = bottom() + ROWS.level;
+      const bus = bottom + ROWS.level / 2, top = bottom + ROWS.level;
       // Rows after the first are reached through the margin, where there are no boxes.
       const around = bus === first ? [] : [[trunk, first], [trunk, bus]];
       for (const [i, child] of row.entries()) {
@@ -82,7 +87,7 @@ function rows(root, width, box) {
     }
   };
   add(root, center - box / 2, PAD, PAD);
-  return { mode: "rows", boxes, lines, width, height: bottom() + PAD };
+  return { mode: "rows", boxes, lines, width, height: bottom + PAD };
 }
 
 function tree(root, width) {
@@ -90,18 +95,20 @@ function tree(root, width) {
   const room = Math.max(0, width - 2 * PAD);
   // Deep trees indent less, so the deepest box keeps a readable width.
   const indent = Math.min(TREE.indent, Math.max(0, room - TREE.min) / (depthOf(root) || 1));
+  let next = PAD;
   const add = (node, depth) => {
-    const placed = { node, x: PAD + depth * indent, y: PAD + boxes.length * (TREE.height + TREE.gap), width: room - depth * indent, height: TREE.height };
+    const placed = { node, x: PAD + depth * indent, y: next, width: room - depth * indent, height: heightOf(node, TREE.height) };
     boxes.push(placed);
+    next += placed.height + TREE.gap;
     for (const child of node.children) {
       const to = add(child, depth + 1);
-      const x = placed.x + indent / 2, y = to.y + TREE.height / 2;
-      lines.push({ from: node.id, to: child.id, points: [[x, placed.y + TREE.height], [x, y], [to.x, y]] });
+      const x = placed.x + indent / 2, y = to.y + to.height / 2;
+      lines.push({ from: node.id, to: child.id, points: [[x, placed.y + placed.height], [x, y], [to.x, y]] });
     }
     return placed;
   };
   add(root, 0);
-  return { mode: "tree", boxes, lines, width, height: PAD + boxes.length * (TREE.height + TREE.gap) - TREE.gap + PAD };
+  return { mode: "tree", boxes, lines, width, height: next - TREE.gap + PAD };
 }
 
 const near = (a, b) => Math.abs(a - b) < 0.01;

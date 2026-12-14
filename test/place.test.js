@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { foldTree } from "../mods/subagents/model.js";
 import { drawOnce, place } from "../mods/subagents/place.js";
 
 const WIDTHS = [280, 480, 720, 1200];
 const node = (id, ...children) => ({ id, children });
+const folded = (caller) => ({ ...node(`done:${caller}`), folded: 4 });
 const many = (count, prefix = "a") => Array.from({ length: count }, (_, i) => node(`${prefix}${i}`));
 const deep = (levels) => (levels ? node(`d${levels}`, deep(levels - 1)) : node("d0"));
 const TREES = {
@@ -16,7 +18,19 @@ const TREES = {
   nested: node("main", ...many(2), node("b", ...many(5, "c")), ...many(4, "d")),
   nestedTwice: node("main", node("a", ...many(2, "b"), node("c", ...many(4, "d"))), ...many(4, "e")),
   deep: node("main", deep(30), ...many(2)),
+  foldedAlone: node("main", folded("main")),
+  foldedBeside: node("main", ...many(2), folded("main")),
+  foldedInNewRow: node("main", ...many(3), folded("main")),
+  foldedAmong: node("main", node("a", ...many(1, "b"), folded("a")), folded("x"), node("c", folded("c")), ...many(2, "d"), folded("main")),
 };
+
+// The low "done" box as the panel makes it, and the same agents once it's opened.
+const finished = (id, ...children) => ({ ...node(id, ...children), status: "done", last: 0 });
+const working = (id, ...children) => ({ ...node(id, ...children), status: "working" });
+const session = working("main", finished("a"), finished("b", finished("b1")), working("c", finished("c1"), finished("c2"), working("c3")), finished("d"), working("e"));
+TREES.closed = foldTree(session, 1e9);
+TREES.opened = foldTree(session, 1e9, new Set(["main", "c"]));
+TREES.halfOpened = foldTree(session, 1e9, new Set(["main"]));
 
 // Always the same trees, so a failure can be repeated.
 let seed = 1;
@@ -28,6 +42,7 @@ for (let i = 0; i < 60; i++) {
     nodes[random(3) ? 0 : random(nodes.length)].children.push(added);
     nodes.push(added);
   }
+  for (const caller of nodes) if (!random(4)) caller.children.push(folded(caller.id));
   TREES[`random ${i}`] = nodes[0];
 }
 
@@ -54,7 +69,9 @@ for (const width of WIDTHS) {
       for (const [i, box] of boxes.entries()) {
         assert.ok(box.x >= 0 && box.x + box.width <= width + 0.001, `${box.node.id} is inside the width`);
         assert.ok(box.y >= 0 && box.y + box.height <= height, `${box.node.id} is inside the height`);
-        assert.ok(box.width >= (mode === "chart" ? 176 : 159.999), `${box.node.id} is wide enough`);
+        assert.ok(box.width >= { chart: 204, rows: 203.999, tree: 159.999 }[mode], `${box.node.id} is wide enough`);
+        assert.ok(mode === "tree" || box.width <= 240, `${box.node.id} isn't too wide`);
+        assert.equal(box.height, box.node.folded ? 36 : mode === "tree" ? 92 : 96);
         for (const other of boxes.slice(i + 1)) assert.ok(!overlap(box, other), `${box.node.id} and ${other.node.id} don't overlap`);
       }
       const at = new Map(boxes.map((box) => [box.node.id, box]));
@@ -84,14 +101,14 @@ for (const width of WIDTHS) {
   }
 }
 
-test("a chart when every box fits at 176 px, rows when 2 columns do, a tree otherwise", () => {
+test("a chart when every box fits at 204 px, rows when 2 columns do, a tree otherwise", () => {
   const modes = (root) => WIDTHS.map((width) => place(root, width).mode);
   assert.deepEqual(modes(TREES.alone), ["chart", "chart", "chart", "chart"]);
   assert.deepEqual(modes(TREES.three), ["tree", "rows", "chart", "chart"]);
-  assert.deepEqual(modes(TREES.uneven), ["tree", "rows", "rows", "chart"]);
+  assert.deepEqual(modes(TREES.uneven), ["tree", "tree", "rows", "rows"]);
   assert.deepEqual(modes(TREES.wide), ["tree", "rows", "rows", "rows"]);
   assert.deepEqual(modes(TREES.deep), ["tree", "tree", "chart", "chart"], "nesting leaves no room for 2 columns");
-  const columns = (count) => count * 176 + (count - 1) * 16 + 2 * 12;
+  const columns = (count) => count * 204 + (count - 1) * 16 + 2 * 12;
   assert.equal(place(TREES.three, columns(3)).mode, "chart");
   assert.equal(place(TREES.three, columns(3) - 1).mode, "rows");
   assert.equal(place(TREES.three, columns(2)).mode, "rows");
@@ -115,8 +132,23 @@ test("an agent that called others has its own row, with them right below", () =>
 });
 
 test("every row is centered", () => {
-  for (const width of [480, 720]) {
-    for (const row of rowsOf(place(TREES.nestedTwice, width))) assert.ok(Math.abs(row[0].x + row.at(-1).x + row[0].width - width) < 0.01);
+  for (const [name, width] of [["nested", 480], ["nestedTwice", 720]]) {
+    for (const row of rowsOf(place(TREES[name], width))) assert.ok(Math.abs(row[0].x + row.at(-1).x + row[0].width - width) < 0.01);
+  }
+});
+
+test("a row below a low box starts under the tallest box of the one above", () => {
+  const placed = place(node("main", node("a", ...many(1, "b"), folded("a")), ...many(1, "c")), 480);
+  assert.deepEqual(rowsIn(placed), ["main", "a", "b0 done:a", "c0"]);
+  const [, , full, low, next] = placed.boxes;
+  assert.equal(low.y, full.y);
+  assert.equal(next.y, full.y + 96 + 32);
+});
+
+test("a low box leaves no empty room below it", () => {
+  for (const width of WIDTHS) {
+    const { boxes, height } = place(TREES.foldedAlone, width), low = boxes.at(-1);
+    assert.equal(height, low.y + 36 + 12);
   }
 });
 
@@ -127,7 +159,7 @@ test("status and tool don't move anything", () => {
 });
 
 test("drawOnce draws every part once, for the first line that uses it", () => {
-  for (const [name, width] of [["nested", 720], ["nestedTwice", 480], ["wide", 480], ["random 7", 480], ["deep", 280]]) {
+  for (const [name, width] of [["nested", 720], ["nestedTwice", 480], ["wide", 480], ["random 7", 480], ["deep", 280], ["foldedAmong", 480], ["foldedAmong", 280], ["opened", 720]]) {
     const { lines, mode } = place(TREES[name], width);
     assert.notEqual(mode, "chart", name);
     // Any order must do: it depends on which agents are working.

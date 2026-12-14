@@ -6,7 +6,7 @@ import { checking, closeOverlay, exec, focused, home, panes, props, run, setting
 import { usageBars } from "./bars.js";
 import { chart, details } from "./chart.js";
 import { Collector } from "./collect.js";
-import { agentName, initials, modelLabel, statusText, tokens, toolText } from "./labels.js";
+import { agentName, branchOf, initials, modelLabel, replyFacts, replyText, statusText, tokens, toolText } from "./labels.js";
 import { buildTree, foldTree, usageByModel } from "./model.js";
 import { Sessions } from "./session.js";
 import { findClaude, findTab, toggleSteps } from "./tabs.js";
@@ -78,7 +78,8 @@ export default class Subagents extends View {
     root.task = this.title;
     const box = (node) => {
       const name = agentName(node.type);
-      return { name, initials: initials(name), family: modelOf(node.model).family, task: node.task, status: node.status, text: statusText(node) };
+      return { name, initials: initials(name), family: modelOf(node.model).family, task: node.task, status: node.status, text: statusText(node),
+        reply: replyText(node), branch: branchOf(node) };
     };
     const draw = (node) => ({ id: node.id, caller: node.caller, folded: node.folded, ...(node.folded ? {} : box(node)), children: node.children.map(draw) });
 
@@ -94,6 +95,7 @@ export default class Subagents extends View {
         facts: [
           node === root ? "Main session" : `Called by ${agentName(byId.get(node.caller).type)}`,
           modelOf(node.model).name,
+          ...replyFacts(node),
           `${sum("output")} tokens out`, `${sum("input")} in`, `${sum("cacheRead", "cacheWrite")} cache`,
           statusText({ ...node, tool: null }),
           node.tool && (node.status === "working" || node.status === "quiet") && `Now: ${toolText(node.tool)}`,

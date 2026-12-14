@@ -18,8 +18,11 @@ export function initials(name) {
   return letters.join("").toUpperCase();
 }
 
+const ALIASES = ["opus", "sonnet", "haiku", "fable"]; // What an agent is asked to run on, until a reply says which version it was.
+
 /** "claude-opus-5-5" is { name: "Opus 5.5", family: "opus" }. A model that isn't named that way keeps its own name. */
 export function modelLabel(id) {
+  if (ALIASES.includes(id)) return { name: capital(id), family: id };
   const now = /^claude-([a-z]+)(?:-(\d{1,2}))?(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(id);
   const before = /^claude-(\d)(?:-(\d{1,2}))?-([a-z]+)(?:-\d{8})?$/.exec(id); // claude-3-5-sonnet-20241022
   const [family, major, minor] = now ? now.slice(1) : before ? [before[3], before[1], before[2]] : [];
@@ -41,6 +44,31 @@ export function tokens(count) {
   const [value, unit] = count < 999500 ? [count / 1000, "k"] : [count / 1e6, "M"];
   return (value < 99.95 ? value.toFixed(1) : Math.round(value)) + unit;
 }
+
+/** "CTX 950", "CTX 38k", "CTX 1.2M": how full an agent's context is. Nothing when that isn't known. */
+export function contextText(count) {
+  if (!count) return "";
+  return `CTX ${count < 1000 ? count : count < 999500 ? `${Math.round(count / 1000)}k` : `${(count / 1e6).toFixed(1)}M`}`;
+}
+
+/** A finished agent isn't waiting, and a compaction means there has been a reply. */
+const isWaiting = ({ status, replied, compacted }) => !replied && !compacted && status !== "done" && status !== "stopped";
+
+/** A box's line about the last reply: "Sonnet 5.5 · high" and " · CTX 129k", apart because only the first is cut when
+ *  they don't fit. What isn't known is left out. */
+export function replyText(node) {
+  const model = node.model ? modelLabel(node.model).name : "", context = contextText(node.context);
+  if (isWaiting(node)) return { start: model ? `${model} · waiting for first reply` : "Waiting for first reply", end: "" };
+  const start = [model, node.effort].filter(Boolean).join(" · ");
+  return { start, end: start && context ? ` · ${context}` : context };
+}
+
+/** The same in the details row, after the model: effort, branch and context. The branch is a { name, worktree }. */
+export const replyFacts = (node) => [
+  isWaiting(node) ? "Effort after the first reply" : node.effort && `Effort ${node.effort}`, branchOf(node), contextText(node.context),
+].filter(Boolean);
+
+export const branchOf = ({ branch, worktree }) => (branch ? { name: branch, worktree } : null);
 
 /** "Edit main.go", "Bash", or "bc-board: get_story" for a tool of an MCP server. */
 export const toolText = ({ name, file }) => [name.replace(/^mcp__(.+?)__/, "$1: "), file].filter(Boolean).join(" ");
