@@ -122,10 +122,10 @@ Points are in brackets. Total: 23.
 
 ### 2. Show it in the boxes and details [5]
 
-- [ ] Boxes have the two new lines, like the mockup. A long branch is cut before "worktree" is.
-- [ ] The details row also has effort, branch and context.
-- [ ] Boxes don't overlap and square lines don't cross them, at 280, 480, 720 and 1200 px, with the new sizes and the low "done" box.
-- [ ] Missing values leave no gaps or stray separators.
+- [x] Boxes have the two new lines, like the mockup. A long branch is cut before "worktree" is.
+- [x] The details row also has effort, branch and context.
+- [x] Boxes don't overlap and square lines don't cross them, at 280, 480, 720 and 1200 px, with the new sizes and the low "done" box.
+- [x] Missing values leave no gaps or stray separators.
 
 ### 3. Sections and settings [3]
 
