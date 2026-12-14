@@ -24,11 +24,12 @@ function write(path, content) {
   return file;
 }
 const folder = (path) => { mkdirSync(join(home, path), { recursive: true }); return join(home, path); };
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const line = (entry) => JSON.stringify(entry) + "\n";
 const transcript = (...content) => write(".claude/projects/-p/session.jsonl", content.join(""));
 const head = (path, content = "ref: refs/heads/main\n") => write(`${path}/HEAD`, content);
 
-const run = (script = BRANCH) => new Promise((done) => execFile("/bin/sh", ["-c", script, "subagents", home, TRANSCRIPT], { timeout: 5000 }, (error, stdout, stderr) =>
+const run = (env = process.env) => new Promise((done) => execFile("/bin/sh", ["-c", BRANCH, "subagents", home, TRANSCRIPT], { timeout: 5000, env }, (error, stdout, stderr) =>
   done({ code: error ? error.code : 0, stdout, stderr })));
 /** What the script says for an agent in that folder. */
 async function look(path) {
@@ -37,7 +38,7 @@ async function look(path) {
   assert.equal(stderr, "");
   return code || stdout.replace(/\n$/, "");
 }
-const FAILED = 4, UNKNOWN = 5;
+const REFUSED = 4, UNKNOWN = 5;
 
 test("a repo, a subfolder, a submodule and a worktree", async () => {
   head("repo/.git");
@@ -48,9 +49,10 @@ test("a repo, a subfolder, a submodule and a worktree", async () => {
   folder("wt/src");
   write("wt2/.git", "gitdir: ../repo/.git/worktrees/wt\n");
   write("repo/sub/.git", "gitdir: ../.git/modules/sub");
+  write("crlf/.git", "gitdir: ../repo/.git/modules/sub\r\n");
   folder("repo/empty/.git");
   symlinkSync(join(home, "repo/src"), join(home, "link"));
-  const cases = { repo: "main", "repo/src/deep": "main", wt: "fix/a-b", "wt/src": "fix/a-b", wt2: "fix/a-b", "repo/sub": "sub", "repo/empty": "main", link: "main" };
+  const cases = { repo: "main", "repo/src/deep": "main", wt: "fix/a-b", "wt/src": "fix/a-b", wt2: "fix/a-b", "repo/sub": "sub", crlf: "sub", "repo/empty": "main", link: "main" };
   for (const [path, branch] of Object.entries(cases)) assert.equal(await look(path), branch, path);
 });
 
@@ -77,7 +79,7 @@ test("folders with spaces, quotes, backslashes and accents", async () => {
   }
 });
 
-test("no branch on a detached HEAD, outside a repo, or with reftable", async () => {
+test("no branch on a detached HEAD, outside a repo, with reftable, or when something is gone", async () => {
   folder("none/src");
   assert.equal(await look("none/src"), "");
   assert.equal(await look("/"), "");
@@ -87,6 +89,9 @@ test("no branch on a detached HEAD, outside a repo, or with reftable", async () 
   }
   write("odd/.git", "something else\n");
   assert.equal(await look("odd"), "");
+  assert.equal(await look("gone"), "", "a deleted folder");
+  write("wt/.git", "gitdir: ../none/.git/worktrees/wt\n");
+  assert.equal(await look("wt"), "", "a worktree whose data was deleted");
 });
 
 test("only regular files are read", async () => {
@@ -100,13 +105,12 @@ test("only regular files are read", async () => {
   assert.equal(await look("fifo2"), "");
 });
 
-test("a folder it can't look in is a failure, not a missing branch", { skip: ROOT }, async () => {
-  assert.equal(await look("gone"), FAILED);
+test("a folder it can't look in is a refusal, not a missing branch", { skip: ROOT }, async () => {
   head("repo/.git");
   head("repo/inner/.git");
   for (const path of ["repo/inner", "repo/inner/.git", "repo/inner/.git/HEAD"]) {
     chmodSync(join(home, path), 0);
-    assert.equal(await look("repo/inner"), FAILED, path);
+    assert.equal(await look("repo/inner"), REFUSED, path);
     chmodSync(join(home, path), 0o755);
   }
   assert.equal(await look("repo/inner"), "main");
@@ -127,16 +131,33 @@ test("the latest folder in the transcript, also far from its end", async () => {
   assert.equal(await branch(line({ cwd: "new" })), UNKNOWN, "not absolute");
   assert.equal(await branch(line({ cwd: `${home}/new\nx` })), UNKNOWN, "a line break");
   rmSync(join(home, ".claude/projects/-p/session.jsonl"));
-  assert.equal((await run()).code, FAILED);
+  assert.equal((await run()).code, UNKNOWN, "/clear is moving the transcript");
 });
 
-test("a long line cut in the middle doesn't slow it down", async () => {
+test("CDPATH doesn't change the folder, or add it to the branch", async () => {
   head("repo/.git");
-  // The last 4 MB start inside the first line's text, which then takes the place of structure.
-  transcript(line({ text: "{ a [b] ".repeat(4e5), cwd: home }), line({ cwd: join(home, "repo") }), line({ text: "x".repeat(2e6) }));
-  const started = performance.now();
-  assert.equal((await run()).stdout, "main\n");
-  assert.ok(performance.now() - started < 2000);
+  write("other/projects/-p/session.jsonl", line({ cwd: join(home, "none") }));
+  transcript(line({ cwd: join(home, "repo") }));
+  for (const CDPATH of [".", join(home, "other")]) assert.deepEqual(await run({ ...process.env, CDPATH }), { code: 0, stdout: "main\n", stderr: "" }, CDPATH);
+});
+
+// Text with many quotes and backslashes, as in a file with code.
+const CODE = '  "key": "va\\\\lue",\n\tconst x = {"a": [1]};\n';
+
+test("huge lines don't slow it down", async () => {
+  head("repo/.git");
+  const cwd = join(home, "repo");
+  const cases = {
+    "full of code": [line({ message: { content: CODE.repeat(2e6 / CODE.length) }, cwd })],
+    // The last 4 MB start inside the first line's text, which then takes the place of structure.
+    "cut in the middle": [line({ text: "{ a [b] ".repeat(4e5), cwd: home }), line({ cwd }), line({ text: "x".repeat(2e6) })],
+  };
+  for (const [name, content] of Object.entries(cases)) {
+    transcript(...content);
+    const started = performance.now();
+    assert.equal((await run()).stdout, "main\n", name);
+    assert.ok(performance.now() - started < 1500, name);
+  }
 });
 
 test("the folder never appears in the output or in an error", async () => {
@@ -171,7 +192,16 @@ test("a name is safe to draw", () => {
   for (const raw of ["", "\n", "\u0007", null, undefined]) assert.equal(branchName(raw), null);
 });
 
-test("a blocked lookup leaves nothing running", async () => {
+test("a lookup stopped at any point leaves nothing running", async () => {
+  // Its own process group, to find whatever it started.
+  const start = async (script, ms) => {
+    const child = spawn("/bin/sh", ["-c", script, "subagents", home, TRANSCRIPT], { detached: true, stdio: "ignore" });
+    const closed = new Promise((done) => child.once("close", done));
+    const group = () => execFileSync("ps", ["-A", "-o", "pid=,pgid=,stat="], { encoding: "utf8" }).trim().split("\n").map((row) => row.trim().split(/\s+/))
+      .filter(([, pgid, stat]) => Number(pgid) === child.pid && !stat.startsWith("Z")).map(([pid]) => Number(pid));
+    await sleep(ms);
+    return { child, group, kill: () => { child.kill("SIGKILL"); return closed; } }; // Only the shell itself, not its group.
+  };
   // A FIFO nobody writes to stands for a folder waiting for the user's permission.
   for (const path of ["a/.git", "b/.git/HEAD"]) {
     mkdirSync(dirname(join(home, path)), { recursive: true });
@@ -179,17 +209,22 @@ test("a blocked lookup leaves nothing running", async () => {
     transcript(line({ cwd: join(home, path.split("/")[0]) }));
     const opens = BRANCH.replaceAll('[ -f "$git', '[ -e "$git');
     assert.notEqual(opens, BRANCH);
-    // Its own process group, to find whatever it started.
-    const child = spawn("/bin/sh", ["-c", opens, "subagents", home, TRANSCRIPT], { detached: true, stdio: "ignore" });
-    const closed = new Promise((done) => child.once("close", done));
-    const group = () => execFileSync("ps", ["-A", "-o", "pid=,pgid=,stat="], { encoding: "utf8" }).trim().split("\n").map((row) => row.trim().split(/\s+/))
-      .filter(([, pgid, stat]) => Number(pgid) === child.pid && !stat.startsWith("Z")).map(([pid]) => Number(pid));
-    await new Promise((done) => setTimeout(done, 700));
+    const { child, group, kill } = await start(opens, 700);
     assert.deepEqual(group(), [child.pid], "only the shell waits");
-    child.kill("SIGKILL"); // Only the shell itself, not its group.
-    await closed;
+    await kill();
     assert.deepEqual(group(), []);
   }
+  // While it reads the transcript, the programs it started end on their own.
+  transcript(line({ message: { content: CODE.repeat(2e6 / CODE.length) }, cwd: home }));
+  let reading = 0;
+  for (const ms of [20, 60, 120, 250]) {
+    const { group, kill } = await start(BRANCH, ms);
+    if (group().length > 1) reading++;
+    await kill();
+    for (let wait = 0; wait < 1500 && group().length; wait += 50) await sleep(50);
+    assert.deepEqual(group(), [], `stopped after ${ms} ms`);
+  }
+  assert.ok(reading > 0);
 });
 
 // A lookup per agent, answered by hand.
@@ -210,37 +245,69 @@ test("a blocked folder doesn't hold up the others", async () => {
   await answer(2, "two\n");
   assert.deepEqual(["main", "stuck", "b"].map((id) => branches.of(id)), ["one", null, "two"]);
   clock.now = 5000;
+  follow("main", "stuck", "b"); // Once more for the stuck one.
+  await answer(3, "one\n");
+  await answer(5, "two\n");
+  clock.now = 10000;
   follow("main", "stuck", "b");
-  assert.deepEqual(asked.slice(3).map(({ path }) => path), ["./main", "./b"]);
+  assert.deepEqual(asked.slice(6).map(({ path }) => path), ["./main", "./b"]);
 });
 
-test("a folder that doesn't answer or refuses is asked again ever less often, and a late yes is picked up", async () => {
-  const ways = {
-    "never answers": async () => {},
-    "times out": async ({ asked, tick }) => { asked.at(-1).reject(new Error("timeout")); await tick(); },
-    refuses: ({ asked, answer }) => answer(asked.length - 1, "", 4),
-    "is killed": ({ asked, answer }) => answer(asked.length - 1, "", null),
-  };
-  for (const [name, fail] of Object.entries(ways)) {
-    const all = fake(), { asked, clock, branches, answer, follow } = all, times = [];
-    for (; clock.now < 20 * 60000; clock.now += 2000) {
-      const before = asked.length;
-      follow("a");
-      if (asked.length > before) { times.push(clock.now); await fail(all); }
-    }
-    const waits = times.slice(1).map((time, i) => Math.round((time - times[i]) / 60000));
-    assert.deepEqual(waits, [1, 2, 4, 5, 5], name);
+const SILENCE = {
+  "never answers": async () => {},
+  "times out": async ({ asked, tick }) => { asked.at(-1).reject(new Error("timeout")); await tick(); },
+  "is killed": ({ asked, answer }) => answer(asked.length - 1, "", null),
+};
+const refuse = ({ asked, answer }) => answer(asked.length - 1, "", 4);
+
+/** Follows an agent whose lookups all fail, and says when it was asked about, in seconds. */
+async function askedAt(all, fail, ms) {
+  const { asked, clock, follow } = all, start = clock.now, times = [];
+  for (; clock.now < start + ms; clock.now += 1000) {
+    const before = asked.length;
+    follow("a");
+    if (asked.length > before) { times.push((clock.now - start) / 1000); await fail(all); }
+  }
+  return times;
+}
+
+test("a folder that fails is asked again ever less often, and a late yes is picked up", async () => {
+  const MINUTES = [0, 60, 180, 420, 720, 1020]; // After 1, 2, 4, 5 and 5 minutes.
+  for (const [name, fail] of Object.entries({ ...SILENCE, refuses: refuse })) {
+    const all = fake(), { asked, clock, branches, answer, follow } = all;
+    const expected = name === "refuses" ? MINUTES : [0, ...MINUTES.map((time) => time + 5)]; // One more chance, soon.
+    assert.deepEqual(await askedAt(all, fail, 1200000), expected, name);
     clock.now += 5 * 60000;
     follow("a");
     const late = asked.length - 1;
     await answer(late, "main\n");
     assert.equal(branches.of("a"), "main", name);
     clock.now += 5000;
-    follow("a");
-    assert.equal(asked.length, late + 2, `${name}: back to normal`);
-    await answer(late + 1, "", 4);
-    assert.equal(branches.of("a"), "main", `${name}: a failure keeps the last one`);
+    assert.deepEqual((await askedAt(all, fail, 70000)).slice(0, 2), name === "refuses" ? [0, 60] : [0, 5], `${name}: the count starts again`);
   }
+});
+
+test("silence keeps the branch once, and then clears it", async () => {
+  for (const [name, fail] of Object.entries(SILENCE)) {
+    const all = fake(), { clock, branches, answer, follow } = all;
+    follow("a");
+    await answer(0, "main\n");
+    clock.now = 5000;
+    await askedAt(all, fail, 5000);
+    assert.equal(branches.of("a"), "main", name);
+    await askedAt(all, fail, 5000);
+    assert.equal(branches.of("a"), null, name);
+  }
+});
+
+test("a refusal clears the branch at once", async () => {
+  const all = fake(), { clock, branches, answer, follow } = all;
+  follow("a");
+  await answer(0, "main\n");
+  clock.now = 5000;
+  follow("a");
+  await refuse(all);
+  assert.equal(branches.of("a"), null);
 });
 
 test("an answer after the limit is ignored", async () => {
@@ -249,12 +316,12 @@ test("an answer after the limit is ignored", async () => {
   clock.now = 2001; // For example, the Mac slept.
   await answer(0, "old\n");
   assert.equal(branches.of("a"), null);
-  clock.now = 10000;
+  clock.now = 4999;
   follow("a");
   assert.equal(asked.length, 1);
 });
 
-test("a transcript that doesn't say the folder yet is asked again soon", async () => {
+test("a transcript that doesn't say the folder yet is asked again soon, and keeps the branch", async () => {
   const { asked, clock, branches, answer, follow } = fake();
   follow("a");
   await answer(0, "", 5);
@@ -264,8 +331,15 @@ test("a transcript that doesn't say the folder yet is asked again soon", async (
   await answer(1, "main\n");
   clock.now = 10000;
   follow("a");
-  await answer(2, "", 0);
+  await answer(2, "", 5); // For example, /clear is moving it.
+  assert.equal(branches.of("a"), "main");
+  clock.now = 15000;
+  follow("a");
+  await answer(3, "", 0);
   assert.equal(branches.of("a"), null, "it left the repo");
+  clock.now = 20000;
+  follow("a");
+  assert.equal(asked.length, 5, "no branch isn't a failure");
 });
 
 test("many agents take turns", async () => {

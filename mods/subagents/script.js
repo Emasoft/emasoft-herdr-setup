@@ -6,11 +6,14 @@ const $ = "$"; // ${$}{x} writes a shell ${x} inside a template literal.
 // The system's own tools only: GNU versions installed by the user take other options.
 const SETUP = String.raw`PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 export PATH LC_ALL
+unset CDPATH # With it, cd may go somewhere else and print where.
 cd "$1/.claude" || exit 3
 `;
 
 // Reads one JSON object into the fields the scripts use, and returns 0 if it isn't complete.
-// Splitting on quotes, once escapes are out of the way, tells structure (odd parts) from strings (even parts).
+// Splitting on quotes tells structure from strings, once the quotes that are part of a string are put back.
+// macOS's awk gets slower with the square of the length when it replaces or joins text, and a line can have
+// megabytes. So that's done to short strings only. A longer one counts as empty: the scripts use none.
 // So text that looks like a token count, fields nested in a tool's input or result, and former sessions
 // nested in the registry can't be taken for the real ones.
 //   top, plain: strings, and numbers or true/false, of the object itself
@@ -18,12 +21,16 @@ cd "$1/.claude" || exit 3
 //   lastTool, lastFile, results: the message's last tool call, its file, and whether it holds tool results
 //   spaced: there is space around the structure, which Claude Code doesn't write today
 const SCAN = String.raw`
-function scan(text,  part, where, n, p, q, s, v, ch, len, depth, key, kind, name, target) {
+# Whether the quote after this part belongs to the string: it follows an odd number of backslashes.
+function escaped(s,  n, uneven) {
+  for (n = length(s); n && substr(s, n, 1) == "\\"; n--) uneven = !uneven
+  return uneven
+}
+function scan(text,  part, where, n, p, q, s, v, ch, len, size, depth, key, kind, name, target) {
   split("", top); split("", plain); split("", msg); split("", use)
   lastTool = lastFile = key = ""; results = spaced = depth = 0
-  gsub(/\\\\/, "\002", text); gsub(/\\"/, "\001", text)
   n = split(text, part, "\"")
-  for (p = 1; p <= n; p += 2) {
+  for (p = 1; p <= n; p++) {
     s = part[p]
     if (s != ":" && s != ",") {
       if (s ~ /[ \t\r]/) { gsub(/[ \t\r]/, "", s); spaced = 1 }
@@ -45,8 +52,15 @@ function scan(text,  part, where, n, p, q, s, v, ch, len, depth, key, kind, name
         }
       }
     }
-    if (p == n) break
-    v = part[p + 1]
+    if (p == n) return depth == 0 && text ~ /^[ \t\r]*[{]/
+    v = part[++p]
+    for (size = length(v); escaped(part[p]) && p < n; size += length(part[p])) {
+      p++
+      v = size < 10000 ? v "\"" part[p] : ""
+    }
+    if (p == n) return 0
+    if (size > 10000) v = ""
+    if (v ~ /\\/) { gsub(/\\\\/, "\002", v); gsub(/\\"/, "\001", v) }
     if (substr(s, length(s)) != ":") { key = v; continue }
     if (depth == 1) top[key] = v
     else if (where[2] != "message") continue
@@ -56,7 +70,7 @@ function scan(text,  part, where, n, p, q, s, v, ch, len, depth, key, kind, name
     else if (depth == 4 && key == "name") name = v
     else if (depth == 5 && where[5] == "input" && (key == "file_path" || key == "notebook_path")) target = v
   }
-  return depth == 0 && n % 2 == 1 && text ~ /^[ \t\r]*[{]/
+  return 0
 }`;
 
 // Only the fields the mod uses. The registry also holds folders, a socket and titles.
@@ -193,7 +207,8 @@ transcript() {
   esac
   # A compaction matters only until the next reply. Looking for both in the whole file would take twice as long,
   # so look further back only when the end has no reply. What follows a compaction has been up to 1.5 MB.
-  tail -n 5 "$1" | grep -a -F '"type":"assistant"' | grep -q -a -v -F '"model":"<synthetic>"' ||
+  # A reply that is still being written doesn't count.
+  tail -n 5 "$1" | grep -a -F '"type":"assistant"' | grep -q -a -v -e '"model":"<synthetic>"' -e '[^}]$' ||
     tail -c 4194304 "$1" | tail -n +2 | grep -a -F -e '"type":"assistant"' -e '"subtype":"compact_boundary"'
   tail -n 5 "$1" || return 1
 }
@@ -217,18 +232,21 @@ END {
 }`;
 
 /** Arguments: home, then one transcript path as LIST printed it. Prints the branch of the agent's latest folder, or
- *  nothing if it has none. Ends with 5 if the transcript doesn't say the folder yet, and 4 if it couldn't look.
+ *  nothing if it has none, also because it was deleted. Ends with 5 if the transcript doesn't say the folder yet, or is
+ *  being moved by /clear, and 4 if it isn't allowed to look.
  *  The folder never leaves this shell, so errors are silenced. It doesn't run git: on a Mac without Apple's developer
  *  tools that opens an install dialog.
  *  macOS may ask the user before a folder is opened, and that waits. So from "cd" on, only the shell itself
  *  touches the folder: there is no other process to leave behind when the time is up. */
 export const BRANCH = "exec 2>/dev/null\n" + SETUP + String.raw`
-cd projects && [ -f "$2" ] || exit 4
+cd projects && [ -f "$2" ] || exit 5
+cr=$(printf '\r')
 for size in 262144 4194304; do
   dir=$(tail -c $size "$2" | grep -a -F '"cwd":"' | awk '` + FOLDER + String.raw`')
   [ -n "$dir" ] && break
 done
 case $dir in /*) ;; *) exit 5;; esac
+[ -d "$dir" ] || exit 0
 cd -P "$dir" || exit 4
 dir=${$}{PWD%/}
 while :; do
@@ -240,8 +258,10 @@ while :; do
     # A worktree or a submodule: the file says where its data is.
     line=
     IFS= read -r line <"$git" || [ -n "$line" ] || exit 4
+    line=${$}{line%"$cr"}
     case $line in "gitdir: "?*) git=${$}{line#gitdir: };; *) exit 0;; esac
     case $git in /*) ;; *) git=$dir/$git;; esac
+    [ -e "$git" ] || exit 0
     [ -x "$git" ] || exit 4
     break
   fi

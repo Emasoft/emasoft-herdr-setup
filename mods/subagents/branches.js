@@ -4,9 +4,9 @@ import { BRANCH } from "./script.js";
 
 const LIMIT_MS = 2000;
 const AGAIN_MS = 5000; // Someone can switch branches without Claude, so a quiet transcript says nothing.
-// A folder may be waiting for the user to answer macOS, or be forbidden. Asking again must be rare, but must happen.
+// A folder may be forbidden, or waiting for the user to answer macOS. Asking again must be rare, but must happen.
 const WAIT_MS = 60000, LONGEST_MS = 5 * 60000;
-const AT_ONCE = 8; // Each one is a process.
+const AT_ONCE = 8; // Each one is a shell and the few programs it runs.
 const LONGEST_NAME = 200;
 
 /** A branch name that is safe to draw, or null. */
@@ -17,7 +17,7 @@ export class Branches {
     this.exec = exec;
     this.home = home;
     this.now = now;
-    this.all = new Map(); // agent ID -> { name, run, next, failures }. By ID, because /clear moves transcripts.
+    this.all = new Map(); // agent ID -> { name, run, next, silent, failures }. By ID, because /clear moves transcripts.
   }
 
   /** The last branch seen, or null. */
@@ -36,10 +36,10 @@ export class Branches {
     let running = 0;
     for (const [id, entry] of this.all) {
       if (!ids.has(id)) entry.run = null;
-      else if (entry.run && now - entry.run.at > LIMIT_MS) this.fail(entry);
+      else if (entry.run && now - entry.run.at > LIMIT_MS) this.noAnswer(entry);
       if (entry.run) running++;
     }
-    for (const [id] of live) if (!this.all.has(id)) this.all.set(id, { name: null, run: null, next: 0, failures: 0 });
+    for (const [id] of live) if (!this.all.has(id)) this.all.set(id, { name: null, run: null, next: 0, silent: false, failures: 0 });
     const due = live.map(([id, path]) => ({ path, entry: this.all.get(id) })).filter(({ entry }) => !entry.run && entry.next <= now)
       .sort((a, b) => a.entry.next - b.entry.next);
     for (const { path, entry } of due.slice(0, Math.max(0, AT_ONCE - running))) this.look(path, entry);
@@ -52,13 +52,26 @@ export class Branches {
     // Each has its own process, so one that waits doesn't hold up the others.
     try { result = await this.exec("/bin/sh", ["-c", BRANCH, "subagents", this.home, path], { timeout: LIMIT_MS }); } catch { /* It took too long. */ }
     if (entry.run !== run) return;
-    if (this.now() - run.at > LIMIT_MS || (result?.code !== 0 && result?.code !== 5)) return this.fail(entry);
+    if (this.now() - run.at > LIMIT_MS) return this.noAnswer(entry);
+    if (result?.code === 4) return this.backOff(entry);
+    if (result?.code !== 0 && result?.code !== 5) return this.noAnswer(entry);
     entry.run = null;
+    entry.silent = false;
     entry.failures = 0;
     if (result.code === 0) entry.name = branchName(result.stdout);
   }
 
-  fail(entry) {
+  /** Once may be a busy computer. */
+  noAnswer(entry) {
+    if (entry.silent) return this.backOff(entry);
+    entry.silent = true;
+    entry.run = null;
+  }
+
+  /** The agent may have moved, so the last branch seen may be wrong. */
+  backOff(entry) {
+    entry.name = null;
+    entry.silent = true;
     entry.next = entry.run.at + Math.min(WAIT_MS * 2 ** entry.failures++, LONGEST_MS);
     entry.run = null;
   }

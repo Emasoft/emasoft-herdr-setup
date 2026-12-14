@@ -621,10 +621,11 @@ test("after a compaction there is no context until the next reply", async () => 
     ["then a reply", [before, compacted(2), after], ["claude-a", null, 3, false]],
     ["then a reply, many lines ago", [before, compacted(2), after, ...prompts(1500)], ["claude-a", null, 3, false]],
     ["twice", [before, compacted(2), after, compacted(10)], ["claude-a", null, null, true]],
+    ["a half-written reply after it", [before, compacted(2), ...prompts(9)], unknown, JSON.stringify(after).slice(0, -20)],
     ["only mentioned", [before, asked(2, JSON.stringify(compacted(2)), { toolUseResult: compacted(2) })], ["claude-a", "high", 10, false]],
   ];
-  for (const [name, entries, expected] of cases) {
-    main(lines(...entries));
+  for (const [name, entries, expected, half = ""] of cases) {
+    main(lines(...entries) + half);
     assert.deepEqual(await about(), expected, name);
   }
   main(lines(before, compacted(2)));
@@ -635,4 +636,32 @@ test("a compaction doesn't hide a format that changed", async () => {
   register(claude);
   main(lines(asked(1, "Go"), { ...said("msg_1", 2, usage(5)), type: "model" }, compacted(3), ...[4, 5, 6, 7, 8, 9].map((n) => asked(n, "Go"))));
   assert.deepEqual(await collector().collect("t1c"), { state: "unreadable" });
+});
+
+test("huge lines are read in full, and soon", async () => {
+  register(claude);
+  const code = '  "key": "va\\\\lue",\n\tconst x = {"a": [1]};\n\\', long = code.repeat(1e6 / code.length);
+  main(lines(
+    asked(1, "Go"), said("msg_1", 2, usage(5), [{ type: "text", text: long }, ...tool("Write", { content: long, file_path: "/x/a.js" })]),
+    asked(3, [{ type: "tool_result", tool_use_id: "toolu_1", content: long }]), asked(4, long, { toolUseResult: { file: long } }),
+  ));
+  meta("a1", { description: 'Say "hi\\" and \\\\' });
+  const started = performance.now(), { main: result, agents } = await collector().collect("t1c");
+  assert.ok(performance.now() - started < 5000);
+  assert.deepEqual(result, { first: START + 1000, last: START + 4000, models: { "claude-a": tokens(5) }, tool: { name: "Write", file: "a.js" }, ...silent, reply: reply(5) });
+  assert.equal(agents[0].task, 'Say "hi\\" and \\\\');
+});
+
+test("CDPATH doesn't send the scripts to another folder", async () => {
+  register(claude);
+  main(lines(said("msg_1", 1, usage(1))));
+  meta("a1");
+  const good = await collector().collect("t1c");
+  for (const path of ["sessions", "projects"]) mkdirSync(join(home, "other", path), { recursive: true });
+  for (const CDPATH of [".", join(home, "other")]) {
+    env = { ...process.env, CDPATH };
+    outputs = [];
+    assert.deepEqual(await collector().collect("t1c"), good, CDPATH);
+    for (const output of outputs) assert.ok(!output.includes(home));
+  }
 });
