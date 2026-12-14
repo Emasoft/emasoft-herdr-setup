@@ -74,6 +74,14 @@ test("each caller keeps its running agents and the 3 that finished last", () => 
   assert.equal(root.children.length, agents.length, "the tree itself doesn't change");
 });
 
+test("a single older finished agent doesn't fold, but two do", () => {
+  const fold = (...agents) => shape(foldTree(buildTree(data(...agents), NOW)));
+  const recent = [done("x", 11), done("y", 12), done("z", 13)];
+  assert.deepEqual(fold(done("a", 9), ...recent).main.toSorted(), ["a", "x", "y", "z"]);
+  assert.deepEqual(fold(done("a", 9), done("b", 8), ...recent).main.at(-1), "done:main=2");
+  assert.deepEqual(fold(done("a", 9), done("b", 8, { parent: "a" }), ...recent).main.at(-1), "done:main=2", "one with an agent below it makes two");
+});
+
 test("3 finished agents don't fold", () => {
   assert.deepEqual(shape(foldTree(buildTree(data(done("a", 1), done("b", 2), done("c", 3)), NOW))), { main: ["a", "b", "c"] });
 });

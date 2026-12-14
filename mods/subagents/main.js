@@ -1,11 +1,13 @@
-// The subagents of the Claude Code session in one tab. A pane gets props {tab}.
+// The subagents of the Claude Code session in one tab. A pane gets props {tab}; opened as an overlay (mod.open), it
+// only opens or closes that pane.
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { checking, exec, focused, home, panes, props, settings, theme, window } from "herdr";
+import { checking, closeOverlay, exec, focused, home, panes, props, settings, theme, window } from "herdr";
 import { chart, details } from "./chart.js";
 import { Collector } from "./collect.js";
 import { agentName, initials, modelLabel, statusText, tabKey, tokens, toolText } from "./labels.js";
 import { buildTree, foldTree, usageByModel } from "./model.js";
+import { togglePanel } from "./open.js";
 import { usage } from "./usage.js";
 
 const REFRESH_MS = 2000;
@@ -17,7 +19,14 @@ const modelOf = (id) => (id ? modelLabel(id) : { name: "Model not known yet", fa
 
 export default class Subagents extends View {
   init(_props, cx) {
-    this.tab = tabKey(props()?.tab); // init's own argument doesn't carry it.
+    const { tab, overlay } = props() ?? {}; // init's own argument doesn't carry them.
+    this.overlay = overlay;
+    if (overlay) {
+      togglePanel();
+      closeOverlay(overlay);
+      return;
+    }
+    this.tab = tabKey(tab);
     this.selected = "main";
     this.open = new Set(); // Callers whose "done" box is open.
     this.terminal = null; // Nothing looked up yet. Without a Claude it becomes undefined.
@@ -42,7 +51,7 @@ export default class Subagents extends View {
     if (terminal !== this.terminal) {
       this.terminal = terminal;
       this.collector = this.data = null;
-      this.unreadable = this.readAt = 0;
+      this.readAt = 0;
       const remote = terminal?.includes("/");
       if (terminal && !remote) this.collector = new Collector({ exec, home: home() });
       this.message = remote ? "This Claude runs on another machine, which isn't supported yet." : terminal ? "Loading…" : NO_CLAUDE;
@@ -54,8 +63,6 @@ export default class Subagents extends View {
     cx.spawn(async (cx) => {
       const data = await collector.collect(terminal);
       if (!data || collector !== this.collector) return; // Nothing new, or another Claude took over.
-      this.unreadable = data.state === "unreadable" ? this.unreadable + 1 : 0;
-      if (this.unreadable === 1) return; // It may have caught a file half-written.
       if (data.session && data.session.id !== this.data?.session.id) {
         this.selected = "main";
         this.open.clear();
@@ -121,6 +128,7 @@ export default class Subagents extends View {
   }
 
   render() {
+    if (this.overlay) return div();
     const t = theme(), { view, size } = this, short = size?.height < SHORT;
     const root = v_flex().id("subagents").size_full().min_h(0).overflow_hidden().bg(t.surface).text_color(t.foreground).text_size(13)
       .on_size_change(({ width, height }, cx) => {

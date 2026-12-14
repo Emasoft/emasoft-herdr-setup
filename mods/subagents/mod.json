@@ -1,4 +1,8 @@
 {
   "place": "none",
-  "title": "Subagents"
+  "title": "Subagents",
+  "overlay": { "kind": "window", "frame": "none", "width": 1, "height": 1 },
+  "palette": [
+    { "title": "Show subagents", "command": "mod.open", "args": { "name": "subagents" }, "words": "claude agents org chart tree model usage tokens" }
+  ]
 }

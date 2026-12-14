@@ -51,14 +51,15 @@ const isOver = ({ status }) => status === "done" || status === "stopped";
 const isLive = (node) => !isOver(node) || node.children.some(isLive);
 
 /** The tree without each caller's older finished agents. One box stands for them: its `folded` counts them
- *  and everything below them. `open` holds the ids of callers whose box was opened. */
+ *  and everything below them. A single one stays, as its box would take the same room. `open` holds the ids of
+ *  callers whose box was opened. */
 export function foldTree(node, open = new Set()) {
   const recent = node.children.filter(isOver).sort((a, b) => b.last - a.last).slice(0, RECENT);
   // An agent that called one still running stays, or the running one would have nowhere to hang from.
   const shown = node.children.filter((child) => open.has(node.id) || recent.includes(child) || isLive(child));
-  const children = shown.map((child) => foldTree(child, open));
   const folded = node.children.reduce((sum, child) => (shown.includes(child) ? sum : sum + size(child)), 0);
-  if (folded) children.push({ id: `done:${node.id}`, caller: node.id, folded, children: [] });
+  const children = (folded === 1 ? node.children : shown).map((child) => foldTree(child, open));
+  if (folded > 1) children.push({ id: `done:${node.id}`, caller: node.id, folded, children: [] });
   return { ...node, children };
 }
 

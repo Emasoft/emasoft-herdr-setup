@@ -82,6 +82,7 @@ Every 2 seconds, while the panel is visible, the mod runs one read-only shell sc
 |---|---|
 | `mods/subagents/mod.json` | Title, overlay and palette entry |
 | `mods/subagents/main.js` | Entry point: opens the panel, or is the panel |
+| `mods/subagents/open.js` | Opens or closes the panel of the current tab |
 | `mods/subagents/collect.js` | Runs the script, parses its rows and keeps the cache |
 | `mods/subagents/script.js` | The shell script, as text |
 | `mods/subagents/model.js` | Builds the tree, statuses, folding and usage totals. No Herdr imports |
@@ -90,6 +91,7 @@ Every 2 seconds, while the panel is visible, the mod runs one read-only shell sc
 | `mods/subagents/chart.js` | Draws boxes, lines and the details strip |
 | `mods/subagents/usage.js` | Draws the usage bars |
 | `scripts/install.mjs` | Copies the mod and adds the shortcut |
+| `scripts/keys.mjs` | Adds the shortcut to the contents of `keys.json`, if the key is free |
 | `test/` | Node tests with made-up session files |
 
 ## Tasks
@@ -165,7 +167,7 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 
 - [ ] The shortcut and the palette entry open the panel in the current tab and return the keyboard to the terminal. Using them again closes it.
 - [ ] The installer is safe to run twice, backs up `keys.json`, and leaves the shortcut alone if it's taken.
-- [ ] README with install, use, limits, privacy and uninstall.
+- [x] README with install, use, limits, privacy and uninstall.
 
 ### 8. Live check [1]
 
