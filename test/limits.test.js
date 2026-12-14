@@ -86,6 +86,12 @@ test("times that can't be right are never shown as such", () => {
   // A clock a little ahead is fine. A reading from tomorrow would look fresh until then.
   assert.equal(show({ readAt: NOW + MINUTE }).note, "Updated just now");
   for (const readAt of [NOW + MINUTE + 1, NOW + DAY, 1e300]) assert.deepEqual(show({ readAt }), WAITING);
+  // A reset may be up to an hour further away than the window is long.
+  for (const [key, length] of [["fiveHour", 5 * HOUR], ["sevenDay", 7 * DAY]]) {
+    const right = (over) => show({ readAt: NOW, fiveHour: null, sevenDay: null, [key]: part(5, NOW + length + HOUR + over) }).rows[0].right;
+    assert.match(right(0), /^Resets in /, key);
+    assert.equal(right(1), "", key);
+  }
   for (const resetsAt of [NOW + 7 * HOUR, 1e300]) assert.equal(row({ fiveHour: part(5, resetsAt) }).right, "");
   assert.deepEqual(show({ fiveHour: part(5, 7e300), readAt: NOW - 5 * HOUR, sevenDay: null }).rows, []);
   assert.match(row({ fiveHour: part(5, 0) }).left, /^Reset \d+d( \d+h)? ago\./);

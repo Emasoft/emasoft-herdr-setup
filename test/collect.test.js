@@ -495,8 +495,11 @@ test("a big transcript that grows is read again every 10 s, or once its agent fi
   now = 10000;
   assert.equal(await grow(5), 4);
   assert.equal(await grow(6), 4);
+  now = -3600e3;
+  assert.equal(await grow(7), 6, "the clock went back");
+  assert.equal(await grow(8), 6);
   meta("a1", { finished: true });
-  assert.equal(await grow(7), 6);
+  assert.equal(await grow(9), 8);
 });
 
 test("runs don't overlap, and a stuck one is dropped after 10 s", async () => {
@@ -518,6 +521,17 @@ test("runs don't overlap, and a stuck one is dropped after 10 s", async () => {
   assert.equal(await c.collect("t1c"), null, "and doesn't unlock the new one");
   pending[1].done({ code: 0, stdout: "", stderr: "" });
   assert.deepEqual(await retry, { state: "none" });
+});
+
+test("after the clock goes back, a hung script still has its time limit", async () => {
+  let now = 3600e3;
+  const pending = [];
+  const c = collector({ now: () => now, exec: (_command, _args, options) => new Promise((done) => pending.push({ done, options })) });
+  c.collect("t1c");
+  now = 0;
+  pending[0].done({ code: 0, stdout: `S\t${NEW}\t1\tcli\tbusy\n`, stderr: "" });
+  await new Promise((done) => setImmediate(done));
+  assert.equal(pending[1].options.timeout, 9500);
 });
 
 test("a failure keeps the last good result until the third in a row", async () => {
@@ -650,6 +664,31 @@ test("huge lines are read in full, and soon", async () => {
   assert.ok(performance.now() - started < 5000);
   assert.deepEqual(result, { first: START + 1000, last: START + 4000, models: { "claude-a": tokens(5) }, tool: { name: "Write", file: "a.js" }, ...silent, reply: reply(5) });
   assert.equal(agents[0].task, 'Say "hi\\" and \\\\');
+});
+
+test("long runs of numbers and backslashes don't slow it down", async () => {
+  register(claude);
+  for (const [name, data] of Object.entries({ numbers: Array(5e5).fill(1), backslashes: "\\".repeat(5e5) })) {
+    main(lines(asked(1, "Go", { toolUseResult: { data } }), said("msg_1", 2, usage(5), tool("Write", { data, file_path: "/x/a.js" }))));
+    const started = performance.now(), { main: result } = await collector().collect("t1c");
+    assert.ok(performance.now() - started < 5000, name);
+    assert.deepEqual(result, { first: START + 1000, last: START + 2000, models: { "claude-a": tokens(5) }, tool: { name: "Write", file: "a.js" }, ...silent, reply: reply(5) }, name);
+  }
+});
+
+test("a program left behind ends on its own", async () => {
+  const left = (script) => new Promise((done) => {
+    const endless = script.replace(/awk '/, "awk 'BEGIN { while (1) x++ } ");
+    assert.notEqual(endless, script);
+    write("projects/-p/s.jsonl", lines({ cwd: home }));
+    const started = performance.now();
+    execFile("/bin/sh", ["-c", endless.replace("ulimit -t 10", "ulimit -t 1").replace("ulimit -t 2", "ulimit -t 1"), "subagents", home, "./-p/s.jsonl"], { timeout: 20000 }, (error) => done([performance.now() - started, error?.killed]));
+  });
+  for (const script of [BRANCH, READ]) {
+    assert.match(script, /^ulimit -t \d+/m);
+    const [ms, killed] = await left(script);
+    assert.ok(!killed && ms < 15000, `${ms}`);
+  }
 });
 
 test("CDPATH doesn't send the scripts to another folder", async () => {

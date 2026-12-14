@@ -7,13 +7,17 @@ const $ = "$"; // ${$}{x} writes a shell ${x} inside a template literal.
 const SETUP = String.raw`PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 export PATH LC_ALL
 unset CDPATH # With it, cd may go somewhere else and print where.
+# When the time is up, Herdr may stop only the shell. This ends each program it leaves behind: none gets this many
+# seconds of CPU before that.
+ulimit -t 10 2>/dev/null
 cd "$1/.claude" || exit 3
 `;
 
 // Reads one JSON object into the fields the scripts use, and returns 0 if it isn't complete.
 // Splitting on quotes tells structure from strings, once the quotes that are part of a string are put back.
-// macOS's awk gets slower with the square of the length when it replaces or joins text, and a line can have
-// megabytes. So that's done to short strings only. A longer one counts as empty: the scripts use none.
+// macOS's awk gets slower with the square of the length when it replaces or joins text, or takes it one character at a
+// time, and a line can have megabytes. So the first two are done to short strings only, and a longer one counts as
+// empty: the scripts use none. Characters are taken from pieces of 1,000.
 // So text that looks like a token count, fields nested in a tool's input or result, and former sessions
 // nested in the registry can't be taken for the real ones.
 //   top, plain: strings, and numbers or true/false, of the object itself
@@ -22,11 +26,16 @@ cd "$1/.claude" || exit 3
 //   spaced: there is space around the structure, which Claude Code doesn't write today
 const SCAN = String.raw`
 # Whether the quote after this part belongs to the string: it follows an odd number of backslashes.
-function escaped(s,  n, uneven) {
-  for (n = length(s); n && substr(s, n, 1) == "\\"; n--) uneven = !uneven
-  return uneven
+function escaped(s,  n, from, count) {
+  for (n = length(s); n && substr(s, n, 1) == "\\"; n = from - 1) {
+    from = n > 1000 ? n - 999 : 1
+    match(substr(s, from, n - from + 1), /\\+$/)
+    count += RLENGTH
+    if (RSTART > 1) break
+  }
+  return count % 2
 }
-function scan(text,  part, where, n, p, q, s, v, ch, len, size, depth, key, kind, name, target) {
+function scan(text,  part, where, n, p, q, i, s, v, ch, piece, size, depth, key, kind, name, target) {
   split("", top); split("", plain); split("", msg); split("", use)
   lastTool = lastFile = key = ""; results = spaced = depth = 0
   n = split(text, part, "\"")
@@ -39,16 +48,19 @@ function scan(text,  part, where, n, p, q, s, v, ch, len, size, depth, key, kind
         if (depth == 1) plain[key] = v
         else if (depth == 3 && where[3] == "usage" && where[2] == "message") use[key] = v
       }
-      len = length(s)
-      for (q = 1; q <= len; q++) {
-        ch = substr(s, q, 1)
-        if (ch == "{" || ch == "[") {
-          where[++depth] = key; key = ""
-          if (depth == 4) kind = name = target = ""
-        } else if (ch == "}" || ch == "]") {
-          if (depth == 4 && kind == "tool_use") { lastTool = name; lastFile = target }
-          if (depth == 4 && kind == "tool_result") results = 1
-          depth--
+      for (q = 1; q <= length(s); q += 1000) {
+        piece = substr(s, q, 1000)
+        size = piece ~ /[][{}]/ ? length(piece) : 0
+        for (i = 1; i <= size; i++) {
+          ch = substr(piece, i, 1)
+          if (ch == "{" || ch == "[") {
+            where[++depth] = key; key = ""
+            if (depth == 4) kind = name = target = ""
+          } else if (ch == "}" || ch == "]") {
+            if (depth == 4 && kind == "tool_use") { lastTool = name; lastFile = target }
+            if (depth == 4 && kind == "tool_result") results = 1
+            depth--
+          }
         }
       }
     }
@@ -239,6 +251,7 @@ END {
  *  macOS may ask the user before a folder is opened, and that waits. So from "cd" on, only the shell itself
  *  touches the folder: there is no other process to leave behind when the time is up. */
 export const BRANCH = "exec 2>/dev/null\n" + SETUP + String.raw`
+ulimit -t 2 # Its own time limit.
 cd projects && [ -f "$2" ] || exit 5
 cr=$(printf '\r')
 for size in 262144 4194304; do

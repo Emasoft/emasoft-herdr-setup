@@ -61,12 +61,12 @@ let Subagents;
 /** A panel in a window of this size, in window pixels. `above` and `below` are the heights of what is around the chart, before zoom. */
 class Panel {
   constructor({ width = 500, height = 900, above = 36, below = 90 } = {}) {
-    Object.assign(this, { width, height, above, below, data: session(), timers: [], later: [], copied: [], jobs: [], told: {}, wholes: [], dirty: true });
+    Object.assign(this, { width, height, above, below, data: session(), timers: [], later: [], copied: [], jobs: [], collects: 0, told: {}, wholes: [], dirty: true });
     this.cx = { notify: () => { this.dirty = true; }, spawn: (job) => this.jobs.push(job), write_to_clipboard: (text) => this.copied.push(text),
       timer: { every: (_ms, job) => this.timers.push(job), after: (_ms, job) => this.later.push(job) } };
     this.view = new Subagents();
     this.view.init({}, this.cx);
-    if (claude) this.view.session.collector = { collect: async () => this.data };
+    if (claude) this.view.session.collector = { collect: async () => { this.collects++; return this.data; } };
     open.add(this);
   }
 
@@ -264,6 +264,34 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
     assert.equal(await readsIn(), 1);
   });
 
+  test("the files are read every 2 seconds, also after the clock goes back", async () => {
+    const one = await panel();
+    const readsIn = async (seconds) => { [reads, one.collects] = [[], 0]; for (let i = 0; i < seconds * 2; i++) await one.read(500); return [reads.length, one.collects]; };
+    await readsIn(2);
+    assert.deepEqual(await readsIn(10), [5, 5]);
+    now -= HOUR;
+    assert.deepEqual(await readsIn(10), [5, 5]);
+  });
+
+  test("a slow read of the plan limits is the only one", async () => {
+    const one = await panel();
+    let answer;
+    [reads, limitsFile] = [[], new Promise((done) => { answer = done; })];
+    const slow = [];
+    for (let i = 0; i < 5; i++) {
+      slow.push(one.read());
+      await new Promise((done) => setImmediate(done));
+    }
+    assert.equal(reads.length, 1);
+    answer(reading());
+    await Promise.all(slow);
+    one.draw();
+    assert.ok(has(one, "62% used"));
+    [limitsFile, reads] = [new Error("too large"), []];
+    for (let i = 0; i < 2; i++) await one.read();
+    assert.equal(reads.length, 2, "one that fails doesn't stop the next");
+  });
+
   test("while Claude is idle, the plan limits redraw once a minute", async () => {
     limitsFile = reading();
     for (claude of [true, false]) {
@@ -292,6 +320,50 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
       for (const job of one.later) job(one.cx);
       one.draw();
       assert.equal(text(find(one.root, "copy-install")), "Copy");
+    }
+  });
+
+  test("a second click on Copy keeps Copied for its own time", async () => {
+    const one = await panel(), label = () => text(find(one.draw().root, "copy-install"));
+    one.click("copy-install");
+    one.click("copy-install");
+    const [first, second] = one.later;
+    first(one.cx);
+    assert.equal(label(), "Copied");
+    second(one.cx);
+    assert.equal(label(), "Copy");
+  });
+
+  test("a window that has reset shows no percentage, on screen or to a screen reader", async () => {
+    const CHECK = "If this doesn't change, check that the plugin is on.", bar = (one, name) => find(one.root, `limit-${name}`);
+    limitsFile = JSON.stringify({ v: 1, readAt: START - 5 * HOUR, fiveHour: { usedPct: 80, resetsAt: START - 20 * MINUTE }, sevenDay: { usedPct: 41, resetsAt: START + 50 * HOUR } });
+    const one = await panel(), said = "Reset 20m ago. New numbers after Claude's next reply.";
+    assert.equal(bar(one, "5-hour window").calls.accessibility_label[0], `5-hour window: ${said}`);
+    assert.deepEqual(bar(one, "5-hour window").kids, [], "an empty bar");
+    assert.ok(has(one, said) && has(one, "41% used") && !has(one, CHECK));
+    assert.equal(text(one.root).match(/% used/g).length, 1);
+    assert.ok(!/null|undefined|NaN/.test(text(one.root)));
+    limitsFile = JSON.stringify({ v: 1, readAt: START - 9 * 24 * HOUR, fiveHour: null, sevenDay: { usedPct: 41, resetsAt: START - 50 * HOUR } });
+    (await one.read()).draw();
+    assert.ok(has(one, CHECK), "with a bar");
+    limitsFile = JSON.stringify({ v: 1, readAt: START - 9 * 24 * HOUR, fiveHour: null, sevenDay: { usedPct: 41, resetsAt: null } });
+    (await one.read()).draw();
+    assert.ok(has(one, CHECK) && !bar(one, "Weekly"), "without any");
+  });
+
+  test("in a narrow panel, the plan limits use its full width", async () => {
+    const parent = (one, child) => all(one.root).find(({ kids }) => kids.includes(child));
+    // The Copy button goes below the command.
+    for (const [width, beside] of [[280, false], [339, false], [340, true], [900, true]]) {
+      const one = await panel({ width }), button = find(one.root, "copy-install"), box = parent(one, button), [command] = box.kids;
+      assert.deepEqual(["items_start" in box.calls, "flex_1" in command.calls, "w_full" in command.calls], [beside, beside, !beside], `Copy at ${width}`);
+    }
+    // The line below a bar starts where the bar does only if it fits there.
+    limitsFile = reading();
+    for (const [width, inset] of [[280, false], [503, false], [504, true], [900, true]]) {
+      const one = await panel({ width }), [, line] = parent(one, parent(one, find(one.root, "limit-Weekly"))).kids;
+      assert.match(text(line), /^59% remaining/);
+      assert.deepEqual(["pl" in line.calls, "pr" in line.calls], [inset, inset], `the line at ${width}`);
     }
   });
 

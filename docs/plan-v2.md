@@ -30,7 +30,7 @@ Measured on 2026-12-14 on one Mac with a Max plan.
 | The agent's latest folder is often outside any repo | 14 of 24 subagents in this project |
 | Nothing fresh on disk has the plan limits | The only copy is written by `/usage`, and it was 9 days old |
 | A plugin can save them | A prototype did, with the same numbers as the status line after each of 3 turns, no permission prompt and no extra request |
-| The limits are up to date when a turn ends | In 4 turns of 2 probes, Claude Code's own figures (`$.session.usage()`) already had those of the reply. Asking took 0 to 14 ms and sent no request |
+| The limits are up to date when a turn ends | In both turns that moved them, Claude Code's own figures (`$.session.usage()`) already had those of the reply. In 5 turns, asking took 0 to 14 ms and sent no request |
 | Several sessions can write the same file | 6,000 saves from 2 sessions: none failed and none was ever half-written |
 
 Not known yet: what a reading looks like when a window resets or reaches 100%, with an API key, or on a Team or Enterprise account. A real install of the plugin is also untested.
@@ -49,7 +49,7 @@ Claude Code ──► plugin bc-plan-limits ──► plan-limits.json ──►
 1. **The panel never needs the plugin.** Without it, everything but Plan limits works, and that section says how to install it.
 2. **A plugin, not the status line.** Other people may have another status line script, or none.
 3. **The branch comes from reading `.git/HEAD`, without running git.** On a Mac without Apple's developer tools, `git` opens an install dialog. Reading the file also can't run anything a repo has configured.
-4. **The branch has its own script, with a 2-second limit.** It reads regular files only. If it fails, the rest of the panel isn't affected; decision 5 says what shows.
+4. **The branch has its own script, with a 2-second limit.** It reads regular files only. If only its shell is stopped, each program it leaves behind ends after 2 seconds of CPU, or 10 for the script that reads tokens. If it fails, the rest of the panel isn't affected; decision 5 says what shows.
 5. **An agent's branch is followed only while it is working or quiet,** then kept under the agent's ID, because its transcript moves after `/clear`. One that ended while the panel wasn't watching keeps the last branch seen, or has none: its folder may have changed branch since. Reopening the panel forgets the branches of finished agents. The main session always shows its folder's current branch. The agent may have moved, so a folder that can't be read clears the branch at once, and one that doesn't answer in time clears it the second time in a row. Both are then asked about less and less often, from every minute to every 5.
 6. **Worktrees.** An agent whose `meta.json` has `worktreeBranch` shows the branch read live, or else that name. Only these say "worktree".
 7. **An agent's working folder stays in the shell.** Only the branch name reaches the mod, without control characters and with a length limit.
@@ -122,6 +122,7 @@ Points are in brackets. Total: 23.
 - [x] Decision 5 holds when the agent ends while its tab is hidden, after `/clear`, when Claude is closed with it running, and when the panel is reopened.
 - [x] A test proves that the agent's working folder never appears in the output or in an error message.
 - [x] Results match a full JSON parse on 10 real sessions, and v1's speed limits still hold: first load under 3 s, refreshes under 0.3 s.
+- [x] A line with 1 MB of numbers or backslashes is read in under 0.3 s.
 
 ### 2. Show it in the boxes and details [5]
 
@@ -154,6 +155,7 @@ Points are in brackets. Total: 23.
 - [x] Every row of the table above, tested with made-up readings.
 - [x] Used and remaining always add up to 100, also with decimals.
 - [x] The age and the time to reset move on together while Claude is idle, with one redraw a minute at most.
+- [x] The panel goes on reading when the computer's clock goes back, and never reads the limits file twice at once.
 - [ ] Copy puts the install command on the clipboard. The button hands Herdr the right command. Left: one click in the real panel, then paste.
 
 ### 6. Review and documentation [2]

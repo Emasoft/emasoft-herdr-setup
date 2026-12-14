@@ -120,7 +120,7 @@ export class Collector {
   }
 
   async sh(script, ...args) {
-    const timeout = Math.max(1, this.run.started + EXEC_MS - this.now());
+    const timeout = Math.min(EXEC_MS, Math.max(1, this.run.started + EXEC_MS - this.now())); // The clock may have gone back.
     const { code, stdout } = await this.exec("/bin/sh", ["-c", script, "subagents", this.home, ...args], { timeout });
     if (code !== 0) throw new Error(`The script ended with ${code}`);
     return stdout;
@@ -131,7 +131,7 @@ export class Collector {
     const file = this.files.get(path);
     if (!file || file.stamp === stamp) return !file;
     const growing = file.inode === inode && size >= file.size && !metas.get(id)?.fields?.finished;
-    return !(growing && size > BIG && this.now() - file.at < BIG_MS);
+    return !(growing && size > BIG && Math.abs(this.now() - file.at) < BIG_MS);
   }
 
   async read(terminal) {

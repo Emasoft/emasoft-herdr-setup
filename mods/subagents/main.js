@@ -21,6 +21,8 @@ import { usage } from "./usage.js";
 const REFRESH_MS = 2000;
 const SECTIONS = "subagents.sections"; // Where Herdr keeps them, for every panel.
 
+// Also true when the clock has gone back: the time would otherwise stay in the future, and nothing would be read until then.
+const isDue = (at) => Math.abs(Date.now() - at) >= REFRESH_MS;
 const flat = (node) => [node, ...node.children.flatMap(flat)];
 const modelOf = (id) => (id ? modelLabel(id) : { name: "Model not known yet", family: null });
 
@@ -37,7 +39,7 @@ export default class Subagents extends View {
     this.sessions = new Sessions(() => new Collector({ exec, home: home() }));
     this.terminal = null; // Nothing looked up yet. Without a Claude it becomes undefined.
     this.session = { message: "Loading…", open: new Set() };
-    this.limits = { at: 0, text: undefined, copied: false }; // `text` is what limits() takes.
+    this.limits = { at: 0, reading: false, text: undefined, copied: null }; // `text` is what limits() takes, `copied` the last click on Copy.
     this.settingsOpen = false;
     this.above = this.below = 0; // The heights of what is drawn above and below the chart.
     if (checking()) return;
@@ -61,7 +63,7 @@ export default class Subagents extends View {
       this.update(cx);
     }
     const { session } = this;
-    if (!session.collector || Date.now() - session.readAt < REFRESH_MS) return;
+    if (!session.collector || !isDue(session.readAt)) return;
     session.readAt = Date.now();
     cx.spawn(async (cx) => {
       const result = await session.collector.collect(terminal);
@@ -74,20 +76,23 @@ export default class Subagents extends View {
   /** Needs no session. The time alone changes what the section says, so it may redraw when the file is the same. */
   readLimits(cx) {
     const { limits } = this;
-    if (Date.now() - limits.at < REFRESH_MS || !readSections(shared(SECTIONS)).some(({ id, on }) => id === "limits" && on)) return;
+    if (limits.reading || !isDue(limits.at) || !readSections(shared(SECTIONS)).some(({ id, on }) => id === "limits" && on)) return;
     limits.at = Date.now();
+    limits.reading = true;
     cx.spawn(async (cx) => {
       limits.text = await readTextFile(`${home()}/${FILE}`).catch(() => ""); // One that can't be read is like a damaged one.
+      limits.reading = false;
       this.update(cx);
     });
   }
 
   copy(command, cx) {
     cx.write_to_clipboard(command);
-    this.limits.copied = true;
+    const click = (this.limits.copied = {});
     this.update(cx);
     cx.timer.after(REFRESH_MS, (cx) => {
-      this.limits.copied = false;
+      if (this.limits.copied !== click) return; // A later click has its own time.
+      this.limits.copied = null;
       this.update(cx);
     });
   }
@@ -110,7 +115,7 @@ export default class Subagents extends View {
     const view = {
       width, sections, agents,
       settingsOpen: this.settingsOpen,
-      limits: isOn("limits") ? { ...limits(this.limits.text, Date.now()), copied: this.limits.copied } : null,
+      limits: isOn("limits") ? { ...limits(this.limits.text, Date.now()), copied: Boolean(this.limits.copied) } : null,
       usage: isOn("usage") ? { bars: usageBars(data ? this.models(data) : [], width), none: data ? "No tokens yet" : "No tokens to show" } : null,
       whole: scrollsWhole(height, this.above + this.below, agents?.tree ? place(agents.tree, width).height : 0, was),
     };

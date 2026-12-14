@@ -151,6 +151,8 @@ test("huge lines don't slow it down", async () => {
     "full of code": [line({ message: { content: CODE.repeat(2e6 / CODE.length) }, cwd })],
     // The last 4 MB start inside the first line's text, which then takes the place of structure.
     "cut in the middle": [line({ text: "{ a [b] ".repeat(4e5), cwd: home }), line({ cwd }), line({ text: "x".repeat(2e6) })],
+    numbers: [line({ data: Array(5e5).fill(1), cwd })],
+    backslashes: [line({ text: "\\".repeat(5e5), cwd })],
   };
   for (const [name, content] of Object.entries(cases)) {
     transcript(...content);
@@ -340,6 +342,25 @@ test("a transcript that doesn't say the folder yet is asked again soon, and keep
   clock.now = 20000;
   follow("a");
   assert.equal(asked.length, 5, "no branch isn't a failure");
+});
+
+test("after the clock goes back, branches are still looked up", async () => {
+  for (const [code, seconds] of [[0, 5], [4, 60]]) {
+    const { asked, clock, answer, follow } = fake();
+    clock.now = 1e9;
+    follow("a");
+    await answer(0, "main\n", code);
+    clock.now -= 3600e3;
+    follow("a");
+    assert.equal(asked.length, 2, "at once");
+    await answer(1, "main\n", code);
+    clock.now += seconds * 1000 - 1;
+    follow("a");
+    assert.equal(asked.length, 2);
+    clock.now += code ? 60e3 + 1 : 1; // A second refusal waits twice as long.
+    follow("a");
+    assert.equal(asked.length, 3);
+  }
 });
 
 test("many agents take turns", async () => {
