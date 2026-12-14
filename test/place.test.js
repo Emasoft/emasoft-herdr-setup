@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { place } from "../mods/subagents/place.js";
+import { drawOnce, place } from "../mods/subagents/place.js";
 
 const WIDTHS = [280, 480, 720, 1200];
 const node = (id, ...children) => ({ id, children });
@@ -12,11 +12,37 @@ const TREES = {
   three: node("main", ...many(3)),
   uneven: node("main", node("a", ...many(3, "b")), node("c"), node("d", node("e", ...many(2, "f")))),
   wide: node("main", ...many(40)),
+  fifty: node("main", ...many(49)),
+  nested: node("main", ...many(2), node("b", ...many(5, "c")), ...many(4, "d")),
+  nestedTwice: node("main", node("a", ...many(2, "b"), node("c", ...many(4, "d"))), ...many(4, "e")),
   deep: node("main", deep(30), ...many(2)),
 };
 
+// Always the same trees, so a failure can be repeated.
+let seed = 1;
+const random = (below) => (seed = (seed * 48271) % 2147483647) % below;
+for (let i = 0; i < 60; i++) {
+  const nodes = [node("main")];
+  for (let count = 1 + random(25); count; count--) {
+    const added = node(`n${count}`);
+    nodes[random(3) ? 0 : random(nodes.length)].children.push(added);
+    nodes.push(added);
+  }
+  TREES[`random ${i}`] = nodes[0];
+}
+
 const count = (tree) => 1 + tree.children.reduce((sum, child) => sum + count(child), 0);
 const overlap = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+
+const segments = (points) => points.slice(1).map((point, i) => [points[i], point]);
+const isStraight = ([ax, ay], [bx, by]) => (Math.abs(ax - bx) < 0.01) !== (Math.abs(ay - by) < 0.01);
+const range = (a, b, axis) => [Math.min(a[axis], b[axis]), Math.max(a[axis], b[axis])];
+const meet = (s, o, axis, slack) => { const [a, b] = range(...s, axis), [c, d] = range(...o, axis); return a < d + slack && c < b + slack; };
+const touch = (s, o) => meet(s, o, 0, 0.02) && meet(s, o, 1, 0.02);
+const lengthwise = (s, o, axis) => meet(s, o, axis, -0.02) && meet(s, o, 1 - axis, 0.02);
+const isFlat = ([a, b]) => Math.abs(a[1] - b[1]) < 0.01;
+const overlaps = (s, o) => isFlat(s) === isFlat(o) && lengthwise(s, o, isFlat(s) ? 0 : 1);
+const crosses = (a, b, { x, y, width, height }) => touch([a, b], [[x + 0.1, y + 0.1], [x + width - 0.1, y + height - 0.1]]);
 
 for (const width of WIDTHS) {
   for (const [name, root] of Object.entries(TREES)) {
@@ -32,26 +58,92 @@ for (const width of WIDTHS) {
         for (const other of boxes.slice(i + 1)) assert.ok(!overlap(box, other), `${box.node.id} and ${other.node.id} don't overlap`);
       }
       const at = new Map(boxes.map((box) => [box.node.id, box]));
-      for (const { from, to, x1, y1, x2, y2 } of lines) {
-        const caller = at.get(from), agent = at.get(to);
+      assert.equal(new Set(lines.map(({ to }) => to)).size, lines.length, "one line per agent");
+      for (const { from, to, points } of lines) {
+        const caller = at.get(from), agent = at.get(to), [x1, y1] = points[0], [x2, y2] = points.at(-1);
         assert.ok(caller.node.children.includes(agent.node));
         assert.equal(y1, caller.y + caller.height);
         assert.ok(x1 >= caller.x && x1 <= caller.x + caller.width);
-        assert.deepEqual([x2, y2], mode === "chart" ? [agent.x + agent.width / 2, agent.y] : [agent.x, agent.y + agent.height / 2]);
+        const end = mode === "tree" ? [agent.x, agent.y + agent.height / 2] : [agent.x + agent.width / 2, agent.y];
+        assert.ok(Math.abs(x2 - end[0]) < 0.01 && Math.abs(y2 - end[1]) < 0.01, `${to} is connected`);
+        if (mode === "chart") continue;
+        for (const [a, b] of segments(points)) {
+          assert.ok(isStraight(a, b), `the line to ${to} has square corners`);
+          for (const box of boxes) assert.ok(!crosses(a, b, box), `the line to ${to} doesn't cross ${box.node.id}`);
+          for (const [px] of [a, b]) assert.ok(px >= 1 && px <= width - 1, `the line to ${to} is inside the width`);
+        }
+      }
+      if (mode === "rows") {
+        // The lines of two callers never touch, so it's clear who called whom.
+        for (const [i, one] of lines.entries()) for (const other of lines.slice(i + 1)) {
+          if (one.from === other.from) continue;
+          for (const s of segments(one.points)) for (const o of segments(other.points)) assert.ok(!touch(s, o), `${one.to} and ${other.to}`);
+        }
       }
     });
   }
 }
 
-test("a chart when every box fits at 176 px, a tree otherwise", () => {
+test("a chart when every box fits at 176 px, rows when 2 columns do, a tree otherwise", () => {
   const modes = (root) => WIDTHS.map((width) => place(root, width).mode);
   assert.deepEqual(modes(TREES.alone), ["chart", "chart", "chart", "chart"]);
-  assert.deepEqual(modes(TREES.three), ["tree", "tree", "chart", "chart"]);
-  assert.deepEqual(modes(TREES.uneven), ["tree", "tree", "tree", "chart"]);
-  assert.deepEqual(modes(TREES.wide), ["tree", "tree", "tree", "tree"]);
-  const exact = 3 * 176 + 2 * 16 + 2 * 12;
-  assert.equal(place(TREES.three, exact).mode, "chart");
-  assert.equal(place(TREES.three, exact - 1).mode, "tree");
+  assert.deepEqual(modes(TREES.three), ["tree", "rows", "chart", "chart"]);
+  assert.deepEqual(modes(TREES.uneven), ["tree", "rows", "rows", "chart"]);
+  assert.deepEqual(modes(TREES.wide), ["tree", "rows", "rows", "rows"]);
+  assert.deepEqual(modes(TREES.deep), ["tree", "tree", "chart", "chart"], "nesting leaves no room for 2 columns");
+  const columns = (count) => count * 176 + (count - 1) * 16 + 2 * 12;
+  assert.equal(place(TREES.three, columns(3)).mode, "chart");
+  assert.equal(place(TREES.three, columns(3) - 1).mode, "rows");
+  assert.equal(place(TREES.three, columns(2)).mode, "rows");
+  assert.equal(place(TREES.three, columns(2) - 1).mode, "tree");
+});
+
+/** The boxes in each row, from top to bottom. */
+const rowsOf = ({ boxes }) => [...new Set(boxes.map(({ y }) => y))].sort((a, b) => a - b).map((y) => boxes.filter((box) => box.y === y));
+const rowsIn = (placed) => rowsOf(placed).map((row) => row.map(({ node }) => node.id).join(" "));
+
+test("rows of 3, or of 2, in order", () => {
+  const root = node("main", ...many(4), node("done:main"));
+  assert.deepEqual(rowsIn(place(root, 720)), ["main", "a0 a1 a2", "a3 done:main"]);
+  assert.deepEqual(rowsIn(place(root, 480)), ["main", "a0 a1", "a2 a3", "done:main"]);
+});
+
+test("an agent that called others has its own row, with them right below", () => {
+  const placed = place(TREES.nested, 720);
+  assert.deepEqual(rowsIn(placed), ["main", "a0 a1", "b", "c0 c1 c2", "c3 c4", "d0 d1 d2", "d3"]);
+  assert.equal(new Set(placed.boxes.map(({ width }) => width)).size, 1);
+});
+
+test("every row is centered", () => {
+  for (const width of [480, 720]) {
+    for (const row of rowsOf(place(TREES.nestedTwice, width))) assert.ok(Math.abs(row[0].x + row.at(-1).x + row[0].width - width) < 0.01);
+  }
+});
+
+test("status and tool don't move anything", () => {
+  const dress = (root, status, tool) => ({ ...root, status, tool, children: root.children.map((child) => dress(child, status, tool)) });
+  const positions = (root) => place(root, 720).boxes.map(({ node: { id }, ...box }) => [id, box]);
+  assert.deepEqual(positions(dress(TREES.nested, "working", "Bash")), positions(dress(TREES.nested, "done", null)));
+});
+
+test("drawOnce draws every part once, for the first line that uses it", () => {
+  for (const [name, width] of [["nested", 720], ["nestedTwice", 480], ["wide", 480], ["random 7", 480], ["deep", 280]]) {
+    const { lines, mode } = place(TREES[name], width);
+    assert.notEqual(mode, "chart", name);
+    // Any order must do: it depends on which agents are working.
+    for (const order of [lines, lines.toReversed(), lines.toSorted((a, b) => (a.to < b.to ? -1 : 1))]) {
+      const drawn = drawOnce(order);
+      assert.deepEqual(drawn[0], order[0]);
+      const pieces = drawn.flatMap(({ points }) => segments(points));
+      for (const [i, s] of pieces.entries()) for (const o of pieces.slice(i + 1)) assert.ok(!overlaps(s, o), name);
+      for (const [i, { points }] of drawn.entries()) assert.deepEqual(points.at(-1), order[i].points.at(-1));
+      // Nothing is missing: every point of every line is on a drawn piece.
+      for (const { points } of order) for (const [a, b] of segments(points)) for (const part of [0, 0.3, 0.7, 1]) {
+        const point = [a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part];
+        assert.ok(pieces.some((piece) => touch(piece, [point, point])), name);
+      }
+    }
+  }
 });
 
 test("a caller is centered over its agents", () => {

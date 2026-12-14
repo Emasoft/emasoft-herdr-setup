@@ -11,7 +11,7 @@ A panel beside the terminal that shows, for the Claude Code session in the curre
 ### In v1
 
 - Org chart: one box per agent with initials, name, task, status and time, and lines from caller to callee.
-- Indented tree instead of the chart when the pane is narrow.
+- Rows of up to 3 agents when they don't fit side by side, and an indented tree when not even 2 columns fit.
 - The current tool of each working agent.
 - Click a box for its caller, model, tokens and current tool.
 - Model usage: output tokens per model, split by agent.
@@ -63,6 +63,7 @@ Every 2 seconds, while the panel is visible, the mod runs one read-only shell sc
 ### Differences from the mockup
 
 - **Lines don't move.** Herdr can't animate dashes without redrawing the whole window, which drains the battery. Working agents get a dashed blue line and a pulsing status dot, which Herdr animates natively.
+- **Narrow panes get rows, not an indented tree.** Agents go in rows of 3, or 2, under their caller. One that called others gets its own row, with its agents right below. The tree stays only for when 2 columns of 176 px don't fit, also inside a nested group.
 - **Finished agents fold.** Each caller shows its working agents and its 3 most recently finished ones. The rest go into a "✓ 12 done" box that opens on click. The number includes the agents below them. A finished agent also stays visible while anything below it is still running.
 
 ### Statuses
@@ -149,13 +150,13 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 
 - [x] Builds the tree from `parentAgentId`. An agent whose caller is missing hangs from the main session.
 - [x] Applies the status table and the folding rule.
-- [x] Positions the chart when every box fits at 176 px or more, and the indented tree otherwise. Boxes never overlap, tested at 280, 480, 720 and 1200 px.
+- [x] Positions the chart when every box fits at 176 px or more, rows when at least 2 columns do, and the indented tree otherwise. Boxes never overlap and square lines never cross one, tested at 280, 480, 720 and 1200 px.
 - [x] Usage totals per model and per agent match the collector.
 
 ### 5. Chart panel [5]
 
 - [x] Draws boxes, initials, lines and statuses with the user's theme colors, light and dark.
-- [ ] Clicking a box shows its details. Clicking the "done" box opens it.
+- [x] Clicking a box shows its details. Clicking the "done" box opens it.
 - [ ] Scrolls when it doesn't fit.
 - [x] Clear messages for: no Claude in this tab, no subagents yet, remote terminal, and unreadable session.
 - [x] Keeps the last session on screen when the panel itself has focus.
@@ -167,8 +168,9 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 
 ### 7. Open, install and document [2]
 
-- [ ] The shortcut and the palette entry open the panel in the current tab and return the keyboard to the terminal. Using them again closes it.
-- [ ] The installer is safe to run twice, backs up `keys.json`, and leaves the shortcut alone if it's taken.
+- [x] The shortcut opens the panel in the current tab and the keyboard stays on the terminal. Using it again closes it.
+- [ ] The palette entry does the same.
+- [ ] The installer is safe to run twice, backs up `keys.json`, and leaves the shortcut alone if it's taken. It ran once for real and changed only its one line in `keys.json`. A second run is pending.
 - [x] README with install, use, limits, privacy and uninstall.
 
 ### 8. Live check [1]
@@ -197,3 +199,4 @@ Tracked in bc-board (HRD): one epic, one story per task.
 
 1. The shortcut is `Cmd+Shift+A`.
 2. Finished agents fold: the last 3 per caller stay visible, and the rest go into a "done" box.
+3. When the chart doesn't fit side by side, it goes in rows instead of an indented tree (2026-12-13).

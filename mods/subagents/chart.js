@@ -1,7 +1,7 @@
 // Draws the boxes, the lines between them, and the details of the selected one.
 import { PathBuilder, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { place } from "./place.js";
+import { drawOnce, place } from "./place.js";
 
 // Not the theme's yellow or blue: those mean working and done.
 const FAMILY = new Map([["opus", "ansi1"], ["sonnet", "ansi5"], ["haiku", "ansi6"], ["fable", "ansi2"]]);
@@ -41,27 +41,27 @@ function agentBox({ name, initials, family, task, status, text }, t) {
 const doneBox = ({ folded }, t) => h_flex().items_center().justify_center().border_color(t.border).text_size(12).text_color(t.muted)
   .hover((s) => s.text_color(t.foreground)).child(`✓ ${folded} done`);
 
-/** One element per look, not per line. Working ones go last, on top where lines share their start. */
+/** One element per look, not per line. Where lines overlap, the working one wins. */
 function lines({ mode, boxes, lines, width, height }, t) {
   const nodes = new Map(boxes.map(({ node }) => [node.id, node]));
-  const looks = { stopped: [t.idle, true], quiet: [t.idle, false], done: [t.done, false], working: [t.working, true] };
-  const paths = new Map();
-  const elbows = new Map(); // In a tree, where the line to a caller's previous agent turned: the next one goes on from there.
+  const statusOf = ({ to }) => (nodes.get(to).folded ? "done" : nodes.get(to).status);
+  const looks = { working: [t.working, true], done: [t.done, false], quiet: [t.idle, false], stopped: [t.idle, true] };
+  const order = Object.keys(looks), paths = new Map();
+  const ranked = [...lines].sort((a, b) => order.indexOf(statusOf(a)) - order.indexOf(statusOf(b)));
   // In percent, so they match the boxes at any zoom.
   const x = (value) => `${(value / width) * 100}%`, y = (value) => `${(value / height) * 100}%`;
-  for (const { from, to, x1, y1, x2, y2 } of lines) {
-    const node = nodes.get(to), status = node.folded ? "done" : node.status, [, dashed] = looks[status];
+  // Curves only share their start. Square ones share whole parts, and dashes need nothing under them.
+  for (const line of mode === "chart" ? ranked : drawOnce(ranked)) {
+    const status = statusOf(line), [, dashed] = looks[status];
     if (!paths.has(status)) paths.set(status, dashed ? PathBuilder.stroke(2).dash_array([6, 5]) : PathBuilder.stroke(2));
-    const path = paths.get(status);
-    if (mode === "tree") {
-      path.move_to(x(x1), y(elbows.get(from) ?? y1)).line_to(x(x1), y(y2)).line_to(x(x2), y(y2));
-      elbows.set(from, y2);
-    } else {
-      const middle = (y1 + y2) / 2;
-      path.move_to(x(x1), y(y1)).cubic_bezier_to(x(x2), y(y2), x(x1), y(middle), x(x2), y(middle));
-    }
+    const path = paths.get(status), [[x1, y1], ...rest] = line.points;
+    path.move_to(x(x1), y(y1));
+    if (mode === "chart") {
+      const [[x2, y2]] = rest, middle = (y1 + y2) / 2;
+      path.cubic_bezier_to(x(x2), y(y2), x(x1), y(middle), x(x2), y(middle));
+    } else for (const [x2, y2] of rest) path.line_to(x(x2), y(y2));
   }
-  return Object.keys(looks).filter((status) => paths.has(status))
+  return order.filter((status) => paths.has(status)).reverse()
     .map((status) => window.paint_path(paths.get(status).build(), looks[status][0]).absolute().top(0).left(0).size_full());
 }
 
