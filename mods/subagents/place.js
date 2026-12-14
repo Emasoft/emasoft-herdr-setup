@@ -9,6 +9,12 @@ const FOLDED = 36; // The height of a "done" box.
 const leaves = (node) => node.children.reduce((sum, child) => sum + leaves(child), 0) || 1;
 const depthOf = (node) => node.children.reduce((most, child) => Math.max(most, 1 + depthOf(child)), 0);
 
+const LEAST = 200; // The least height worth scrolling a chart in.
+
+/** Whether the whole panel scrolls, because the chart can't shrink enough. `chart` is its full height, 0 without one,
+ *  and `rest` is the height of everything else. */
+export const scrollsWhole = (height, rest, chart) => !chart || height - rest < Math.min(LEAST, chart);
+
 const heightOf = (node, full) => (node.folded ? FOLDED : full);
 
 /** Where everything goes: `boxes` are { node, x, y, width, height } and `lines` are { from, to, points }, with node ids and

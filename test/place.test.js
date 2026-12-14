@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { foldTree } from "../mods/subagents/model.js";
-import { drawOnce, place } from "../mods/subagents/place.js";
+import { drawOnce, place, scrollsWhole } from "../mods/subagents/place.js";
 
 const WIDTHS = [280, 480, 720, 1200];
 const node = (id, ...children) => ({ id, children });
@@ -185,4 +185,15 @@ test("a caller is centered over its agents", () => {
 
 test("no width yet", () => {
   for (const box of place(TREES.three, 0).boxes) assert.equal(box.width, 0);
+});
+
+test("the whole panel scrolls when the chart would get less than 200 px", () => {
+  assert.equal(scrollsWhole(700, 500, 900), false);
+  assert.equal(scrollsWhole(700, 501, 900), true);
+  // A low chart that fits needs no scrolling at all.
+  assert.equal(scrollsWhole(400, 280, 120), false);
+  assert.equal(scrollsWhole(400, 281, 120), true);
+  assert.equal(scrollsWhole(400, 900, 900), true);
+  // Without a chart, nothing else could shrink.
+  for (const rest of [0, 300, 900]) assert.equal(scrollsWhole(400, rest, 0), true);
 });

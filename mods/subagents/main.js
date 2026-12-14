@@ -2,18 +2,23 @@
 // only opens or closes that pane.
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { checking, closeOverlay, exec, focused, home, panes, props, run, settings, theme, window } from "herdr";
+import { checking, closeOverlay, exec, focused, home, panes, props, run, setShared, settings, shared, theme, window } from "herdr";
 import { usageBars } from "./bars.js";
 import { chart, details } from "./chart.js";
 import { Collector } from "./collect.js";
+import { head, textButton } from "./head.js";
 import { agentName, branchOf, initials, modelLabel, replyFacts, replyText, statusText, tokens, toolText } from "./labels.js";
 import { buildTree, foldTree, usageByModel } from "./model.js";
+import { place, scrollsWhole } from "./place.js";
+import { plan } from "./plan.js";
+import { readSections } from "./sections.js";
 import { Sessions } from "./session.js";
+import { settingsButton, settingsList } from "./settings.js";
 import { findClaude, findTab, toggleSteps } from "./tabs.js";
 import { usage } from "./usage.js";
 
 const REFRESH_MS = 2000;
-const SHORT = 520; // Below this height everything scrolls together: the details and usage would leave the chart no room.
+const SECTIONS = "subagents.sections"; // Where Herdr keeps them, for every panel.
 
 const flat = (node) => [node, ...node.children.flatMap(flat)];
 const modelOf = (id) => (id ? modelLabel(id) : { name: "Model not known yet", family: null });
@@ -30,7 +35,9 @@ export default class Subagents extends View {
     this.tab = tab;
     this.sessions = new Sessions(() => new Collector({ exec, home: home() }));
     this.terminal = null; // Nothing looked up yet. Without a Claude it becomes undefined.
-    this.session = { message: "Loading…" };
+    this.session = { message: "Loading…", open: new Set() };
+    this.settingsOpen = false;
+    this.above = this.below = 0; // The heights of what is drawn above and below the chart.
     if (checking()) return;
     this.refresh(cx);
     // Looks for another Claude more often than it reads files.
@@ -63,16 +70,36 @@ export default class Subagents extends View {
 
   /** Redraws only when something on screen changes, because it redraws the whole window. */
   update(cx) {
-    const { data, message } = this.session;
-    const view = data && this.size ? this.describe(data) : null;
-    const key = JSON.stringify([message, view, this.size]);
-    if (key === this.key) return;
-    this.key = key;
-    this.view = view;
-    cx.notify();
+    if (this.look()) cx.notify();
   }
 
-  /** Everything the panel draws, with numbers as the text or whole pixels they become. */
+  /** Works out what the panel draws. True when that changed. */
+  look() {
+    if (!this.size) return false;
+    const { data, message } = this.session, { width, height } = this.size;
+    const sections = readSections(shared(SECTIONS)), isOn = (id) => sections.some((each) => each.id === id && each.on);
+    // Sections that are off are left out, so they never cause a redraw.
+    const agents = isOn("agents") ? (data ? this.describe(data) : { message }) : null;
+    const view = {
+      width, sections, agents,
+      settingsOpen: this.settingsOpen,
+      usage: isOn("usage") ? { bars: usageBars(data ? this.models(data) : [], width), none: data ? "No tokens yet" : "No tokens to show" } : null,
+      whole: scrollsWhole(height, this.above + this.below, agents?.tree ? place(agents.tree, width).height : 0),
+    };
+    const key = JSON.stringify(view);
+    if (key === this.key) return false;
+    this.key = key;
+    this.view = view;
+    return true;
+  }
+
+  models(data) {
+    return usageByModel(data).map(({ model, output, agents }) => ({
+      ...modelLabel(model), output, agents: agents.map((agent) => ({ id: agent.id, name: agentName(agent.type), output: agent.output })),
+    }));
+  }
+
+  /** Everything the Agents section draws, with numbers as the text they become. */
   describe(data) {
     const now = Date.now(), root = buildTree(data, now), all = flat(root), byId = new Map(all.map((node) => [node.id, node]));
     root.task = this.title;
@@ -101,9 +128,7 @@ export default class Subagents extends View {
           node.tool && (node.status === "working" || node.status === "quiet") && `Now: ${toolText(node.tool)}`,
         ].filter(Boolean),
       },
-      usage: usageBars(usageByModel(data).map(({ model, output, agents }) => ({
-        ...modelLabel(model), output, agents: agents.map((agent) => ({ id: agent.id, name: agentName(agent.type), output: agent.output })),
-      })), this.size.width),
+      canFold: this.session.open.size > 0,
     };
   }
 
@@ -118,25 +143,53 @@ export default class Subagents extends View {
     this.update(cx);
   }
 
+  toggleSettings(cx) {
+    this.settingsOpen = !this.settingsOpen;
+    this.update(cx);
+  }
+
+  /** Saves what `fn` makes of the sections. Herdr then draws every panel again, this one too. */
+  change(fn) {
+    const now = readSections(shared(SECTIONS)), next = fn(now);
+    if (next !== now) setShared(SECTIONS, next);
+  }
+
   render() {
     if (this.overlay) return div();
-    const t = theme(), { view, size } = this, short = size?.height < SHORT;
+    this.look(); // Another panel may have changed the sections.
+    const t = theme(), { view } = this;
+    const measured = (set) => (size, cx) => { set(size.height / settings().zoom); this.update(cx); }; // Sizes are in window pixels.
     const root = v_flex().id("subagents").size_full().min_h(0).overflow_hidden().bg(t.surface).text_color(t.foreground).text_size(13)
       .on_size_change(({ width, height }, cx) => {
-        const { zoom } = settings(); // Sizes are in window pixels.
+        const { zoom } = settings();
         this.size = { width: width / zoom, height: height / zoom };
         this.update(cx);
       });
-    if (!view) return root.child(div().p(16).text_color(t.dim).child(this.session.message ?? ""));
-    return root
-      .child(h_flex().h(36).flex_none().px(12).gap(12).items_center()
-        .child(div().flex_none().font_medium().child("Agents"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.muted).child(view.counts || "No subagents yet"))
-        .when(this.session.open.size > 0, (el) => el.child(div().id("fold-done").flex_none().px(8).py(2).rounded(5).text_size(12).cursor_pointer().bg(t.selected).hover((s) => s.bg(t.hover))
-          .on_click((_event, cx) => this.foldDone(cx)).child("Fold done"))))
-      .child(v_flex().id("subagents-body").flex_1().min_h(0).when(short, (el) => el.overflow_y_scrollbar())
-        .child(chart(view, size.width, t, !short, (node, cx) => this.click(node, cx)))
-        .child(details(view.selected, t))
-        .child(usage(view.usage, t)));
+    if (!view) return root;
+
+    const { agents, settingsOpen } = view, shown = view.sections.filter((each) => each.on).map((each) => each.id);
+    const button = settingsButton(settingsOpen, t, (_event, cx) => this.toggleSettings(cx));
+    const draw = { agents: (last) => this.agentsHead(agents, t, last), limits: (last) => plan(t, last), usage: (last) => usage(view.usage, t, last) };
+    // The button is at the top, whatever comes first there.
+    const drawn = shown.map((id, i) => draw[id](i || settingsOpen ? [] : [button]).when(i > 0, (el) => el.border_t(1).border_color(t.border)));
+    const split = agents ? shown.indexOf("agents") + 1 : shown.length;
+    return root.child(v_flex().id("subagents-body").flex_1().min_h(0).when(view.whole, (el) => el.overflow_y_scrollbar())
+      .child(v_flex().id("above").flex_none().on_size_change(measured((height) => { this.above = height; }))
+        .when(settingsOpen, (el) => el.child(settingsList(view.sections, t, button, (fn) => this.change(fn))))
+        .when(!shown.length, (el) => el.child(h_flex().h(36).px(12).gap(12).items_center()
+          .child(div().flex_1().min_w(0).text_color(t.muted).child("All sections are off. Turn one on in settings."))
+          .when(!settingsOpen, (el) => el.child(button))))
+        .children(drawn.slice(0, split)))
+      .when(Boolean(agents?.tree), (el) => el.child(chart(agents, view.width, t, !view.whole, (node, cx) => this.click(node, cx))))
+      .child(v_flex().id("below").flex_none().on_size_change(measured((height) => { this.below = height; }))
+        .when(Boolean(agents?.tree), (el) => el.child(details(agents.selected, t)))
+        .children(drawn.slice(split))));
+  }
+
+  /** The Agents section without its chart and details, which need their own place to scroll. */
+  agentsHead({ message, counts, canFold }, t, last) {
+    if (message) return v_flex().flex_none().pb(12).child(head("Agents", "", t, last)).child(div().px(12).py(4).text_color(t.dim).child(message));
+    return v_flex().flex_none().child(head("Agents", counts || "No subagents yet", t,
+      [...(canFold ? [textButton("fold-done", "Fold done", t, (_event, cx) => this.foldDone(cx))] : []), ...last]));
   }
 }
