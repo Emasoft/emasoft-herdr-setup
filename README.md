@@ -39,7 +39,7 @@ Once `keys.json` has been edited, Herdr no longer adds new default shortcuts to 
 Press `Cmd+Shift+A`, or choose "Show subagents" in the command palette. The panel opens beside the terminal and the keyboard stays where it was. Do the same again to close it. Each tab has at most one panel.
 
 - Click a box for its caller, model, tokens and current tool.
-- Each caller shows its working agents, plus up to 3 that finished in the last 5 minutes. The rest go into a "✓ 12 done" box: click it to open it, and **Fold done** at the top to close it.
+- Each caller shows its working agents, plus up to 3 that finished in the last 5 minutes. The rest, also stopped ones, go into a "✓ 12 done" box: click it to open it, and **Fold done** at the top to close it.
 - The color of the circle is the model. The bars show output tokens per model, split by agent.
 - When the boxes don't fit side by side, they go in rows of 3 or 2 under their caller. An agent that called others gets its own row, with its agents right below. In a very narrow panel, the chart becomes an indented tree.
 - With several Claude sessions in one tab, the panel shows the one you used last.
@@ -48,13 +48,13 @@ Press `Cmd+Shift+A`, or choose "Show subagents" in the command palette. The pane
 
 Each agent's box has its model, effort, context and branch, for example `Sonnet 5.5 · high · CTX 129k`.
 
-![Five agents at work: lines go from each caller to the agents it called, dashed while they are working, and each box has a model, effort, context and branch](docs/images/working.png)
+![Claude and five agents, three of them working: lines go from each caller to the agents it called, dashed while they are working, and each box has a model, effort, context and branch](docs/images/working.png)
 
 *A made-up session.*
 
 - Model, effort and context all come from the agent's last reply, so they change only when it replies again. Context is that reply's size in tokens, not a percentage.
 - A part that isn't known is left out: no effort, no branch, or no context right after a compaction. Before the first reply, the box says it is waiting for it.
-- The branch is the one in the agent's latest working folder. While an agent is working or quiet, it is checked again every few seconds. A finished agent keeps the last branch seen, and loses it when the panel is reopened.
+- The branch is the one in the agent's latest working folder. While an agent is working or quiet, it is checked again every few seconds. A finished agent keeps the last branch seen. Reopening the panel forgets it, except for agents with their own worktree.
 - Only agents that Claude Code runs in their own git worktree say "worktree" after the branch.
 - The main session shows the current branch of its folder.
 
@@ -80,6 +80,8 @@ The button at the top right of the panel opens a list of the three sections: Age
 | Quiet | Not finished, but no activity for 5 minutes. It may be a long command or a dead agent: Claude Code's files don't tell them apart |
 | Done | Finished, with the time it took |
 | Stopped | Stopped by you, or left unfinished when Claude was closed |
+
+The main session is only Working or Idle.
 
 Colors come from your Herdr theme.
 
@@ -136,12 +138,13 @@ The mod reads files that Claude Code already keeps in `~/.claude`. It never writ
 
 What the mod reads:
 
-- Claude Code's transcripts and its agent metadata, in `~/.claude`.
-- The working folder of each active agent, to find its branch. That folder stays inside the shell script. The script looks for `.git` in it and in the folders above it, follows the folder a `gitdir:` line names when `.git` is a file, and reads `HEAD`. Only the branch name reaches the mod, without control characters and with a length limit.
+- Claude Code's list of open sessions, its transcripts and its agent metadata, in `~/.claude`.
+- The working folders of the main session and of each active agent, to find their branches. Those folders stay inside the shell script. The script looks for `.git` in each and in the folders above it, follows the folder a `gitdir:` line names when `.git` is a file, and reads `HEAD`. Only the branch name reaches the mod, without control characters and with a length limit.
 - The plugin's file, if it is there.
 
 What it takes from them:
 
+- From the list of sessions: the session's ID, start time, kind and whether it is busy.
 - From a transcript: message IDs, model names, effort, token counts, whether it was compacted, times and tool names, plus the file name for Read, Edit, Write and NotebookEdit. Message IDs stay in the shell script that filters the transcript. Prompts, answers and commands never leave that script.
 - From agent metadata: the agent's type, its short task description, its model, its parent, whether it finished or was stopped, and its worktree branch name if it has one.
 - From a Claude process: only its Herdr terminal ID. The rest of the process's environment is never kept or logged.

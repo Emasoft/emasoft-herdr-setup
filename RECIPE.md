@@ -1,0 +1,193 @@
+# Subagents
+
+A panel beside the terminal that shows the subagents of the Claude Code session in the current tab: which ones are running, who called whom, and what each one is doing. Every agent has a box with its task, status, model, effort, context and git branch, and a line from its caller. Below are how much of the plan's 5-hour and weekly limits is used, and the output tokens of each model, split by agent. It is for macOS and for Claude Code only.
+
+![Subagents](preview.png)
+
+## What you see
+
+The panel fills its pane: theme `surface` background, `foreground` text at 13px. Three sections go from top to bottom, with a 1px `border` line between them. Each starts with a 36px heading: the name on the left, a 12px `muted` note on the right. All colors are the names in Herdr's `theme()`, so the panel follows light and dark themes.
+
+**Agents.** The note counts the subagents, such as "3 working, 2 done", or says "No subagents yet".
+
+- **Boxes** are 204 to 240px wide and 96px high, with a `popover` background, 10px corners and a 2px border in the status color. Each has:
+  - A 32px circle with two initials, in the model's color: Opus `ansi1`, Sonnet `ansi5`, Haiku `ansi6`, Fable `ansi2`, any other `muted`.
+  - The name at 13px, then the task and the status at 12px, with a 6px status dot. The main session is called "Claude", and its task is the terminal's title without the spinner.
+  - In `muted`, the last reply: "Sonnet 5.5 · high · CTX 129k". Context is a size in tokens, never a percentage.
+  - In `muted`, a branch icon and the branch. " · worktree" follows only for agents that Claude Code gave their own git worktree.
+  - What isn't known is left out. Before the first reply, the line says "Sonnet · waiting for first reply", or "Waiting for first reply" without a model. When text doesn't fit, the model or the branch is cut, never the context or "worktree".
+- **The done box** is 36px high, with an `input` border and "✓ 12 done" in `muted`.
+- **Lines** are 2px, in the status color of the agent they lead to. They are dashed (6 on, 5 off) for working and stopped agents, and solid for the rest.
+- **Three arrangements**, chosen by width:
+  - Side by side, when every box gets at least 204px: 16px between boxes, 44px between levels, curved lines.
+  - Rows of 3, or of 2, centered under their caller, 32px apart, with square lines. An agent that called others gets its own row, with its agents right below. With one level of agents, 2 columns need a panel of 448px and 3 need 668px. Each nested level needs 32px more.
+  - An indented tree when 2 columns don't fit: one box per line, 92px high, 8px apart, indented 24px per level. Deep trees indent less, to keep boxes 160px wide where the panel allows it.
+- **Details** of the selected box, in a `chrome` strip with 8px corners: name and task, then "Main session" or "Called by Orchestrator", model, effort, branch, context, tokens out, in and cache, status, and "Now: Edit export.go".
+
+**Plan limits.** The note is the reading's age: "Updated 2m ago". There is one 18px bar for "5-hour window" and one for "Weekly", `muted` on `chrome`, with "62% used" on the right. Below each: "38% remaining" and "Resets in 1h 48m".
+
+**Model usage.** The note is "Output tokens, split by agent". There is one 18px bar per model in the model's color, the one with the most output first, with its total on the right. The longest bar fills the track. Each bar has a part per agent, 2px apart. Parts narrower than 5px are joined at the end. Without data it says "No tokens yet", or "No tokens to show" without a session.
+
+Names in both bar sections take 30% of the width, from 92 to 140px.
+
+## How it behaves
+
+**Opening.** `Cmd+Shift+A`, or "Show subagents" in the command palette, opens the panel to the right of the terminal. The same again closes it. The keyboard stays where it was; if it was on the panel being closed, it goes to the terminal. A tab has at most one panel.
+
+**Which session.** The Claude in this tab that has the keyboard, else the last one shown, else the first.
+
+**Statuses of a subagent:**
+
+| Status | When | Look |
+|---|---|---|
+| Working | Not finished, active in the last 5 minutes | `working` color, dashed line, dot pulsing from 0.25 to 1 opacity every 1400ms. "Working 5m · Edit export.go" |
+| Quiet | Not finished, no activity for 5 minutes | `idle` color, `muted` text, solid line. "Quiet 7m", plus the tool |
+| Done | Marked finished | `done` color, solid line. "Done in 10m 30s" |
+| Stopped | Stopped by the person, or unfinished and last active before the current Claude process started | `idle` color, `muted` text, dashed line. "Stopped after 2m" |
+
+The main session is "Working", with its current tool, while Claude Code says it is busy, and "Idle" otherwise. There is no blocked status: a subagent waiting for an answer looks working, then quiet. Quiet may be a long command or a dead agent, because the files don't tell them apart. A finished agent that is resumed goes back to working.
+
+**Folding.** Each caller shows its unfinished agents, plus up to 3 that ended in the last 5 minutes. An ended agent also stays while anything below it is unfinished. The rest go into the done box, whose number includes stopped agents and everything below the hidden ones. If only one would be hidden, it is shown instead.
+
+**Clicks:**
+
+- A box: shows its details, with a 3px halo in `accent` at 35%. The main session is selected at first.
+- A done box: shows that caller's hidden agents. "Fold done", in the Agents heading, then folds all of them again.
+- The sliders button, always at the top right: opens or closes the settings.
+
+**Settings.** A `chrome` list headed "Sections", "Shown from top to bottom". Each section has an up arrow, a down arrow and a switch. An arrow that can't move is dimmed and does nothing. "Reset to default" turns all three on, in the order Agents, Plan limits, Model usage. Changes apply at once in every open panel, and Herdr remembers them. With all three off, the panel says "All sections are off. Turn one on in settings."
+
+**Hovers.** Buttons get a `hover` background and icon buttons a tooltip. The text of a done box goes from `muted` to `foreground`. A part of a usage bar says whose it is: "Go: 17.4k", or "4 more: 1.2k" for the joined ones.
+
+**Scrolling.** The chart scrolls on its own and the rest stays in place. If that would leave it less than 200px, the whole panel scrolls, and it goes back at 240px. For a chart shorter than that, its own height is enough.
+
+**Without a session to show,** the Agents section says one of these, and the other sections and settings still work:
+
+- "Loading…"
+- "No Claude Code session in this tab."
+- "This Claude runs on another machine, which isn't supported yet."
+- "Can't read this session."
+
+**Plan limits states:**
+
+| Situation | What it says |
+|---|---|
+| No plugin file | "Run this in a terminal to see your plan limits here. Then start a new Claude Code session, or type /reload-plugins in an open one.", and the install command with a Copy button, which says "Copied" for 2 seconds |
+| No reading yet, or one dated over a minute in the future | "Waiting for Claude's next reply. Accounts without plan limits, such as API keys, stay like this." |
+| 90% used or more | The bar turns `blocked`, with a warning icon and "Nearly used up, 6% remaining" |
+| 100% used | The same, with "Used up" |
+| The window has reset since the reading | An empty bar, no percentage, and "Reset 20m ago. New numbers after Claude's next reply." |
+| Every window has reset | Also "If this doesn't change, check that the plugin is on." |
+| No reset time | The bar without it, until the reading is older than the window. With no bar left, "New numbers after Claude's next reply." and the line about the plugin |
+| A file it can't understand | "Can't read the plan limits. Update the plugin or the mod." |
+
+A window missing from the reading has no bar. Used is rounded, and remaining is 100 minus that. From 99% to just under 100% it shows 99%.
+
+## Built from
+
+To add these files as they are, copy `mods/subagents` to `~/.config/herdr-app/mods/` and merge `keys.json`. Nothing else is needed. The repo's npm installer does the same two things.
+
+`keys.json` has one key, in `global`: `"cmd-shift-a": "mod.open:subagents"`.
+
+One mod, no layout and no other mods. `mod.json` has `"place": "none"`, the palette entry, and a frameless overlay window of 1 by 1. That overlay is the toggle: `mod.open` starts the mod with `props().overlay`, and `init` runs the commands below and closes the overlay. The panel is the same mod in a pane, with props `{ tab }`.
+
+| File in `mods/subagents/` | What it does |
+|---|---|
+| `main.js` | The toggle and the panel: timers, clicks, and the sections in order |
+| `tabs.js` | Finds the panel's tab and its Claude, and lists the commands that open or close the panel |
+| `session.js` | Remembers each terminal's data, selection and open done boxes |
+| `collect.js` | Runs the scripts, parses their rows, and reads only what changed |
+| `script.js` | The three shell scripts, as text: list the files, read transcripts, find a branch |
+| `branches.js` | Decides when to look up each agent's branch |
+| `model.js` | The tree, statuses, folding and token totals |
+| `place.js` | Positions boxes and lines, and decides what scrolls |
+| `labels.js` | Writes names, times, tokens and status lines |
+| `chart.js` | Draws boxes, lines and details |
+| `limits.js`, `plan.js` | Decide what Plan limits says, and draw it |
+| `bars.js`, `usage.js` | Measure the usage bars, and draw them |
+| `sections.js`, `settings.js` | The sections' order and switches, and their list |
+| `head.js` | Section headings and small buttons |
+| `branch.svg`, `warning.svg`, `settings.svg`, `up.svg`, `down.svg` | The icons: 10 by 12, 12, 14, 12 and 12px, drawn in `currentColor` |
+
+- **From `herdr`:** `checking`, `closeOverlay`, `exec`, `focused`, `home`, `panes`, `props`, `readTextFile`, `run`, `settings`, `shared`, `setShared`, `theme`, `window`.
+- **Commands:** `pane.split {direction: "right", pane, mod: "subagents", props: {tab}}`, `pane.close {pane}`, `pane.focus {pane}`.
+- **Shared state:** `subagents.sections`, a list of `{id, on}` with the ids `agents`, `limits` and `usage`. Unknown ids are ignored, and missing ones go last, on.
+- **Drawing:** `PathBuilder` and `window.paint_path` for the lines, `.loop("opacity", …)` for the dot, `cx.write_to_clipboard` for Copy.
+- **Programs:** `/bin/sh -c <script>` through `exec`, with `PATH=/usr/bin:/bin:/usr/sbin:/sbin`. The scripts use `ps`, `tr`, `grep`, `awk`, `stat` and `tail`. Git is never run.
+
+**Timing.** A 500ms timer looks for the tab's Claude. Every 2 seconds it reads the session and the limits file. It does neither while the window is hidden or another tab is in front.
+
+**The optional plugin** is not part of the gallery copy, and nothing else needs it. It is a Claude Code plugin, `bc-plan-limits`, in the same repo, for Claude Code 2.1.333 or newer. The person installs it in a terminal:
+
+```sh
+claude plugin install bc-plan-limits --marketplace nemesis312/bc-herdr-subagents
+```
+
+When a turn of the main session ends with an answer, it saves `~/.claude/plugins/data/bc-plan-limits-bc-herdr-subagents/plan-limits.json`. Times are in milliseconds:
+
+```json
+{ "v": 1, "readAt": 1767261600000, "fiveHour": { "usedPct": 62, "resetsAt": 1767268800000 }, "sevenDay": { "usedPct": 41, "resetsAt": 1767441600000 } }
+```
+
+`resetsAt` can be null, and so can either window. All three of `readAt`, `fiveHour` and `sevenDay` are null until the first reading.
+
+## Watch out
+
+**Tell the person before adding it:**
+
+- **It runs programs:** `/bin/sh` with the macOS tools listed above, only to read.
+- **It reads files outside its folder:** Claude Code's session list, transcripts, agent metadata and the plugin's file, all in `~/.claude`. To find branches, it also reads `.git` and `HEAD` in the working folders of the main session and of active agents, or in a folder above them. If `.git` is a file, it follows the folder that file names.
+- **It looks at the environment of Claude's processes** with `ps`, to match each one to its Herdr terminal. The comparison stays in the shell.
+- **It writes nothing in any of those places and makes no network requests.** Herdr keeps the section settings in its own shared state.
+- **macOS may ask once for each protected folder,** such as Documents, Desktop or Downloads. If the person refuses, only the branch is missing.
+- The panel shows task names, branch names and plan usage, which matters when sharing a screen.
+
+**What it assumes:**
+
+- macOS, and Claude Code's default folder, `~/.claude`.
+- Built against Herdr 0.1.21 and Claude Code 2.1.346. Claude Code doesn't document these files, so an update can break it.
+- The mod is called `subagents`. To rename it, also change `PANEL` in `tabs.js`, the `mods/subagents/` icon paths in `chart.js`, `plan.js`, `settings.js` and `head.js`, the palette entry in `mod.json`, and the key.
+
+**How to read Claude Code's files:**
+
+- **Registry:** `~/.claude/sessions/<pid>.json` has `sessionId`, `startedAt` in milliseconds, `entrypoint` and `status` (`busy` while working). Match the process to the pane by `HC_TERMINAL_ID` in its environment, never by folder. `ps` prints the arguments first, and they can mention any terminal, so take them out. Keep the entries with `entrypoint` `cli`, and use the oldest: `claude -p` in the same terminal has the same ID. After `/clear`, former sessions are nested in the same file, so read only the top level.
+- **Transcripts:** `~/.claude/projects/*/<sessionId>.jsonl`, and `<sessionId>/subagents/agent-<id>.jsonl` beside it. They have one JSON object per line, and the last may be half written. After `/clear`, a running agent's transcript stays in the former session's folder until it ends.
+- **Agent metadata:** `agent-<id>.meta.json`, next to the agent's transcript, has `agentType`, `description`, `model`, `parentAgentId`, `finished`, `stoppedByUser` and `worktreeBranch`. An agent whose caller is missing goes under the main session.
+- **Tokens:** one message takes several lines with the same `message.id`, so a plain sum is too high. Keep the last `message.usage` of each ID, then add them up by `message.model`.
+- **The last reply:** model, effort and context all come from the last `assistant` line with usage. Ignore the model `<synthetic>`. Effort is the line's own `effort`. Context is `input_tokens` + `cache_read_input_tokens` + `cache_creation_input_tokens` + `output_tokens`.
+- **Compaction:** a `system` line with `subtype` `compact_boundary` clears the context until the next reply.
+- **Current tool:** the last `tool_use` in `message.content`, until another message has none. Show a file name only for Read, Edit, Write and NotebookEdit. Bash never shows its command.
+- **Branch:** take the last `cwd` in the transcript, go up to the first `.git`, and read `HEAD`. Don't use the transcript's `gitBranch`: it is the branch of the folder where the session started. Don't run `git`: without Apple's developer tools it opens an install dialog.
+
+**What a fresh build would get wrong:**
+
+- Filter in the shell. Transcripts can add up to hundreds of MB, and only token counts, times, effort, model and tool names, and that file name may leave the script. Working folders never do. Parse the JSON structure: text in a message can imitate a token count.
+- The `awk` of macOS gets slower with the square of a line's length when it replaces, joins or takes single characters. Lines can have megabytes, so take pieces of 1,000 characters.
+- Project folders start with `-`, so keep `./` before their paths. Validate IDs, and pass them as arguments.
+- If the files can't be understood, say so instead of showing zeros. A failed run keeps the last good result, and the message appears on the third in a row.
+- Read a transcript again only when its size, time or inode changes. One over 20 MB that is growing is read at most every 10 seconds.
+- `init`'s own argument doesn't hold the props. Call `props()`.
+- Herdr gives the panel's size in window pixels. Divide it by `settings().zoom`.
+- Every redraw redraws the whole window, so call `cx.notify()` only when something on screen changed. Never animate with a timer.
+- `readTextFile` gives null without a file, and rejects one it can't read.
+
+**Limits:**
+
+- A run of the scripts has 10 seconds, with up to 4 reading at once. A branch lookup has 2 seconds, with up to 8 at once.
+- Branches are checked every 5 seconds, only for the main session and for working or quiet agents. After a refusal, or no answer twice in a row, the wait goes from 1 minute up to 5.
+- A finished agent keeps the last branch seen. Reopening the panel forgets it, except for the branch name of a worktree.
+- Branch names are cut at 200 characters.
+- Plan limits change only after a reply, so they can look frozen in a long turn. With two accounts, the latest reply wins.
+
+## Done when
+
+- `herdr-app check mods/subagents` passes, run from the folder that holds `mods`, and `herdr-app status` shows no errors with the panel open.
+- `Cmd+Shift+A` opens one panel to the right of the terminal, and typing still goes to the terminal. Pressing it again closes it. The palette entry does the same.
+- In a tab without Claude, Agents says "No Claude Code session in this tab." and the settings still open.
+- When Claude starts two subagents, two boxes appear with dashed lines and pulsing dots. When one finishes, its line is solid and its status says "Done in" and a time.
+- Clicking a box puts the halo on it and changes the details. Clicking a done box shows the agents in it, and "Fold done" hides them again.
+- With three agents showing, making the panel narrower goes from side by side to rows of 2 below 668px, and to the tree below 448px. No boxes overlap.
+- Moving or switching off a section changes every open panel at once. It stays that way after closing and opening the panel.
+- Without the plugin's file, Plan limits shows the install command, and Copy puts that command on the clipboard. The other sections work.
+- With the example file above and times that fit today, Plan limits shows "62% used" and "38% remaining". With 94 instead of 62, the bar changes color and it says "Nearly used up, 6% remaining".
+- The total of each model matches a count of the output tokens in the session's transcripts that takes each message ID once.
