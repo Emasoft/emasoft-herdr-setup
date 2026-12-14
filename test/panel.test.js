@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import module from "node:module";
 import { before, beforeEach, describe, mock, test } from "node:test";
+import { FILE, INSTALL } from "../mods/subagents/limits.js";
 
 const HERDR = ["gpui-kit", "gpui-base", "herdr"];
 module.registerHooks?.({ resolve: (name, context, next) => (HERDR.includes(name) ? { url: import.meta.url, shortCircuit: true } : next(name, context)) });
@@ -29,15 +30,17 @@ export const PathBuilder = { stroke: div };
 globalThis.window = { paint_path: div };
 
 // herdr
-let saved, zoom, claude, now;
+let saved, zoom, claude, now, limitsFile, reads, visible, tabInFront;
 const open = new Set(); // The panels on screen.
 const redrawAll = () => { for (const panel of open) panel.dirty = true; };
 export const checking = () => false, closeOverlay = () => {}, run = () => {}, home = () => "/home/me", props = () => ({ tab: "s1" });
 export const exec = () => assert.fail("nothing runs a command here");
-export const focused = () => ({ tab: "s1" }), window = () => ({ visible: true }), settings = () => ({ zoom });
+export const focused = () => ({ tab: tabInFront }), window = () => ({ visible }), settings = () => ({ zoom });
 export const panes = () => (claude ? [{ tab: "s1", app: "claude-code", terminal: "t1", title: "✳ Add export", focused: true }] : []);
 export const theme = () => new Proxy({}, { get: (_, color) => color });
 export const shared = (key) => saved[key];
+/** Like Herdr's: null without a file, and it rejects one it can't read. */
+export const readTextFile = async (path) => { reads.push(path); if (limitsFile instanceof Error) throw limitsFile; return limitsFile; };
 export const setShared = (key, value) => { saved[key] = JSON.parse(JSON.stringify(value)); redrawAll(); };
 const setZoom = (value) => { zoom = value; redrawAll(); };
 
@@ -58,8 +61,9 @@ let Subagents;
 /** A panel in a window of this size, in window pixels. `above` and `below` are the heights of what is around the chart, before zoom. */
 class Panel {
   constructor({ width = 500, height = 900, above = 36, below = 90 } = {}) {
-    Object.assign(this, { width, height, above, below, data: session(), timers: [], jobs: [], told: {}, wholes: [], dirty: true });
-    this.cx = { notify: () => { this.dirty = true; }, spawn: (job) => this.jobs.push(job), timer: { every: (_ms, job) => this.timers.push(job) } };
+    Object.assign(this, { width, height, above, below, data: session(), timers: [], later: [], copied: [], jobs: [], told: {}, wholes: [], dirty: true });
+    this.cx = { notify: () => { this.dirty = true; }, spawn: (job) => this.jobs.push(job), write_to_clipboard: (text) => this.copied.push(text),
+      timer: { every: (_ms, job) => this.timers.push(job), after: (_ms, job) => this.later.push(job) } };
     this.view = new Subagents();
     this.view.init({}, this.cx);
     if (claude) this.view.session.collector = { collect: async () => this.data };
@@ -85,8 +89,8 @@ class Panel {
   }
 
   /** Lets the panel read the session again. */
-  async read() {
-    now += 2500;
+  async read(ms = 2500) {
+    now += ms;
     for (const job of this.timers) job(this.cx);
     for (const job of this.jobs.splice(0)) await job(this.cx);
     return this;
@@ -120,7 +124,7 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
     Subagents = (await import("../mods/subagents/main.js")).default;
   });
   beforeEach(() => {
-    [saved, zoom, claude, now] = [{}, 1, true, START];
+    [saved, zoom, claude, now, limitsFile, reads, visible, tabInFront] = [{}, 1, true, START, null, [], true, "s1"];
     open.clear();
   });
 
@@ -220,6 +224,90 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
     });
     assert.deepEqual(uncut(" · worktree"), [BRANCH, BRANCH], "in the box and in the details");
     assert.deepEqual(uncut(" · CTX 129k"), Array(4).fill("Opus 5.5 · high"));
+  });
+
+  const MINUTE = 60e3, HOUR = 60 * MINUTE;
+  const reading = (used = 62) => JSON.stringify({ v: 1, readAt: START - 100e3, fiveHour: { usedPct: used, resetsAt: START + 2 * HOUR }, sevenDay: { usedPct: 41, resetsAt: START + 50 * HOUR } });
+  const has = (one, words) => text(one.root).includes(words);
+
+  test("the plan limits follow their file, with or without a session", async () => {
+    for (claude of [true, false]) {
+      limitsFile = null;
+      const one = await panel();
+      const next = async (value) => { limitsFile = value; (await one.read()).draw(); };
+      assert.ok(has(one, "Run this in a terminal"));
+      assert.deepEqual([...new Set(reads)], [`/home/me/${FILE}`]);
+      await next(reading());
+      assert.ok(has(one, "62% used") && has(one, "Resets in 2d 2h") && !has(one, "Run this"));
+      await next(reading(95));
+      assert.ok(has(one, "95% used") && has(one, "Nearly used up, 5% remaining"));
+      await next(new Error("too large"));
+      assert.ok(has(one, "Can't read the plan limits") && !has(one, "% used"));
+      await next(null);
+      assert.ok(has(one, "Run this in a terminal"), "after an uninstall");
+    }
+  });
+
+  test("the plan limits are read only while they can be seen", async () => {
+    const one = await panel();
+    const readsIn = async () => { reads = []; await one.read(); return reads.length; };
+    assert.equal(await readsIn(), 1);
+    visible = false;
+    assert.equal(await readsIn(), 0, "a hidden window");
+    [visible, tabInFront] = [true, "s2"];
+    assert.equal(await readsIn(), 0, "another tab");
+    tabInFront = "s1";
+    one.click("settings");
+    one.click("switch-limits");
+    assert.equal(await readsIn(), 0, "switched off");
+    one.click("switch-limits");
+    assert.equal(await readsIn(), 1);
+  });
+
+  test("while Claude is idle, the plan limits redraw once a minute", async () => {
+    limitsFile = reading();
+    for (claude of [true, false]) {
+      now = START;
+      const one = await panel();
+      one.data = { state: "empty", session: { id: "s", startedAt: START - 100e3, status: "idle" }, main: about, agents: [] };
+      (await one.read()).draw();
+      const start = now;
+      let redraws = 0;
+      while (now < start + 10 * MINUTE) {
+        await one.read(500);
+        if (one.dirty) redraws++;
+        one.draw();
+      }
+      assert.equal(redraws, 10);
+      assert.ok(has(one, "Updated 11m ago") && has(one, "Resets in 1h 50m"));
+    }
+  });
+
+  test("Copy puts the install command on the clipboard", async () => {
+    for (const width of [280, 900]) {
+      const one = await panel({ width });
+      one.click("copy-install");
+      assert.deepEqual(one.copied, [INSTALL]);
+      assert.equal(text(find(one.root, "copy-install")), "Copied");
+      for (const job of one.later) job(one.cx);
+      one.draw();
+      assert.equal(text(find(one.root, "copy-install")), "Copy");
+    }
+  });
+
+  test("the height of the plan limits counts for what scrolls, wherever they are", async () => {
+    for (limitsFile of [null, reading()]) for (const order of ORDERS) {
+      saved["subagents.sections"] = order.map((id) => ({ id, on: true }));
+      const one = await panel(), part = order.indexOf("limits") < order.indexOf("agents") ? "above" : "below";
+      assert.ok(find(find(one.root, part), limitsFile ? "limit-Weekly" : "copy-install"), `${part} in ${order}`);
+    }
+  });
+
+  test("a bar says its percentage to a screen reader, and warns in another color", async () => {
+    limitsFile = reading(94);
+    const one = await panel(), seen = (id) => { const { calls, kids } = find(one.root, id); return [calls.role[0], calls.accessibility_label[0], kids[0].calls.w[0], kids[0].calls.bg[0]]; };
+    assert.deepEqual(seen("limit-5-hour window"), ["meter", "5-hour window: 94% used", "94%", "blocked"]);
+    assert.deepEqual(seen("limit-Weekly"), ["meter", "Weekly: 41% used", "41%", "muted"]);
   });
 
   test("a screen reader hears what the controls without text are", async () => {

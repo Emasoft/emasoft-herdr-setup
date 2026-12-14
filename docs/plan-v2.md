@@ -69,19 +69,20 @@ Two of v1's statements change. "No Claude Code hooks" and "never writes to `~/.c
 | 90% used or more | The theme's `blocked` colour, a warning sign and "Nearly used up, 6% remaining" |
 | 100% used | "Used up" instead |
 | The window has reset since the reading | Empty bar, "Reset 20m ago. New numbers after Claude's next reply." |
-| Both windows have reset | Also "If this doesn't change, check that the plugin is on." |
+| Every window in the reading has reset | Also "If this doesn't change, check that the plugin is on." |
 | Only one window in the reading | Only its bar |
-| No reset time in the reading | The bar without it, hidden once the reading is older than the window itself |
-| No file | The install command, with a Copy button |
-| Plugin installed, nothing read yet | "Waiting for Claude's next reply. Accounts without plan limits, such as API keys, stay like this." |
+| No reset time in the reading | The bar without it, hidden once the reading is older than the window itself. With no bar left, "New numbers after Claude's next reply." and the line about the plugin |
+| No file | The install command, with a Copy button. It runs in a terminal, and then needs a new Claude Code session or `/reload-plugins` |
+| Plugin installed, nothing read yet, or a reading dated in the future | "Waiting for Claude's next reply. Accounts without plan limits, such as API keys, stay like this." |
 | A file it can't understand | "Can't read the plan limits. Update the plugin or the mod." |
 
-The plugin saves a "waiting" mark when it starts with no file. Used is rounded first, and remaining is 100 minus that, so they always add up.
+The plugin saves a "waiting" mark when it starts with no file. Used is rounded first, and remaining is 100 minus that, so they always add up. From 99% up to just under 100% it stays at 99, so it never says "Used up" while something is left. Ages and times to reset move on with the clock's minute, so a reset can show up to a minute late.
 
 ### Differences from the mockup
 
 - The mockup has a separate message for API keys. Here it is part of "waiting", because a failed turn and an account without limits look alike.
 - The "used up", "can't read" and "check that the plugin is on" messages are new.
+- The install command runs in a terminal instead of inside Claude Code: it works without an open session and asks nothing.
 - The real colours come from the user's Herdr theme. The mockup's light theme is approximate.
 
 ## Files
@@ -149,10 +150,10 @@ Points are in brackets. Total: 23.
 
 ### 5. Plan limits section [3]
 
-- [ ] Every row of the table above, tested with made-up readings.
-- [ ] Used and remaining always add up to 100, also with decimals.
-- [ ] The age and the time to reset move on together while Claude is idle, with one redraw a minute at most.
-- [ ] Copy puts the install command on the clipboard.
+- [x] Every row of the table above, tested with made-up readings.
+- [x] Used and remaining always add up to 100, also with decimals.
+- [x] The age and the time to reset move on together while Claude is idle, with one redraw a minute at most.
+- [ ] Copy puts the install command on the clipboard. The button hands Herdr the right command. Left: one click in the real panel, then paste.
 
 ### 6. Review and documentation [2]
 

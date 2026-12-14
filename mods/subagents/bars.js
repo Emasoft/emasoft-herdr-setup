@@ -4,10 +4,13 @@ import { tokens } from "./labels.js";
 export const PAD = 12, TOTAL = 48, GAP = 10;
 const THIN = 5; // Agents with a narrower part than this share one, or the gaps would hide them.
 
+/** The bars of every section start at the same place, after room for at least "5-hour window". */
+export const labelWidth = (width) => Math.round(Math.min(140, Math.max(92, width * 0.3)));
+
 /** `models` are { name, family, output, agents: [{ id, name, output }] }. Widths are whole pixels and counts are text,
  *  so the result only changes when the bars look different. */
 export function usageBars(models, width) {
-  const label = Math.round(Math.min(140, width * 0.3)), track = Math.max(0, Math.floor(width) - 2 * (PAD + GAP) - label - TOTAL);
+  const label = labelWidth(width), track = Math.max(0, Math.floor(width) - 2 * (PAD + GAP) - label - TOTAL);
   const scale = track / Math.max(1, ...models.map((model) => model.output));
   const rows = models.map(({ name, family, output, agents }) => {
     const used = agents.filter((agent) => agent.output);

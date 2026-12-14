@@ -2,12 +2,13 @@
 // only opens or closes that pane.
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { checking, closeOverlay, exec, focused, home, panes, props, run, setShared, settings, shared, theme, window } from "herdr";
+import { checking, closeOverlay, exec, focused, home, panes, props, readTextFile, run, setShared, settings, shared, theme, window } from "herdr";
 import { usageBars } from "./bars.js";
 import { chart, details } from "./chart.js";
 import { Collector } from "./collect.js";
 import { head, textButton } from "./head.js";
 import { agentName, branchOf, initials, modelLabel, replyFacts, replyText, statusText, tokens, toolText } from "./labels.js";
+import { FILE, limits } from "./limits.js";
 import { buildTree, foldTree, usageByModel } from "./model.js";
 import { place, scrollsWhole } from "./place.js";
 import { plan } from "./plan.js";
@@ -36,6 +37,7 @@ export default class Subagents extends View {
     this.sessions = new Sessions(() => new Collector({ exec, home: home() }));
     this.terminal = null; // Nothing looked up yet. Without a Claude it becomes undefined.
     this.session = { message: "Loading…", open: new Set() };
+    this.limits = { at: 0, text: undefined, copied: false }; // `text` is what limits() takes.
     this.settingsOpen = false;
     this.above = this.below = 0; // The heights of what is drawn above and below the chart.
     if (checking()) return;
@@ -47,6 +49,7 @@ export default class Subagents extends View {
   refresh(cx) {
     const all = panes(), tab = findTab(this.tab, all);
     if (window()?.visible === false || (tab && focused()?.tab !== tab)) return;
+    this.readLimits(cx);
     // With the keyboard on this panel, it's still the last Claude shown.
     const pane = findClaude(tab, all, this.terminal), terminal = pane?.terminal;
     // Claude puts its task in the terminal's title, after a spinner.
@@ -68,6 +71,27 @@ export default class Subagents extends View {
     });
   }
 
+  /** Needs no session. The time alone changes what the section says, so it may redraw when the file is the same. */
+  readLimits(cx) {
+    const { limits } = this;
+    if (Date.now() - limits.at < REFRESH_MS || !readSections(shared(SECTIONS)).some(({ id, on }) => id === "limits" && on)) return;
+    limits.at = Date.now();
+    cx.spawn(async (cx) => {
+      limits.text = await readTextFile(`${home()}/${FILE}`).catch(() => ""); // One that can't be read is like a damaged one.
+      this.update(cx);
+    });
+  }
+
+  copy(command, cx) {
+    cx.write_to_clipboard(command);
+    this.limits.copied = true;
+    this.update(cx);
+    cx.timer.after(REFRESH_MS, (cx) => {
+      this.limits.copied = false;
+      this.update(cx);
+    });
+  }
+
   /** Redraws only when something on screen changes, because it redraws the whole window. */
   update(cx) {
     if (this.look()) cx.notify();
@@ -86,6 +110,7 @@ export default class Subagents extends View {
     const view = {
       width, sections, agents,
       settingsOpen: this.settingsOpen,
+      limits: isOn("limits") ? { ...limits(this.limits.text, Date.now()), copied: this.limits.copied } : null,
       usage: isOn("usage") ? { bars: usageBars(data ? this.models(data) : [], width), none: data ? "No tokens yet" : "No tokens to show" } : null,
       whole: scrollsWhole(height, this.above + this.below, agents?.tree ? place(agents.tree, width).height : 0, was),
     };
@@ -172,7 +197,11 @@ export default class Subagents extends View {
 
     const { agents, settingsOpen } = view, shown = view.sections.filter((each) => each.on).map((each) => each.id);
     const button = settingsButton(settingsOpen, t, (_event, cx) => this.toggleSettings(cx));
-    const draw = { agents: (last) => this.agentsHead(agents, t, last), limits: (last) => plan(t, last), usage: (last) => usage(view.usage, t, last) };
+    const draw = {
+      agents: (last) => this.agentsHead(agents, t, last),
+      limits: (last) => plan(view.limits, view.width, t, settings().font_family ?? "JetBrains Mono", last, (command, cx) => this.copy(command, cx)),
+      usage: (last) => usage(view.usage, t, last),
+    };
     // The button is at the top, whatever comes first there.
     const drawn = shown.map((id, i) => draw[id](i || settingsOpen ? [] : [button]).when(i > 0, (el) => el.border_t(1).border_color(t.border)));
     const split = agents ? shown.indexOf("agents") + 1 : shown.length;
