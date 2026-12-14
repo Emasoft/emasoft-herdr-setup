@@ -145,6 +145,14 @@ test("a row below a low box starts under the tallest box of the one above", () =
   assert.equal(next.y, full.y + 96 + 32);
 });
 
+test("a chart leaves 44 px between its levels for the curves, and a tree 8 px between its boxes", () => {
+  const ys = ({ boxes }) => boxes.map(({ y }) => y);
+  const root = node("main", node("a", ...many(1, "b")), folded("main"));
+  assert.deepEqual(ys(place(root, 720)), [12, 12 + 96 + 44, 12 + 2 * (96 + 44), 12 + 96 + 44]);
+  assert.deepEqual(ys(place(root, 280)), [12, 12 + 92 + 8, 12 + 2 * (92 + 8), 12 + 3 * (92 + 8)]);
+  assert.equal(place(root, 280).height, 12 + 3 * (92 + 8) + 36 + 12);
+});
+
 test("a low box leaves no empty room below it", () => {
   for (const width of WIDTHS) {
     const { boxes, height } = place(TREES.foldedAlone, width), low = boxes.at(-1);
@@ -196,4 +204,17 @@ test("the whole panel scrolls when the chart would get less than 200 px", () => 
   assert.equal(scrollsWhole(400, 900, 900), true);
   // Without a chart, nothing else could shrink.
   for (const rest of [0, 300, 900]) assert.equal(scrollsWhole(400, rest, 0), true);
+});
+
+test("going back to a chart that scrolls takes 40 px more, so a line more or less in the details doesn't flip it", () => {
+  const answers = (chart, rooms) => { let was = false; return rooms.map((room) => (was = scrollsWhole(1000, 1000 - room, chart, was))); };
+  assert.deepEqual(answers(900, [200, 199, 218, 239, 240, 218, 200, 199]), [false, true, true, true, false, false, false, true]);
+  // All of a low chart is enough.
+  assert.deepEqual(answers(220, [200, 199, 219, 220, 200]), [false, true, true, false, false]);
+  assert.deepEqual(answers(120, [120, 119, 120]), [false, true, false]);
+  // Whatever the last answer was, there is always a room that changes it.
+  for (let chart = 1; chart < 500; chart++) {
+    assert.equal(scrollsWhole(1000, 1000 - Math.min(240, chart), chart, true), false);
+    assert.equal(scrollsWhole(1000, 1000 - Math.min(200, chart) + 1, chart, false), true);
+  }
 });

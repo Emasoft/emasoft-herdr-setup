@@ -28,6 +28,6 @@ export function settingsList(sections, t, button, change) {
 }
 
 const toggle = (id, on, label, t, onClick) => h_flex().id(id).flex_none().w(44).h(28).items_center().justify_end().cursor_pointer()
-  .accessibility_label(label).on_click(onClick)
+  .role("switch").accessibility_label(label).on_click(onClick)
   .child(h_flex().w(32).h(18).p(2).rounded(9).border(1).border_color(on ? t.accent : t.input).bg(on ? t.accent : t.surface).items_center().when(on, (el) => el.justify_end())
     .child(div().size(12).rounded(6).bg(on ? t.accent_foreground : t.muted)));

@@ -14,4 +14,4 @@ export const textButton = (id, label, t, onClick) => div().id(id).flex_none().px
 /** The icons of this mod are drawn for `size`. */
 export const iconButton = (id, icon, size, label, t, onClick) => div().id(id).size(28).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
   .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-  .accessibility_label(label).tooltip(label).on_click(onClick).child(svg(`mods/subagents/${icon}.svg`).size(size));
+  .role("button").accessibility_label(label).tooltip(label).on_click(onClick).child(svg(`mods/subagents/${icon}.svg`).size(size));

@@ -10,10 +10,11 @@ const leaves = (node) => node.children.reduce((sum, child) => sum + leaves(child
 const depthOf = (node) => node.children.reduce((most, child) => Math.max(most, 1 + depthOf(child)), 0);
 
 const LEAST = 200; // The least height worth scrolling a chart in.
+const SLACK = 40; // Two lines of the details, which come and go with the current tool.
 
 /** Whether the whole panel scrolls, because the chart can't shrink enough. `chart` is its full height, 0 without one,
- *  and `rest` is the height of everything else. */
-export const scrollsWhole = (height, rest, chart) => !chart || height - rest < Math.min(LEAST, chart);
+ *  and `rest` is the height of everything else. `was` is the last answer: going back takes more room, so it doesn't flip. */
+export const scrollsWhole = (height, rest, chart, was = false) => !chart || height - rest < Math.min(was ? LEAST + SLACK : LEAST, chart);
 
 const heightOf = (node, full) => (node.folded ? FOLDED : full);
 

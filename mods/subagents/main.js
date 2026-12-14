@@ -76,15 +76,18 @@ export default class Subagents extends View {
   /** Works out what the panel draws. True when that changed. */
   look() {
     if (!this.size) return false;
-    const { data, message } = this.session, { width, height } = this.size;
+    const { data, message } = this.session, { zoom } = settings();
+    const width = this.size.width / zoom, height = this.size.height / zoom;
     const sections = readSections(shared(SECTIONS)), isOn = (id) => sections.some((each) => each.id === id && each.on);
     // Sections that are off are left out, so they never cause a redraw.
     const agents = isOn("agents") ? (data ? this.describe(data) : { message }) : null;
+    // Without a chart it always scrolls, which says nothing about the room for one.
+    const was = Boolean(this.view?.agents?.tree) && this.view.whole;
     const view = {
       width, sections, agents,
       settingsOpen: this.settingsOpen,
       usage: isOn("usage") ? { bars: usageBars(data ? this.models(data) : [], width), none: data ? "No tokens yet" : "No tokens to show" } : null,
-      whole: scrollsWhole(height, this.above + this.below, agents?.tree ? place(agents.tree, width).height : 0),
+      whole: scrollsWhole(height, this.above + this.below, agents?.tree ? place(agents.tree, width).height : 0, was),
     };
     const key = JSON.stringify(view);
     if (key === this.key) return false;
@@ -158,11 +161,11 @@ export default class Subagents extends View {
     if (this.overlay) return div();
     this.look(); // Another panel may have changed the sections.
     const t = theme(), { view } = this;
-    const measured = (set) => (size, cx) => { set(size.height / settings().zoom); this.update(cx); }; // Sizes are in window pixels.
+    // Sizes are in window pixels. A new zoom changes these two, so they are measured again.
+    const measured = (set) => (size, cx) => { set(size.height / settings().zoom); this.update(cx); };
     const root = v_flex().id("subagents").size_full().min_h(0).overflow_hidden().bg(t.surface).text_color(t.foreground).text_size(13)
-      .on_size_change(({ width, height }, cx) => {
-        const { zoom } = settings();
-        this.size = { width: width / zoom, height: height / zoom };
+      .on_size_change((size, cx) => {
+        this.size = size; // Still in window pixels: a new zoom doesn't change it, so nothing would measure it again.
         this.update(cx);
       });
     if (!view) return root;
