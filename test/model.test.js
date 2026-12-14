@@ -21,6 +21,7 @@ test("statusOf", () => {
     ["stopped", agent("a", { stopped: true })],
     ["stopped", done("a", 59, { stopped: true })],
     ["stopped", agent("a", { last: -1 })],
+    ["quiet", agent("a", { last: 0 })],
   ];
   for (const [status, value] of cases) assert.equal(statusOf(value, START, NOW), status);
 });
@@ -82,7 +83,7 @@ test("a finished agent stays while something below it runs", () => {
   const chain = (leaf) => [done("a", 1), done("b", 2, { parent: "a" }), leaf];
   const fold = (...agents) => shape(foldTree(buildTree(data(...agents), NOW)));
   assert.deepEqual(fold(...recent, ...chain(agent("c", { parent: "b" }))), { main: [{ a: [{ b: ["c"] }] }, "x", "y", "z"] });
-  assert.deepEqual(fold(...recent, ...chain(done("c", 3, { parent: "b" }))), { main: ["x", "y", "z", "done:main=1"] });
+  assert.deepEqual(fold(...recent, ...chain(done("c", 3, { parent: "b" }))), { main: ["x", "y", "z", "done:main=3"] }, "the box counts everything below it");
 });
 
 test("usage adds up per model and per agent", () => {

@@ -48,22 +48,22 @@ Measured on this machine, not assumed:
 ~/.claude/projects/*/<sessionId>/subagents/agent-*.jsonl        model, tokens, current tool, times
 ```
 
-Every 2 seconds, while the panel is visible, the mod runs one read-only shell script through Herdr's `exec`. The script returns small rows of text, and the mod redraws only if something changed. Transcripts are read again only when their size or modification time changes.
+Every 2 seconds, while the panel is visible, the mod runs one read-only shell script through Herdr's `exec`. The script returns small rows of text, and the mod redraws only if something changed. Transcripts are read again only when their size or modification time changes. One over 20 MB that is still growing is read at most every 10 seconds.
 
 ### Design decisions
 
 1. **No Claude Code hooks.** The files already say everything v1 needs, so your `settings.json` stays untouched.
 2. **Match by terminal ID, never by folder.** Herdr reported this session's terminal under another project's folder.
-3. **Only the terminal ID leaves the process environment.** The shell extracts `HC_TERMINAL_ID` and checks that it looks like `t15` or `t1c`. The rest, which may contain secrets, never reaches the mod and is never logged.
-4. **Transcripts are filtered in the shell.** Only message IDs, model names, token counts, times and tool names reach the mod, plus the file name for Read, Edit and Write. Bash shows as `Bash`, without its command, because commands can contain secrets.
+3. **Only the terminal ID leaves the process environment.** The shell compares `HC_TERMINAL_ID` with the terminal in this tab, ignoring the process's arguments. The rest, which may contain secrets, never reaches the mod and is never logged.
+4. **Files are filtered in the shell.** From a transcript, only model names, token counts, times and tool names reach the mod, plus the file name for Read, Edit and Write. Bash shows as `Bash`, without its command, because commands can contain secrets. From the registry and `meta.json`, only the fields the panel uses: no folders, titles or sockets.
 5. **Tokens are counted once per message ID.** Claude Code writes the same message on several lines, so a plain sum would be too high.
-6. **The panel says when it can't read something.** If Claude Code changes its files, it shows "Can't read this session", not zeros.
+6. **The panel says when it can't read something.** If Claude Code changes its files, it shows "Can't read this session", not zeros. A failed run keeps the last good result, and the message appears after 3 in a row. A session that only has prompts so far is not an error.
 7. **No layout clone.** Unlike the file viewer, this mod only needs its own folder and a shortcut.
 
 ### Differences from the mockup
 
 - **Lines don't move.** Herdr can't animate dashes without redrawing the whole window, which drains the battery. Working agents get a dashed blue line and a pulsing status dot, which Herdr animates natively.
-- **Finished agents fold.** Each caller shows its working agents and its 3 most recently finished ones. The rest go into a "✓ 12 done" box that opens on click. An agent stays visible while anything it called is visible.
+- **Finished agents fold.** Each caller shows its working agents and its 3 most recently finished ones. The rest go into a "✓ 12 done" box that opens on click. The number includes the agents below them. A finished agent also stays visible while anything below it is still running.
 
 ### Statuses
 
@@ -111,7 +111,7 @@ A throwaway mod that runs the matching and prints the result in a pane.
 
 | Case | What happens | What the mod must do |
 |---|---|---|
-| `/clear` | The registry keeps former sessions nested inside the same file | Parse the registry and `meta.json` as JSON. Text matching picked the old session |
+| `/clear` | The registry keeps former sessions nested inside the same file | Follow the JSON structure of the registry and `meta.json`. Text matching picked the old session |
 | `/clear` with a subagent running | Its `meta.json` is copied to the new session at once, but its transcript stays in the old folder until it ends | If the transcript is missing, look for the same agent ID in the project's other sessions |
 | The old copy of that `meta.json` | Never gets marked finished | Read only the current session's copy |
 | Resuming a finished subagent | It goes back to unfinished, then finished again | Never treat "finished" as final |
@@ -186,6 +186,7 @@ Tracked in bc-board (HRD): one epic, one story per task.
 | A Claude Code update changes its files | Decision 6, plus all file knowledge kept in `script.js` and `model.js` |
 | Reading another process's environment stops working on macOS | Task 1 checks it, with the hook as fallback |
 | A custom Claude config folder isn't found | Listed as a limit in v1 |
+| Two interactive Claudes in one terminal, one started from the other | Known limit: the panel shows the older one |
 | Linux | Reading a process's environment may differ there. v1 supports macOS only |
 
 ## Decided with the user

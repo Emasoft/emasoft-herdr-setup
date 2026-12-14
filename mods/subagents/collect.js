@@ -2,63 +2,71 @@
 // Node can test this without Herdr.
 import { LIST, READ } from "./script.js";
 
-const TIMEOUT_MS = 10000;
+const RUN_MS = 10000;
+const EXEC_MS = RUN_MS - 500; // A script that hangs fails before its run is dropped, so the failure counts.
+const FAILURES = 3; // In a row, before a good result is given up.
+const BIG = 20e6, BIG_MS = 10000; // Reading a big transcript again on every refresh would keep a core busy.
 const READERS = 4; // Reading is all CPU: four processes load the largest session seen (about 750 MB) in under 2 s.
 const TERMINAL = /^t[0-9a-z]+$/;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const TRANSCRIPT = /^\.\/[^/]+\/(?:[0-9a-f-]{36}|[0-9a-f-]{36}\/subagents\/agent-([0-9a-z]+))\.jsonl$/;
-const META = /\/agent-([0-9a-z]+)\.meta\.json$/;
-const EMPTY = { first: null, last: null, models: {}, tool: null, bad: 0 };
+const TRANSCRIPT = /^\.\/[^/]+\/(?:[0-9a-f-]{36}|[0-9a-f-]{36}\/subagents\/agent-([0-9a-f]+))\.jsonl$/;
+const META = /\/agent-([0-9a-f]+)\.meta\.json$/;
+const EMPTY = { first: null, last: null, models: {}, tool: null };
 
 const text = (value) => (typeof value === "string" && value ? value : null);
 const time = (value) => Date.parse(value) || null;
-const parse = (json) => { try { return JSON.parse(json) ?? {}; } catch { return null; } };
+// The scripts take JSON's escapes out of the way as control characters, which JSON itself can't contain.
+const decode = (raw = "") => {
+  try { return text(JSON.parse(`"${raw.replaceAll("\u0001", '\\"').replaceAll("\u0002", "\\\\")}"`)); } catch { return null; }
+};
 
 /** The session a terminal shows: undefined when Claude isn't there, null when its files can't be understood. */
 export function pickSession(registry) {
-  if (registry.some((entry) => !entry || !text(entry.entrypoint))) return null;
   // `claude -p` run inside the session has the same terminal, but another entrypoint.
-  const [entry] = registry.filter((entry) => entry.entrypoint === "cli").sort((a, b) => a.startedAt - b.startedAt);
-  if (!entry) return undefined;
-  if (!UUID.test(entry.sessionId) || !Number.isFinite(entry.startedAt)) return null;
-  return { id: entry.sessionId, startedAt: entry.startedAt, status: text(entry.status) };
+  const [entry] = registry.filter((entry) => entry?.entrypoint === "cli" && UUID.test(entry.sessionId) && Number.isFinite(entry.startedAt))
+    .sort((a, b) => a.startedAt - b.startedAt);
+  if (entry) return { id: entry.sessionId, startedAt: entry.startedAt, status: text(entry.status) };
+  return registry.some((entry) => !text(entry?.entrypoint) || entry.entrypoint === "cli") ? null : undefined;
 }
 
 function parseList(stdout) {
-  const registry = [], metas = new Map(), transcripts = new Map(), written = new Map();
+  const registry = [], rows = new Map(), metas = new Map(), transcripts = new Map();
+  const keepNewest = (map, id, file) => { if (!(map.get(id)?.ms > file.ms)) map.set(id, file); };
   for (const line of stdout.split("\n")) {
-    const [kind, path, json] = line.split("\t");
-    if (kind === "S") registry.push(parse(path));
-    else if (kind === "A" && META.test(path)) metas.set(META.exec(path)[1], parse(json));
-    const [, stamp, mtime, file] = /^F (\d+:(\d+):\d+) (.+)$/.exec(line) ?? [];
-    if (!file) continue;
-    const ms = mtime * 1000;
-    if (META.test(file)) written.set(META.exec(file)[1], ms);
-    const match = TRANSCRIPT.exec(file);
-    if (!match) continue;
-    const id = match[1] ?? "main";
-    if (!(transcripts.get(id)?.ms > ms)) transcripts.set(id, { path: file, stamp, ms, size: parseInt(stamp, 10) });
+    const [kind, ...row] = line.split("\t");
+    if (kind === "S") {
+      const [sessionId, startedAt, entrypoint, status] = row;
+      registry.push(row.length ? { sessionId, startedAt: startedAt ? Number(startedAt) : NaN, entrypoint, status } : null);
+    } else if (kind === "A") {
+      const [path, type, task, model, parent, finished, stopped] = row;
+      rows.set(path, { type: decode(type) ?? "agent", task: decode(task) ?? "", parent: text(parent), model: decode(model), finished: finished === "true", stopped: stopped === "true" });
+    }
+    const [, stamp, size, mtime, inode, path] = /^F ((\d+):(\d+):(\d+)) (.+)$/.exec(line) ?? [];
+    if (!path) continue;
+    const file = { path, stamp, size: Number(size), inode, ms: mtime * 1000 };
+    const meta = META.exec(path), transcript = TRANSCRIPT.exec(path);
+    if (meta) keepNewest(metas, meta[1], file);
+    else if (transcript) keepNewest(transcripts, transcript[1] ?? "main", file);
   }
-  return { registry, metas, transcripts, written };
+  // `fields` is missing for an empty or half-written meta.json.
+  for (const file of metas.values()) file.fields = rows.get(file.path);
+  return { registry, metas, transcripts };
 }
 
-// The filter takes JSON's escapes out of the way as control characters, which JSON itself can't contain.
-const decode = (raw) => parse(`"${raw.replaceAll("\u0001", '\\"').replaceAll("\u0002", "\\\\")}"`);
-
 function parseRead(stdout) {
-  const files = new Map();
+  const files = new Map(), failed = [];
   for (const line of stdout.split("\n")) {
     const [kind, path, ...rest] = line.split("\t");
     if (kind === "T") {
-      const [first, last, bad, tool, file] = rest;
-      files.set(path, { first: time(first), last: time(last), models: {}, bad: Number(bad), tool: tool ? { name: tool, file: text(file && decode(file)) } : null });
+      const [first, last, odd, tool, file] = rest;
+      files.set(path, { first: time(first), last: time(last), models: {}, odd: odd === "1", tool: tool ? { name: tool, file: decode(file) } : null });
     } else if (kind === "U") {
       const [model, ...counts] = rest;
       const [output, input, cacheRead, cacheWrite] = counts.map(Number);
       files.get(path).models[model] = { output, input, cacheRead, cacheWrite };
-    }
+    } else if (kind === "E") failed.push(path);
   }
-  return files;
+  return { files, failed };
 }
 
 /** Splits files into groups of similar size, so the processes finish together. */
@@ -78,30 +86,46 @@ export class Collector {
     this.home = home;
     this.now = now;
     this.session = "";
-    this.files = new Map(); // path -> { stamp, data }
+    this.failures = 0;
+    this.files = new Map(); // path -> { stamp, size, inode, at, data }
     this.agents = new Map(); // id -> the fields used from its meta.json
   }
 
   /** Null when there is nothing new to say: not visible, a run is still going, or this run was dropped. The same
    *  object as the last time when nothing changed. `state` is "ok", "empty" (no subagents), "none" (no Claude in this
-   *  terminal) or "unreadable". */
+   *  terminal) or "unreadable". A run that fails repeats the last good result, up to twice in a row. */
   async collect(terminal, { visible = true } = {}) {
     const started = this.now();
-    if (!visible || (this.run && started - this.run.started < TIMEOUT_MS)) return null;
+    if (!visible || (this.run && started - this.run.started < RUN_MS)) return null;
     const run = (this.run = { started });
     let result;
     try { result = await this.read(terminal); } catch { result = { state: "unreadable" }; }
     if (this.run !== run) return null; // It took too long, and another run took over.
     this.run = null;
+    if (result.state !== "unreadable") {
+      this.failures = 0;
+      this.good = { terminal, session: this.session };
+    } else if (this.good?.terminal === terminal && this.good.session === this.session && ++this.failures < FAILURES) {
+      return this.result;
+    } else this.good = null;
     const key = JSON.stringify(result);
     if (key !== this.key) { this.key = key; this.result = result; }
     return this.result;
   }
 
   async sh(script, ...args) {
-    const { code, stdout } = await this.exec("/bin/sh", ["-c", script, "subagents", this.home, ...args], { timeout: TIMEOUT_MS });
+    const timeout = Math.max(1, this.run.started + EXEC_MS - this.now());
+    const { code, stdout } = await this.exec("/bin/sh", ["-c", script, "subagents", this.home, ...args], { timeout });
     if (code !== 0) throw new Error(`The script ended with ${code}`);
     return stdout;
+  }
+
+  /** Whether a transcript must be read again. */
+  isStale(id, { path, stamp, size, inode }, metas) {
+    const file = this.files.get(path);
+    if (!file || file.stamp === stamp) return !file;
+    const growing = file.inode === inode && size >= file.size && !metas.get(id)?.fields?.finished;
+    return !(growing && size > BIG && this.now() - file.at < BIG_MS);
   }
 
   async read(terminal) {
@@ -115,37 +139,36 @@ export class Collector {
       this.agents.clear();
       list = parseList(await this.sh(LIST, terminal, session.id));
     }
-    const { metas, transcripts, written } = list;
+    const { metas, transcripts } = list;
 
-    const changed = [...transcripts.values()].filter(({ path, stamp }) => this.files.get(path)?.stamp !== stamp);
-    const outputs = await Promise.all(share(changed).map((paths) => this.sh(READ, ...paths)));
-    const fresh = new Map(outputs.flatMap((stdout) => [...parseRead(stdout)]));
+    const stale = [...transcripts].filter(([id, file]) => this.isStale(id, file, metas)).map(([, file]) => file);
+    const at = this.now();
+    let failed = false;
+    const reads = await Promise.all(share(stale).map((paths) => this.sh(READ, ...paths).then(parseRead).catch(() => { failed = true; })));
+    const fresh = new Map(reads.flatMap((read) => [...(read?.files ?? [])]));
     const files = new Map();
-    for (const { path, stamp } of transcripts.values()) {
+    for (const { path, stamp, size, inode } of transcripts.values()) {
       const data = fresh.get(path);
-      const file = data ? { stamp, data } : this.files.get(path);
+      // One that vanished or couldn't be read keeps its data, and its old stamp, so the next run tries again.
+      const file = data ? { stamp, size, inode, at, data } : this.files.get(path);
       if (file) files.set(path, file);
     }
     this.files = files;
+    // What was read is kept above, so the next run only has to read the rest.
+    if (failed || reads.some((read) => read.failed.some((path) => !files.has(path)))) return { state: "unreadable" };
+    if ([...files.values()].some((file) => file.data.odd)) return { state: "unreadable" };
 
     const dataOf = (id) => files.get(transcripts.get(id)?.path)?.data ?? EMPTY;
     const agents = [];
-    for (const [id, meta] of metas) {
-      // A half-written file keeps what it said before.
-      if (meta) this.agents.set(id, {
-        id, type: text(meta.agentType) ?? "agent", task: text(meta.description) ?? "", parent: text(meta.parentAgentId),
-        model: text(meta.model), finished: meta.finished === true, stopped: meta.stoppedByUser === true,
-      });
-      const agent = this.agents.get(id);
+    for (const [id, { ms, fields }] of metas) {
+      if (fields) this.agents.set(id, { id, ...fields });
+      const agent = this.agents.get(id); // An empty or half-written file keeps what it said before.
       if (!agent) continue;
       const { first, last, models, tool } = dataOf(id);
-      const at = written.get(id) ?? null; // Until it writes its first line, it started when its meta.json did.
-      agents.push({ ...agent, first: first ?? at, last: last ?? at, models, tool });
+      // Until it writes its first line, it started when its meta.json did.
+      agents.push({ ...agent, first: first ?? ms, last: last ?? ms, models, tool });
     }
-
-    const all = [...files.values()].map((file) => file.data);
-    const noUsage = all.some((data) => data.bad > 0) && all.every((data) => !Object.keys(data.models).length);
-    if (noUsage || (metas.size && !agents.length)) return { state: "unreadable" };
+    if (metas.size && !agents.length) return { state: "unreadable" };
     const { first, last, models, tool } = dataOf("main");
     return { state: agents.length ? "ok" : "empty", session, main: { first, last, models, tool }, agents };
   }
