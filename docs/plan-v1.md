@@ -62,17 +62,19 @@ Every 2 seconds, while the panel is visible, the mod runs one read-only shell sc
 
 ### Differences from the mockup
 
-- **Lines don't move.** Herdr can't animate dashes without redrawing the whole window, which drains the battery. Working agents get a dashed blue line and a pulsing status dot, which Herdr animates natively.
+- **Lines don't move.** Herdr can't animate dashes without redrawing the whole window, which drains the battery. Working agents get a dashed line and a pulsing status dot, which Herdr animates natively.
 - **Narrow panes get rows, not an indented tree.** Agents go in rows of 3, or 2, under their caller. One that called others gets its own row, with its agents right below. The tree stays only for when 2 columns of 176 px don't fit, also inside a nested group.
 - **Finished agents fold.** Each caller shows its working agents and its 3 most recently finished ones. The rest go into a "✓ 12 done" box that opens on click. The number includes the agents below them. A finished agent also stays visible while anything below it is still running.
 
 ### Statuses
 
+Colours come from the user's Herdr theme, so they match the sidebar (the user's choice, 2026-12-13).
+
 | Status | When | Look |
 |---|---|---|
-| Working | Not marked finished, with recent activity | Blue, pulsing dot |
+| Working | Not marked finished, with recent activity | Herdr's working colour (gold by default), pulsing dot |
 | Quiet | Not marked finished, no activity for 5 minutes | Gray, "quiet 7m" |
-| Done | Marked finished | Green, total time |
+| Done | Marked finished | Herdr's done colour (blue by default), total time |
 | Stopped | Marked as stopped by the user, or not finished and last active before the session's current process started | Gray, dashed line |
 
 "Quiet" is deliberate: a long build and a dead agent look the same in the files, so the panel reports what it knows.
