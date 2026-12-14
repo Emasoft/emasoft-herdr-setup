@@ -132,7 +132,7 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 ### 2. Repository [1]
 
 - [x] Own git repo with license, CI, issue templates and `CONTRIBUTING.md`, based on `bc-herdr-fileviewer`.
-- [ ] `npm test` runs in CI.
+- [x] `npm test` runs in CI.
 - [x] Local only. The GitHub repo is created when you ask for it.
 
 ### 3. Collector [5]
@@ -177,7 +177,7 @@ The matching took about 50 ms per run inside Herdr. Not tested: a subagent stopp
 
 - [x] A real session with parallel subagents and one nested subagent, compared by hand with Claude's own output.
 - [ ] Checked in light and dark, in wide and narrow panes, and with two sessions at once. Dark, wide and narrow are checked live. Light was checked with sample data only, and two sessions at once only with the task 1 prototype.
-- [ ] Left open for 30 minutes with no errors in `herdr-app status`.
+- [x] Left open for 30 minutes with no errors in `herdr-app status`.
 
 ## Order
 
