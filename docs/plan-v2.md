@@ -91,12 +91,13 @@ The plugin saves a "waiting" mark when it starts with no file. Used is rounded f
 | `mods/subagents/script.js` | Also reads the last reply's model, effort and context, and compactions. A second, separate script reads branches |
 | `mods/subagents/collect.js`, `model.js` | Carry the new fields, and apply decisions 4 to 8 |
 | `mods/subagents/branches.js` | New. Decides when each agent's branch is looked up, and keeps the last one seen. No Herdr imports |
-| `mods/subagents/place.js` | New sizes: boxes of 204 to 240 by 96, 92 high in the tree, and a "done" box of 36 |
+| `mods/subagents/place.js` | New sizes: boxes of 204 to 240 by 96, 92 high in the tree, and a "done" box of 36. Also decides what scrolls |
 | `mods/subagents/chart.js`, `labels.js` | Draw and write the new lines |
 | `mods/subagents/limits.js` | New. Decides what the section says from a reading and the time. No Herdr imports |
 | `mods/subagents/plan.js` | New. Draws the section |
 | `mods/subagents/sections.js` | New. Order and visibility: read, move, switch, reset. No Herdr imports |
 | `mods/subagents/settings.js` | New. Draws the settings list |
+| `mods/subagents/head.js` | New. Draws the sections' headings and the small buttons |
 | `mods/subagents/main.js` | Draws the sections in the chosen order, with or without a session, and reads the limits file |
 | `mods/subagents/*.svg` | New. Branch, warning, settings and arrow icons |
 | `claude-plugin/` | New. The plugin |
@@ -129,12 +130,12 @@ Points are in brackets. Total: 23.
 
 ### 3. Sections and settings [3]
 
-- [ ] A button at the top right opens the list: a switch and up/down buttons per section, and "Reset to default".
-- [ ] Changes apply at once, in every open panel, and survive closing the panel and restarting Herdr.
-- [ ] With every section off, the panel says so and the button stays.
-- [ ] Damaged or old saved settings fall back safely.
-- [ ] Scrolling still works in every order, at 400, 560 and 700 px high, with settings open and with Agents off. The whole panel scrolls when the chart would get less than about 200 px.
-- [ ] Settings and Plan limits work with no Claude in the tab, with a remote one, and with an unreadable session.
+- [x] A button at the top right opens the list: a switch and up/down buttons per section, and "Reset to default".
+- [x] Changes apply at once, in every open panel, and survive closing the panel and restarting Herdr.
+- [x] With every section off, the panel says so and the button stays.
+- [x] Damaged or old saved settings fall back safely.
+- [x] Scrolling still works in every order, at 400, 560 and 700 px high, with settings open and with Agents off. The whole panel scrolls when the chart would get less than about 200 px.
+- [x] Settings and Plan limits work with no Claude in the tab, with a remote one, and with an unreadable session.
 
 ### 4. The plugin [3]
 
