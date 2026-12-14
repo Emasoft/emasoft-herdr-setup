@@ -1,17 +1,14 @@
 // Names, times and numbers as the panel writes them. No Herdr imports, so Node can test it.
 
-/** A tab's id without its machine: `vps/t1` there is `t1` on the machine itself. */
-export const tabKey = (tab) => tab?.split("/").pop();
-
 // Where a capital first letter isn't enough.
-const SPELLING = { api: "API", claude: "Claude agent", dba: "DBA", devops: "DevOps", dotnet: ".NET", ios: "iOS", macos: "macOS", nextjs: "Next.js", po: "PO", qa: "QA", ui: "UI", ux: "UX" };
+const SPELLING = new Map(Object.entries({ api: "API", claude: "Claude agent", dba: "DBA", devops: "DevOps", dotnet: ".NET", ios: "iOS", macos: "macOS", nextjs: "Next.js", po: "PO", qa: "QA", ui: "UI", ux: "UX" }));
 const capital = (word) => word.charAt(0).toUpperCase() + word.slice(1);
 
 /** "bc-agent-go-dev:go" is "Go", and "general-purpose" is "General purpose". */
 export function agentName(type) {
   if (type === "main") return "Claude";
   const words = type.split(":").pop().split(/[-_\s]+/).filter(Boolean);
-  return words.map((word, i) => SPELLING[word.toLowerCase()] ?? (i ? word : capital(word))).join(" ") || type;
+  return words.map((word, i) => SPELLING.get(word.toLowerCase()) ?? (i ? word : capital(word))).join(" ") || type;
 }
 
 /** Two letters for an agent's badge: one per word, or the first two of a single word. */

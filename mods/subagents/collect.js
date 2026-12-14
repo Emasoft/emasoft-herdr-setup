@@ -87,13 +87,14 @@ export class Collector {
     this.now = now;
     this.session = "";
     this.failures = 0;
-    this.files = new Map(); // path -> { stamp, size, inode, at, data }
+    this.files = new Map(); // path -> { stamp, size, inode, at, data, failures }
     this.agents = new Map(); // id -> the fields used from its meta.json
   }
 
   /** Null when there is nothing new to say: not visible, a run is still going, or this run was dropped. The same
    *  object as the last time when nothing changed. `state` is "ok", "empty" (no subagents), "none" (no Claude in this
-   *  terminal) or "unreadable". A run that fails repeats the last good result, up to twice in a row. */
+   *  terminal) or "unreadable". A run that fails repeats the last good result, up to twice in a row, and so
+   *  does one that can't read a transcript it read before. */
   async collect(terminal, { visible = true } = {}) {
     const started = this.now();
     if (!visible || (this.run && started - this.run.started < RUN_MS)) return null;
@@ -142,7 +143,7 @@ export class Collector {
     const { metas, transcripts } = list;
 
     const stale = [...transcripts].filter(([id, file]) => this.isStale(id, file, metas)).map(([, file]) => file);
-    const at = this.now();
+    const at = this.now(), tried = new Set(stale.map((file) => file.path));
     let failed = false;
     const reads = await Promise.all(share(stale).map((paths) => this.sh(READ, ...paths).then(parseRead).catch(() => { failed = true; })));
     const fresh = new Map(reads.flatMap((read) => [...(read?.files ?? [])]));
@@ -150,12 +151,17 @@ export class Collector {
     for (const { path, stamp, size, inode } of transcripts.values()) {
       const data = fresh.get(path);
       // One that vanished or couldn't be read keeps its data, and its old stamp, so the next run tries again.
-      const file = data ? { stamp, size, inode, at, data } : this.files.get(path);
+      const file = data ? { stamp, size, inode, at, data, failures: 0 } : this.files.get(path);
+      if (file && !data && tried.has(path)) file.failures++;
       if (file) files.set(path, file);
     }
     this.files = files;
     // What was read is kept above, so the next run only has to read the rest.
     if (failed || reads.some((read) => read.failed.some((path) => !files.has(path)))) return { state: "unreadable" };
+    if ([...files.values()].some((file) => file.failures >= FAILURES)) {
+      this.good = null; // Its failures were counted here: collect() doesn't have to wait for more.
+      return { state: "unreadable" };
+    }
     if ([...files.values()].some((file) => file.data.odd)) return { state: "unreadable" };
 
     const dataOf = (id) => files.get(transcripts.get(id)?.path)?.data ?? EMPTY;

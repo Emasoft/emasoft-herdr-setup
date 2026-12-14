@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentName, duration, initials, modelLabel, statusText, tabKey, tokens, toolText } from "../mods/subagents/labels.js";
+import { agentName, duration, initials, modelLabel, statusText, tokens, toolText } from "../mods/subagents/labels.js";
 
 test("agent types get a short name and two initials", () => {
   const label = (type) => [agentName(type), initials(agentName(type))];
@@ -18,6 +18,10 @@ test("agent types get a short name and two initials", () => {
 
 test("odd agent types still get something to show", () => {
   assert.equal(agentName("plugin:"), "plugin:");
+  // Names that every JavaScript object has.
+  assert.deepEqual(["constructor", "__proto__", "x:toString", "hasOwnProperty"].map(agentName), ["Constructor", "Proto", "ToString", "HasOwnProperty"]);
+  assert.deepEqual(modelLabel("constructor"), { name: "constructor", family: null });
+  assert.deepEqual(modelLabel("claude-constructor-1"), { name: "Constructor 1", family: "constructor" });
   assert.equal(initials("--"), "?");
   assert.equal(initials("ñandú"), "ÑA");
   assert.equal(agentName("<b>x</b>"), "<b>x</b>");
@@ -53,10 +57,7 @@ test("status lines", () => {
   assert.equal(statusText({ id: "main", status: "working", ms: 9e9, tool: null }), "Working");
 });
 
-test("tools and tabs", () => {
+test("tools", () => {
   assert.equal(toolText({ name: "mcp__bc-board__get_story", file: null }), "bc-board: get_story");
   assert.equal(toolText({ name: "Bash", file: null }), "Bash");
-  assert.equal(tabKey("vps/t1"), "t1");
-  assert.equal(tabKey("t1"), "t1");
-  assert.equal(tabKey(undefined), undefined);
 });

@@ -82,13 +82,15 @@ Every 2 seconds, while the panel is visible, the mod runs one read-only shell sc
 |---|---|
 | `mods/subagents/mod.json` | Title, overlay and palette entry |
 | `mods/subagents/main.js` | Entry point: opens the panel, or is the panel |
-| `mods/subagents/open.js` | Opens or closes the panel of the current tab |
+| `mods/subagents/tabs.js` | Finds the panel's tab and its Claude, and opens or closes the panel. No Herdr imports |
+| `mods/subagents/session.js` | Remembers each terminal's data, selection and open boxes. No Herdr imports |
 | `mods/subagents/collect.js` | Runs the script, parses its rows and keeps the cache |
 | `mods/subagents/script.js` | The shell script, as text |
 | `mods/subagents/model.js` | Builds the tree, statuses, folding and usage totals. No Herdr imports |
 | `mods/subagents/place.js` | Positions boxes and lines for a given width. No Herdr imports |
 | `mods/subagents/labels.js` | Writes names, times and token counts. No Herdr imports |
 | `mods/subagents/chart.js` | Draws boxes, lines and the details strip |
+| `mods/subagents/bars.js` | Measures the usage bars for a given width. No Herdr imports |
 | `mods/subagents/usage.js` | Draws the usage bars |
 | `scripts/install.mjs` | Copies the mod and adds the shortcut |
 | `scripts/keys.mjs` | Adds the shortcut to the contents of `keys.json`, if the key is free |

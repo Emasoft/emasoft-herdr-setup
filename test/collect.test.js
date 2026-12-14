@@ -321,6 +321,26 @@ test("a transcript that can't be read keeps its data, and is tried again", { ski
   assert.deepEqual(await models(), { "claude-a": tokens(5) });
 });
 
+test("a transcript that stays unreadable is reported after the third failure in a row", { skip: process.getuid() === 0 && "root can read everything" }, async () => {
+  register(claude);
+  main(lines(said("msg_1", 1, usage(1))));
+  for (const id of ["a1", "a2"]) meta(id);
+  const files = ["a1", "a2"].map((id) => transcript(id, lines(said(`msg_${id}`, 1, usage(2)))));
+  const c = collector();
+  const state = async () => (await c.collect("t1c")).state;
+  const lock = (file) => { appendFileSync(file, lines(said("msg_9", 2, usage(3)))); chmodSync(file, 0); };
+  assert.equal(await state(), "ok");
+  lock(files[0]);
+  assert.deepEqual([await state(), await state()], ["ok", "ok"]);
+  chmodSync(files[0], 0o600);
+  lock(files[1]);
+  assert.deepEqual([await state(), await state(), await state(), await state()], ["ok", "ok", "unreadable", "unreadable"], "counted for each file");
+  chmodSync(files[1], 0o600);
+  assert.equal(await state(), "ok");
+  lock(files[1]);
+  assert.deepEqual([await state(), await state(), await state()], ["ok", "ok", "unreadable"], "a good read starts the count again");
+});
+
 test("a transcript that vanishes before it's read keeps its data", async () => {
   register(claude);
   main(lines(said("msg_1", 1, usage(1))));

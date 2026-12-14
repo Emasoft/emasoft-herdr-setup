@@ -4,8 +4,8 @@ import { h_flex, v_flex } from "gpui-base";
 import { place } from "./place.js";
 
 // Not the theme's yellow or blue: those mean working and done.
-const FAMILY = { opus: "ansi1", sonnet: "ansi5", haiku: "ansi6", fable: "ansi2" };
-export const modelColor = (family, t) => t[FAMILY[family]] ?? t.muted;
+const FAMILY = new Map([["opus", "ansi1"], ["sonnet", "ansi5"], ["haiku", "ansi6"], ["fable", "ansi2"]]);
+export const modelColor = (family, t) => t[FAMILY.get(family) ?? "muted"];
 
 const statusColor = (status, t) => (status === "working" ? t.working : status === "done" ? t.done : t.idle);
 
