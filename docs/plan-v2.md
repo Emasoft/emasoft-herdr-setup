@@ -55,7 +55,7 @@ Claude Code ──► plugin bc-plan-limits ──► plan-limits.json ──►
 8. **The box describes the last reply:** model, effort and context all come from it, so they always belong together. In v1 the model was the one with the most output. Usage totals don't change.
 9. **What isn't known is left out.** No effort, no branch, or no context right after a compaction: that part of the line disappears. Before the first reply, the line says "waiting for first reply".
 10. **The plugin's file holds only** a format version, the time of the reading, and each window's percentage and reset time. No account, email, folders or session names.
-11. **An old reading is never shown as current.** The plugin saves one only after a reply in its own session. The figures it finds when it loads may be hours old, so they are used only if no saved reading still applies. The section shows the age, and hides a percentage once its window has reset.
+11. **An old reading is never shown as current.** The plugin saves one only after a reply in its own session. The figures it finds when it loads may be hours old, so it never saves them. The section shows the age, and hides a percentage once its window has reset.
 12. **Plan limits and settings work without a session.** Messages such as "No Claude Code session in this tab" move inside the Agents section. The mod reads the limits file with Herdr's own file function, not through the collector.
 13. **Section settings live in Herdr's shared state,** under one key. Herdr's `localStorage` would give each tab its own settings. Unknown sections are ignored and new ones are added at the end, so updates don't break saved settings. By default all three are on, in this order: Agents, Plan limits, Model usage.
 

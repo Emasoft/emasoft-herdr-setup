@@ -168,37 +168,27 @@ describe("before the first reply", () => {
     expect(w.saved()).toStrictEqual(reading(NOW - DAY, 50));
   });
 
+  // The numbers it finds when it loads may be hours old.
   const reset = { ...reading(NOW - 8 * DAY, 50), fiveHour: { usedPct: 50, resetsAt: NOW - 7 * DAY }, sevenDay: { usedPct: 51, resetsAt: NOW - DAY } };
-  const untimed = (readAt: number) => ({ v: 1, readAt, fiveHour: null, sevenDay: { usedPct: 50, resetsAt: null } });
-  for (const [name, content] of [
-    ["is waiting", WAITING], ["has reset", reset], ["is too old to apply", untimed(NOW - 7 * DAY)], ["is damaged", "{"], ["isn't an object", "null"],
-    ["has another format", { ...reading(NOW, 50), v: 2 }],
-  ] as const) {
-    test(`uses the numbers it finds if the saved reading ${name}`, async ($, on) => {
-      const w = world($, on, content);
-      await w.start();
-      await w.measure(limits(10));
-      expect(w.saved()).toStrictEqual(reading(NOW, 10));
-    });
-  }
-
-  for (const [name, content] of [
-    ["one window hasn't reset", { ...reset, sevenDay: { usedPct: 51, resetsAt: NOW + 1 } }], ["it has no reset time but is recent", untimed(NOW - 7 * DAY + 1)],
-  ] as const) {
-    test(`keeps the saved reading while ${name}`, async ($, on) => {
+  for (const [name, content] of [["is waiting", WAITING], ["is recent", reading(NOW - MINUTE, 50)], ["has reset", reset], ["has another format", { ...reading(NOW, 50), v: 2 }]] as const) {
+    test(`doesn't save the numbers it finds when the file ${name}`, async ($, on) => {
       const w = world($, on, content);
       await w.start();
       await w.measure(limits(10));
       expect(w.saved()).toStrictEqual(content);
     });
   }
+});
 
-  test("ignores numbers whose windows have all reset", async ($, on) => {
-    const w = world($, on);
-    await w.start();
-    await w.measure([limit("five_hour", 90, NOW - HOUR), limit("seven_day", 90, NOW)]);
-    expect(w.saved()).toStrictEqual(WAITING);
-  });
+describe("after the first reply", () => {
+  for (const [name, content] of [["is damaged", "{"], ["isn't an object", "null"], ["has another format", { ...reading(NOW, 50), v: 2 }]] as const) {
+    test(`replaces a file that ${name}`, async ($, on) => {
+      const w = world($, on, content);
+      await w.start();
+      await w.reply(limits(10));
+      expect(w.saved()).toStrictEqual(reading(NOW, 10));
+    });
+  }
 });
 
 describe("missing or odd windows", () => {

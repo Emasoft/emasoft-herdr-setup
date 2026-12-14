@@ -4,8 +4,6 @@ import type { EngineInterface, Register, SessionRateLimit } from "claude-code";
 
 const FORMAT = 1; // Change it when an older panel would misread the file.
 const FILE = "plan-limits.json";
-const HOUR = 3600000;
-const FIVE_HOURS = 5 * HOUR, SEVEN_DAYS = 7 * 24 * HOUR;
 const CLOCK_SLACK_MS = 60000;
 
 /** Times are in milliseconds. `resetsAt` is null when Claude Code doesn't say. */
@@ -21,11 +19,6 @@ function windowOf(limits: readonly SessionRateLimit[], kind: string): Window | n
   const resetsAt = Date.parse(found.resetsAt ?? "");
   return { usedPct: found.percentUsed, resetsAt: Number.isFinite(resetsAt) ? resetsAt : null };
 }
-
-/** Whether a window of the reading hasn't reset yet. */
-const applies = ({ readAt, fiveHour, sevenDay }: Reading, now: number) =>
-  (fiveHour !== null && (fiveHour.resetsAt ?? (readAt ?? 0) + FIVE_HOURS) > now) ||
-  (sevenDay !== null && (sevenDay.resetsAt ?? (readAt ?? 0) + SEVEN_DAYS) > now);
 
 /** The saved reading, or null if there is none to respect. One from the future would block every later one. */
 async function savedIn($: EngineInterface, folder: string, now: number): Promise<Reading & { readAt: number } | null> {
@@ -75,14 +68,12 @@ export const register: Register = (on) => {
 
   on("session.measure", ($, e, next) => {
     later(async () => {
-      if (!folder || !(await $.fs.exists(folder))) return; // Writing would create it again.
-      const now = await $.clock.now();
-      const reading = { v: FORMAT, readAt: repliedAt ?? now, fiveHour: windowOf(e.rateLimits, "five_hour"), sevenDay: windowOf(e.rateLimits, "seven_day") };
+      // Before the first reply, the numbers may be hours old.
+      if (repliedAt === null || !folder || !(await $.fs.exists(folder))) return; // Writing would create the folder again.
+      const reading = { v: FORMAT, readAt: repliedAt, fiveHour: windowOf(e.rateLimits, "five_hour"), sevenDay: windowOf(e.rateLimits, "seven_day") };
       if (!reading.fiveHour && !reading.sevenDay) return;
-      const saved = await savedIn($, folder, now);
-      // Before the first reply, the numbers may be hours old: they only fill a gap.
-      const useful = repliedAt === null ? applies(reading, now) && !(saved && applies(saved, now)) : !(saved && saved.readAt >= repliedAt);
-      if (useful) await save($, folder, reading);
+      const saved = await savedIn($, folder, await $.clock.now());
+      if (!saved || saved.readAt < repliedAt) await save($, folder, reading);
     });
     return next(e);
   });
