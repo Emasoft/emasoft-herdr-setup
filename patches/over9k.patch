@@ -1658,7 +1658,7 @@ index d367078..42b4ad4 100644
          .items_center().rounded(8).cursor_pointer().text_color(t.muted).border_t(1).border_color(t.border)
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..e51ec37
+index 0000000..ac1a493
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
 @@ -0,0 +1,199 @@
@@ -1758,7 +1758,7 @@ index 0000000..e51ec37
 +    this.saving = true;
 +    cx.spawn(async (cx) => {
 +      try {
-+        await db("add", text);
++        if (!(await db("add", text)).added) throw new Error("Nothing was left to save once control characters were removed.");
 +        this.box.set_value("");
 +        this.composing = false;
 +        this.load(cx);

@@ -1,3 +1,33 @@
+# secrets and credentials
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.secret
+credentials.json
+# personal data Herdr or the mods produce
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+history.jsonl
+shared.json
+view.json
+# caches and generated files
 .DS_Store
-reports_dev/
+__pycache__/
+*.pyc
+.ruff_cache/
+node_modules/
+*.log
+*.error
+gpui-kit.d.ts
+herdr.d.ts
+jsconfig.json
+# local tooling and scratch
+.janitor/
+.trashcan/
+.claude/settings.local.json
 *_dev/
+backups/

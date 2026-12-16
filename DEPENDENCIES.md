@@ -1,0 +1,62 @@
+# Dependencies
+
+Written by `save-my-herdr-setup.py`. Versions are the ones on the computer the setup was saved from.
+
+- Over9k: https://github.com/herunan/herdr-over9k at `2fde4a48f99b94b7ccbc8240c6504e96e4ed7997`
+- Herdr: herdr-app 0.1.21
+- git: git version 2.56.1
+- jq: jq-1.8.2
+- python3: Python 3.15.2 (needs SQLite with FTS5 trigram)
+- node: v26.13.1 (Over9k's simulator and web preview)
+- C compiler: Apple clang version 21.0.0 (clang-2100.5.3.3) (Over9k's chat view)
+
+## Installed mods
+
+| Mod | Source |
+|---|---|
+| `agents` | Herdr built-in |
+| `changes` | Herdr built-in |
+| `confirm` | Herdr built-in |
+| `files` | Herdr built-in |
+| `help` | Herdr built-in |
+| `machine-add` | Herdr built-in |
+| `menu` | Herdr built-in |
+| `new-menu` | Herdr built-in |
+| `over9k` | Over9k + patch |
+| `over9k-chat` | Over9k |
+| `over9k-chat-media` | Over9k |
+| `over9k-close` | Over9k |
+| `over9k-extensions` | Over9k |
+| `over9k-footer` | Over9k |
+| `over9k-handoff` | Over9k |
+| `over9k-menu` | Over9k |
+| `over9k-new-menu` | Over9k |
+| `over9k-options` | Over9k |
+| `over9k-pane` | Over9k |
+| `over9k-panel` | Over9k |
+| `over9k-preview` | Over9k |
+| `over9k-preview-screen` | Over9k |
+| `over9k-prompts` | Over9k |
+| `over9k-rename` | Over9k |
+| `over9k-search` | Over9k |
+| `over9k-server-stop` | Over9k |
+| `over9k-switcher` | Over9k |
+| `over9k-tabs` | Over9k |
+| `over9k-todos` | Over9k |
+| `over9k-usage` | Over9k + patch |
+| `pane` | Herdr built-in |
+| `peek` | Herdr built-in |
+| `picker` | Herdr built-in |
+| `prompt` | Herdr built-in |
+| `sheet-pane` | Herdr built-in |
+| `sheet-side` | Herdr built-in |
+| `sheet-tabs` | Herdr built-in |
+| `spaces` | Herdr built-in |
+| `tabs` | Herdr built-in |
+| `terminals-bar` | Herdr built-in |
+| `terminals-pane` | Herdr built-in |
+| `toast` | Herdr built-in |
+| `win98` | Herdr built-in |
+| `workspace-chrome` | Herdr built-in |
+| `workspace-status` | Herdr built-in |
+| `worktree` | Herdr built-in |

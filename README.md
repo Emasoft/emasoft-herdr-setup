@@ -1,68 +1,44 @@
 # emasoft-herdr-setup
 
-A set of changes on top of [Over9k for Herdr](https://github.com/herunan/herdr-over9k), with a script that installs both on a new computer.
+My [Herdr](https://herdr.dev) setup: [Over9k](https://github.com/herunan/herdr-over9k) plus my changes to it, with a script to save it and a script to restore it.
 
-This repository does not contain Over9k. The installer downloads the original at a pinned commit, installs it with its own installer, then applies the patches in `patches/`.
-
-## Install
-
-On a new Mac, the script installs what is missing: Herdr itself (from herdr.dev), and `git`, `jq` and `python3` through Homebrew (offering to install Homebrew too). It asks first; `--yes` skips the questions. On Linux it tells you what to install.
-
-You end up with all 22 Over9k mods, patched, next to the mods that ship with Herdr.
+## Restore or update Herdr from this repo
 
 ```sh
 git clone https://github.com/Emasoft/emasoft-herdr-setup.git
-sh emasoft-herdr-setup/install.sh
+python3 emasoft-herdr-setup/restore-my-herdr-setup.py
 ```
 
-Then open or restart Herdr and pick **Settings > Layout > Over9k**.
+On a new Mac, if macOS asks to install the command line developer tools for `python3`, accept and run it again. The script then:
 
-If Over9k mods are already installed, they are copied to `<herdr-home>/backups/modpack-<date>/` first.
+1. installs what is missing, asking first: Homebrew, `git`, `jq`, `node`, a `python3` with FTS5, and Herdr itself
+2. saves a copy of your current mods and keys in `<herdr-home>/backups/`
+3. downloads the original Over9k at the commit in `upstream.env` and installs it with its own installer
+4. applies the patches in `patches/`, the mods in `mods/`, the key bindings, themes and avatars
+5. turns off Over9k's Update button, which would install stock Over9k over the patches
 
-## What it changes
+It is safe to run again, and it keeps `.git` and `.gitignore` in your mod folders. Over9k's installer also offers to set up Claude Code (a to-do rule, command and hook); `--yes` accepts that, `--no-claude` skips it.
 
-**Sidebar (`over9k`)**
+To update later: `git -C emasoft-herdr-setup pull`, then run the restore script again.
 
-- Two tabs at the top: **Sessions** (the tree) and **Prompts**.
-- **Prompts** is a searchable archive of every prompt you typed into Claude Code or Codex, read from their local history files into SQLite (FTS5). Keywords match independently, `"quoted text"` matches as a phrase. Sort by time or title, star favourites, filter to favourites, add your own prompts with `+`. Shell commands (`!...`) are not archived.
-- Agent rows show the project folder name in bold, an avatar, model, effort, token counts, cache state, context use and permissions.
+## Save the current Herdr setup into this repo
+
+```sh
+python3 save-my-herdr-setup.py
+git status        # review, then commit and push
+```
+
+It stores changed Over9k mods as patches, stores whole any mod that comes from neither Over9k nor Herdr, copies key bindings and themes, and rewrites `DEPENDENCIES.md` with the installed mods and tool versions.
+
+Before anything is written here, the files are scanned with [secrets-shield-core](https://github.com/Emasoft/secrets-shield-core) and any secret is redacted. If the scanner is not available, nothing is saved. This needs `bun` and a clone of that repo in `~/Code/secrets-shield-core` (or `SECRETS_SHIELD_CORE=<path>`).
+
+## What is different from stock Over9k
+
+- **Prompts tab** above the sidebar tree: a searchable SQLite archive of the prompts you typed into Claude Code and Codex, with sorting, favourites and your own saved prompts. The archive is built locally from your history files and is never stored in this repo.
+- **Agent rows** with project folder, avatar, model, effort, tokens, cache state, context use and permissions.
+- **OpenRouter credits** in the usage area, shown when `OPENROUTER_API_KEY` is set in your login shell.
 - Rendering changes so a long list of agents stays responsive.
-
-**Usage (`over9k-usage`)**
-
-- A row with the OpenRouter credits left, in dollars, refreshed every 30 seconds. It reads `OPENROUTER_API_KEY` from your login shell (`zsh -lc`) and is hidden when the key is not set.
-
-**Assets**
-
-- Default avatars for Claude, Codex and Gemini agents, copied to `~/agent_avatars/`. A project can set its own with `<project>/.claude/avatar/avatar_thumb.png`.
-- The `atom-one-dark` terminal theme.
-
-Existing avatar and theme files with the same names are never overwritten.
-
-## Your data
-
-No data is in this repository. The prompt archive is built on your computer from your own history files and stays in `~/.config/herdr-app/data/over9k-prompts-archive/`.
-
-## Updating
-
-Over9k's built-in Update button would install stock Over9k over the patches, so the installer turns it off. To reinstall or pick up changes to this pack:
-
-```sh
-git -C emasoft-herdr-setup pull
-sh emasoft-herdr-setup/install.sh
-```
-
-## Backing up new changes
-
-After editing the installed `over9k` or `over9k-usage` mods:
-
-```sh
-sh backup.sh      # rewrites patches/ from the installed mods
-git diff          # review, then commit and push
-```
-
-To move to a newer Over9k, change `UPSTREAM_COMMIT` in `upstream.env` and rebase the patches onto it.
 
 ## License
 
-MIT for the patches and scripts. Over9k is MIT, by its authors, and is downloaded from its own repository.
+MIT for the patches and scripts. Over9k is MIT, by its authors (see `LICENSE.over9k`), and is downloaded from its own repository.
