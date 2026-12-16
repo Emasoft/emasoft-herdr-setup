@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..941ebad
+index 0000000..b72bbae
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,490 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1781,6 +1781,7 @@ index 0000000..941ebad
 +        if (!this.ceil || r.max < this.ceil) this.ceil = r.max;
 +        this.newer = r.max > this.ceil;
 +        this.rows = r.rows; this.total = r.total; this.error = null;
++        if (before !== null) this.growReady = true;
 +        this.remember();
 +        cx.notify();
 +      } catch (e) {
@@ -1830,7 +1831,8 @@ index 0000000..941ebad
 +
 +  // The held prompts go in above, and the offset grows by their height, so the entry on top stays put.
 +  reveal(cx) {
-+    this.newer = false; this.ceil = 0;
++    if (this.sort !== "time") return; // by title they would go in all over the list
++    this.newer = false; this.ceil = 0; this.growReady = false;
 +    this.grow = this.list.content_size().height; this.growTicks = 0;
 +    this.load(cx, this.total);
 +  }
@@ -1840,6 +1842,7 @@ index 0000000..941ebad
 +    const height = this.list.viewport_size().height;
 +    if (!height) return;
 +    if (this.grow != null) {
++      if (!this.growReady) return; // the prompts are still being read
 +      const added = Math.round(this.list.content_size().height - this.grow);
 +      if (added > 0) { this.grow = null; this.lastY = added; this.jump(added, cx); }
 +      else if (++this.growTicks > 25) this.grow = null; // nothing came in: stop waiting
