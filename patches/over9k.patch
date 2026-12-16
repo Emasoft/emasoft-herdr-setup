@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..eeabef1
+index 0000000..941ebad
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,487 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1713,7 +1713,7 @@ index 0000000..eeabef1
 +      if (localStorage.getItem("prompts.sort") === "title") this.sort = "title";
 +      const s = JSON.parse(localStorage.getItem("prompts.state") || "null");
 +      if (s) {
-+        this.open = new Set(s.open || []);
++        this.open = new Set((s.open || []).slice(-1));
 +        this.ceil = s.ceil || 0;
 +        this.limit = s.limit || PAGE;
 +        if (s.y > 0) this.restore = s.y;
@@ -1763,11 +1763,19 @@ index 0000000..eeabef1
 +    });
 +  }
 +
-+  load(cx) {
++  // `before`: the number of prompts the list had, when held ones are being let in.
++  // The limit grows by exactly those, so nothing is added or dropped at the bottom.
++  load(cx, before = null) {
 +    const mine = ++this.seq;
 +    cx.spawn(async (cx) => {
 +      try {
-+        const r = await db("search", this.sort, String(this.limit), this.query, this.only, String(this.ceil));
++        const search = () => db("search", this.sort, String(this.limit), this.query, this.only, String(this.ceil));
++        let r = await search();
++        if (before !== null && r.total > before) {
++          this.ceil = r.max;
++          this.limit += r.total - before;
++          r = await search();
++        }
 +        if (mine !== this.seq) return; // a newer search started meanwhile
 +        // Also lowered when the newest prompt was deleted: its id is given to the next one.
 +        if (!this.ceil || r.max < this.ceil) this.ceil = r.max;
@@ -1781,17 +1789,19 @@ index 0000000..eeabef1
 +    });
 +  }
 +
++  // Selected and expanded are one state, held by one entry at most.
 +  toggle(id, cx) {
-+    const done = () => { this.remember(); cx.notify(); };
-+    if (this.open.delete(id)) return done();
++    const was = this.open.has(id);
++    this.open.clear();
++    if (!was) this.open.add(id);
++    this.remember();
++    cx.notify();
 +    const r = this.rows?.find((x) => x.id === id);
-+    if (r?.body != null || this.big.has(id)) { this.open.add(id); return done(); }
++    if (was || r?.body != null || this.big.has(id)) return;
 +    cx.spawn(async (cx) => {
 +      try {
 +        const got = await db("get", String(id));
 +        this.big.set(id, got.body ?? "");
-+        this.open.add(id);
-+        this.remember();
 +        cx.notify();
 +      } catch (e) {
 +        this.fail(e, cx);
@@ -1813,20 +1823,28 @@ index 0000000..eeabef1
 +
 +  // A new search, sort or filter, or a prompt added with +: newest rows, from the top.
 +  restart(cx) {
-+    this.ceil = 0; this.limit = PAGE; this.restore = null;
++    this.ceil = 0; this.limit = PAGE; this.restore = null; this.grow = null;
 +    this.jump(0, cx);
 +    this.load(cx);
 +  }
 +
++  // The held prompts go in above, and the offset grows by their height, so the entry on top stays put.
 +  reveal(cx) {
 +    this.newer = false; this.ceil = 0;
-+    this.load(cx);
++    this.grow = this.list.content_size().height; this.growTicks = 0;
++    this.load(cx, this.total);
 +  }
 +
 +  watch(cx) {
 +    if (this.composing || !this.rows) return;
 +    const height = this.list.viewport_size().height;
 +    if (!height) return;
++    if (this.grow != null) {
++      const added = Math.round(this.list.content_size().height - this.grow);
++      if (added > 0) { this.grow = null; this.lastY = added; this.jump(added, cx); }
++      else if (++this.growTicks > 25) this.grow = null; // nothing came in: stop waiting
++      return;
++    }
 +    if (this.restore !== null) {
 +      const y = Math.min(this.restore, this.list.content_size().height - height);
 +      if (y > 0) { this.restore = null; this.jump(y, cx); }
