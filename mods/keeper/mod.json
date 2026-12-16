@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Keeper",
+  "focusable": true,
+  "overlay": {
+    "kind": "popup",
+    "at": "top",
+    "offset": 40,
+    "width": 620,
+    "height": 0.8
+  },
+  "palette": [{ "title": "Keeper: hibernate, resume, restart sessions", "command": "mod.open:keeper" }]
+}

@@ -59,6 +59,7 @@
     "ctrl-8": "space.select:8",
     "ctrl-9": "space.select:9",
     "cmd-shift-a": "mod.open:over9k-new-menu",
+    "ctrl-shift-r": "mod.open:keeper",
     "cmd-k": "mod.open:over9k-search",
     "cmd-shift-x": "over9k.close-pane",
     "cmd-shift-m": "over9k.chat"

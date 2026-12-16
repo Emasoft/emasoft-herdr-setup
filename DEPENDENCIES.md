@@ -19,6 +19,7 @@ Written by `save-my-herdr-setup.py`. Versions are the ones on the computer the s
 | `confirm` | Herdr built-in |
 | `files` | Herdr built-in |
 | `help` | Herdr built-in |
+| `keeper` | custom (in mods/) |
 | `machine-add` | Herdr built-in |
 | `menu` | Herdr built-in |
 | `new-menu` | Herdr built-in |
