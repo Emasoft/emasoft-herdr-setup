@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..c3f701d
+index 0000000..a698054
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,499 @@
+@@ -0,0 +1,503 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1800,14 +1800,17 @@ index 0000000..c3f701d
 +  }
 +
 +  // Selected and expanded are one state, held by one entry at most.
++  // Selected and expanded are one state, held by one entry at most. It is kept as
++  // id:time, because a deleted id is given to the next prompt, which must not open.
 +  toggle(id, cx) {
-+    const was = this.open.has(id);
++    const r = this.rows?.find((x) => x.id === id);
++    if (!r) return;
++    const key = `${id}:${r.ts}`, was = this.open.has(key);
 +    this.open.clear();
-+    if (!was) this.open.add(id);
++    if (!was) this.open.add(key);
 +    this.remember();
 +    cx.notify();
-+    const r = this.rows?.find((x) => x.id === id);
-+    if (was || r?.body != null || this.big.has(id)) return;
++    if (was || r.body != null || this.big.has(id)) return;
 +    cx.spawn(async (cx) => {
 +      try {
 +        const got = await db("get", String(id));
@@ -2104,7 +2107,8 @@ index 0000000..c3f701d
 +      try {
 +        await db("delete", String(id));
 +        this.tip = null;
-+        this.open.delete(id);
++        for (const key of this.open) if (key.startsWith(`${id}:`)) this.open.delete(key);
++        this.big.delete(id);
 +        this.load(cx);
 +      } catch (e) {
 +        this.fail(e, cx);
@@ -2113,7 +2117,7 @@ index 0000000..c3f701d
 +  }
 +
 +  row(r, t, odd) {
-+    const d = new Date(r.ts), open = this.open.has(r.id);
++    const d = new Date(r.ts), open = this.open.has(`${r.id}:${r.ts}`);
 +    return v_flex().w_full().flex_none().px(8).py(7).gap(6).rounded(8).border_b(1).border_color(t.border)
 +      .when(odd, (el) => el.bg("#ffffff06")).when(open, (el) => el.bg("#ffffff0d"))
 +      .child(h_flex().w_full().gap(6).items_start()
