@@ -36,8 +36,60 @@ def upstream():
     return conf["UPSTREAM_URL"], conf["UPSTREAM_COMMIT"]
 
 
+def newly_installed():
+    """(clone path, commit) of the Over9k the owner installed by hand since the last restore.
+
+    Over9k's installer writes source.json and our restore deletes it, so the file
+    existing means a different Over9k was installed on purpose."""
+    data = Path(os.environ.get("XDG_DATA_HOME", USER_HOME / ".local/share"))
+    source = data / "over9k/source.json"
+    if not source.is_file():
+        return None
+    info = json.loads(source.read_text())
+    commit, clone = str(info.get("commit") or ""), Path(str(info.get("path") or "")).resolve()
+    hex_ok = len(commit) == 40 and set(commit) <= set("0123456789abcdef")
+    if not hex_ok or not info.get("path") or not (clone / ".git").exists():
+        sys.exit(f"Nothing saved: {source} does not name a git clone and commit. Install the new Over9k from a git clone so it can be pinned.")
+    return clone, commit
+
+
+def stage_pinned(up, commit, new):
+    """Put the pinned Over9k in `up` as a git repo to diff against. Returns its commit."""
+    if new:
+        clone, commit = new
+        up.mkdir()
+        tar = subprocess.run(["git", "-C", str(clone), "archive", commit, "install.sh", "LICENSE", "VERSION", "over9k"],
+                             check=True, capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", str(up)], input=tar, check=True)
+        print(f"Pinning Over9k to the version you installed: {commit}")
+    else:
+        ensure_vendor()
+        shutil.copytree(REPO / "vendor/over9k", up)
+    shutil.copytree(up, up.parent / "vendor")
+    run("git", "init", "-q", up)
+    run("git", "-C", up, "add", "-f", "--", "install.sh", "LICENSE", "VERSION", "over9k")
+    run("git", "-C", up, "-c", "user.name=pin", "-c", "user.email=pin@localhost", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "pinned")
+    return commit
+
+
+def ensure_vendor():
+    """vendor/over9k is unpacked from the pinned-over9k-<commit> tag of this repo. Never fetched from upstream."""
+    dest = REPO / "vendor/over9k"
+    if (dest / "install.sh").is_file():
+        return
+    env = (REPO / "upstream.env").read_text()
+    commit = next(x.split("=", 1)[1].strip() for x in env.splitlines() if x.startswith("UPSTREAM_COMMIT="))
+    tag = "pinned-over9k-" + commit[:12]
+    git = ["git", "-C", str(REPO)]
+    if subprocess.run([*git, "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], capture_output=True, check=False).returncode:
+        subprocess.run([*git, "fetch", "-q", "origin", "tag", tag], check=True)  # ubs:ignore argv list, no shell
+    data = subprocess.run([*git, "archive", tag, "install.sh", "LICENSE", "VERSION", "over9k"], check=True, capture_output=True).stdout  # ubs:ignore argv list, no shell
+    dest.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["tar", "-x", "-C", str(dest)], input=data, check=True)  # ubs:ignore argv list, no shell
+
+
 def run(*cmd, **kw):
-    return subprocess.run([str(c) for c in cmd], check=True, **kw)
+    return subprocess.run([str(c) for c in cmd], check=True, **kw)  # ubs:ignore argv list, no shell; source.json values are validated
 
 
 def mod_files(folder):
@@ -127,8 +179,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         up = tmp / "up"
-        run("git", "clone", "-q", url, up)
-        run("git", "-C", up, "checkout", "-q", "--detach", commit)
+        new = newly_installed()
+        commit = stage_pinned(up, commit, new)
         up_mods = up / "over9k/mods"
 
         # 1. Everything that might be published goes into one folder, and is scanned there.
@@ -151,6 +203,12 @@ def main():
             shutil.copy2(home / "keys.json", snap / "config/keys.json")
         for theme in sorted((home / "themes").glob("*.json")):
             shutil.copy2(theme, snap / "config/themes" / theme.name)
+        (snap / "config/layouts").mkdir()
+        for layout in sorted((home / "layouts").glob("*")):
+            if layout.is_file() and layout.suffix in (".json", ".svg"):
+                shutil.copy2(layout, snap / "config/layouts" / layout.name)
+        if (home / "settings.json").is_file():
+            shutil.copy2(home / "settings.json", snap / "config/settings.json")
         (snap / "assets/avatars").mkdir(parents=True)
         for avatar in sorted((USER_HOME / "agent_avatars").glob("robots_*_thumb.png")):
             if avatar.name in {"robots_38_thumb.png", "robots_49_thumb.png", "robots_54_thumb.png"}:
@@ -183,6 +241,16 @@ def main():
             shutil.rmtree(REPO / name, ignore_errors=True)
             if any(src.iterdir()):
                 shutil.copytree(src, REPO / name)
+        if new:
+            shutil.rmtree(REPO / "vendor/over9k", ignore_errors=True)
+            shutil.copytree(tmp / "vendor", REPO / "vendor/over9k")
+            run("git", "-C", REPO, "fetch", "-q", new[0], new[1])
+            run("git", "-C", REPO, "tag", "-f", "pinned-over9k-" + new[1][:12], new[1])
+            print(f"New pin: tag pinned-over9k-{new[1][:12]}. Push it with: git push origin main --tags")
+            (REPO / "upstream.env").write_text(
+                "# The pinned Over9k stored in vendor/over9k. Written by save-my-herdr-setup.py.\n"
+                f"UPSTREAM_URL={url}\nUPSTREAM_COMMIT={commit}\n"
+            )
 
     lines = [
         "# Dependencies", "",

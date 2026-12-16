@@ -2,7 +2,7 @@
 """Install, restore or update the Herdr setup saved in this repository.
 
 Installs what is missing (Herdr, git, jq, node, a suitable python3), installs the
-original Over9k at the pinned commit, then applies the saved patches, mods, keys,
+pinned Over9k stored in vendor/ (never the latest), then applies the saved patches, mods, keys,
 themes and avatars on top. Safe to run again.
 
   python3 restore-my-herdr-setup.py [--home <herdr-home>] [--yes] [--no-claude]
@@ -13,13 +13,13 @@ themes and avatars on top. Safe to run again.
                offers its to-do rule, command and hook, and --yes accepts them)
 """
 import argparse
-import io
+# (no import io needed)
 import json
 import os
 import shutil
 import subprocess
 import sys
-import tarfile
+# (no import tarfile needed)
 import tempfile
 import time
 import urllib.request
@@ -31,6 +31,22 @@ DATA = Path(os.environ.get("XDG_DATA_HOME", USER_HOME / ".local/share"))
 # Files in an installed mod folder that belong to the person, not to the mod. Over9k's
 # installer deletes whatever upstream doesn't have, which would take these with it.
 KEEP = (".git", ".gitignore")
+
+
+def ensure_vendor():
+    """vendor/over9k is unpacked from the pinned-over9k-<commit> tag of this repo. Never fetched from upstream."""
+    dest = REPO / "vendor/over9k"
+    if (dest / "install.sh").is_file():
+        return
+    env = (REPO / "upstream.env").read_text()
+    commit = next(x.split("=", 1)[1].strip() for x in env.splitlines() if x.startswith("UPSTREAM_COMMIT="))
+    tag = "pinned-over9k-" + commit[:12]
+    git = ["git", "-C", str(REPO)]
+    if subprocess.run([*git, "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], capture_output=True, check=False).returncode:
+        subprocess.run([*git, "fetch", "-q", "origin", "tag", tag], check=True)  # ubs:ignore argv list, no shell
+    data = subprocess.run([*git, "archive", tag, "install.sh", "LICENSE", "VERSION", "over9k"], check=True, capture_output=True).stdout  # ubs:ignore argv list, no shell
+    dest.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["tar", "-x", "-C", str(dest)], input=data, check=True)  # ubs:ignore argv list, no shell
 
 
 def run(*cmd, **kw):
@@ -105,47 +121,20 @@ def prerequisites(yes):
             print("Continuing without Herdr: the mods will be ready when you install it (https://herdr.dev).")
 
 
-def upstream_checkout():
-    conf = dict(line.split("=", 1) for line in (REPO / "upstream.env").read_text().splitlines()
-                if "=" in line and not line.startswith("#"))
-    url, commit = conf["UPSTREAM_URL"].strip(), conf["UPSTREAM_COMMIT"].strip()
-    up = DATA / "emasoft-herdr-setup/upstream"
-    if not (up / ".git").is_dir():
-        print("Downloading Over9k...")
-        up.parent.mkdir(parents=True, exist_ok=True)
-        run("git", "clone", "-q", url, up)
-    if not works("git", "-C", str(up), "cat-file", "-e", commit + "^{commit}"):
-        run("git", "-C", up, "fetch", "-q", "origin")
-    run("git", "-C", up, "checkout", "-q", "--detach", commit)
-    return up, commit
-
-
-def build_patched(up, commit, work):
+def build_patched(work):
     """Patched copies of the changed Over9k mods, in `work`. Fails before anything is installed."""
     patched = {}
     for patch in sorted((REPO / "patches").glob("*.patch")):
         name = patch.stem
         where = f"over9k/mods/{name}"
-        tar = run("git", "-C", up, "archive", commit, where, capture_output=True).stdout
-        stock = []
-        root = Path(work).resolve()
-        with tarfile.open(fileobj=io.BytesIO(tar)) as t:
-            # Regular files only, each checked to stay inside the scratch folder.
-            for member in t.getmembers():
-                if not member.isfile():
-                    continue
-                dest = (root / member.name).resolve()
-                if root not in dest.parents:
-                    sys.exit(f"Unexpected path in the Over9k archive: {member.name}")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(t.extractfile(member).read())
-                dest.chmod(member.mode & 0o755)
-                stock.append(member.name)
+        stock = REPO / "vendor/over9k" / where
+        shutil.copytree(stock, Path(work) / where)
         env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(Path(work).resolve().parent)}
         if subprocess.run(["git", "apply", str(patch)], cwd=work, env=env, check=False).returncode != 0:
-            sys.exit(f"{patch.name} does not apply to Over9k {commit}. Nothing was installed.")
-        removed = [p for p in stock if not (Path(work) / p).exists()]
-        patched[name] = (Path(work) / where, [Path(p).relative_to(where) for p in removed])
+            sys.exit(f"{patch.name} does not apply to the pinned Over9k. Nothing was installed.")
+        removed = [f.relative_to(stock) for f in stock.rglob("*")
+                   if f.is_file() and not (Path(work) / where / f.relative_to(stock)).exists()]
+        patched[name] = (Path(work) / where, removed)
     return patched
 
 
@@ -153,16 +142,16 @@ def backup(home):
     if not (home / "mods").is_dir():
         return
     dest = home / "backups" / time.strftime("setup-%Y%m%d-%H%M%S")
-    ours = [p for p in (home / "mods").iterdir()
-            if p.is_dir() and (p.name.startswith("over9k") or (REPO / "mods" / p.name).is_dir())]
-    if not ours and not (home / "keys.json").exists():
-        return
-    for folder in ours:
-        shutil.copytree(folder, dest / "mods" / folder.name, symlinks=True)
-    if (home / "keys.json").exists():
-        dest.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(home / "keys.json", dest / "keys.json")
-    print(f"Your current mods and keys are saved in {dest}")
+    dest.mkdir(parents=True, exist_ok=True)
+    for folder in (home / "mods").iterdir():
+        if folder.is_dir() and (folder.name.startswith("over9k") or (REPO / "mods" / folder.name).is_dir()):
+            shutil.copytree(folder, dest / "mods" / folder.name, symlinks=True, dirs_exist_ok=True)
+    for name in ("keys.json", "settings.json"):
+        if (home / name).is_file():
+            shutil.copy2(home / name, dest / name)
+    if (home / "layouts").is_dir():
+        shutil.copytree(home / "layouts", dest / "layouts", dirs_exist_ok=True)
+    print(f"Your current mods and settings are saved in {dest}")
 
 
 def install_over9k(up, home, yes, no_claude):
@@ -210,6 +199,11 @@ def apply_saved(home, patched):
             keys.setdefault(section, {}).update(bindings)
         target.write_text(json.dumps(keys, indent=2, ensure_ascii=False) + "\n")
 
+    if (REPO / "config/layouts").is_dir():
+        shutil.copytree(REPO / "config/layouts", home / "layouts", dirs_exist_ok=True)
+    if (REPO / "config/settings.json").is_file():
+        shutil.copy2(REPO / "config/settings.json", home / "settings.json")
+
     for src, dest in ((REPO / "config/themes", home / "themes"),
                       (REPO / "assets/avatars", USER_HOME / "agent_avatars")):
         if not src.is_dir():
@@ -232,9 +226,12 @@ def main():
     args = ap.parse_args()
 
     prerequisites(args.yes)
-    up, commit = upstream_checkout()
+    ensure_vendor()
+    up = REPO / "vendor/over9k"
+    # Over9k's installer says yes to its Claude Code setup when there is no terminal.
+    args.no_claude = args.no_claude or (not args.yes and not sys.stdin.isatty())
     with tempfile.TemporaryDirectory() as work:
-        patched = build_patched(up, commit, work)
+        patched = build_patched(work)
         backup(args.home)
         (args.home / "mods").mkdir(parents=True, exist_ok=True)
         install_over9k(up, args.home, args.yes, args.no_claude)

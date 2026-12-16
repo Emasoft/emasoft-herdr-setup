@@ -31,3 +31,4 @@ jsconfig.json
 .claude/settings.local.json
 *_dev/
 backups/
+vendor/
