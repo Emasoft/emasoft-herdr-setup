@@ -2626,10 +2626,10 @@ index 0000000..d688b53
 +}
 diff --git a/over9k/mods/over9k/prompts_db.py b/over9k/mods/over9k/prompts_db.py
 new file mode 100644
-index 0000000..6b5297a
+index 0000000..8f1a000
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts_db.py
-@@ -0,0 +1,418 @@
+@@ -0,0 +1,421 @@
 +#!/usr/bin/env python3
 +"""Archive of the prompts the user typed into their agents, for the Prompts tab.
 +
@@ -2783,8 +2783,11 @@ index 0000000..6b5297a
 +    sha = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
 +    if db.execute("SELECT 1 FROM deleted WHERE source=? AND ts=? AND sha=?", (source, ts, sha)).fetchone():
 +        return 0  # the user deleted it: a re-read of the history must not bring it back
++    # The id is chosen here: SQLite would hand a deleted newest id to the next prompt, and a row still
++    # on screen under that id would then edit or delete the wrong one. Deleted ids stay in history.
 +    cur = db.execute(
-+        "INSERT OR IGNORE INTO prompts(ts, source, sha, title, title_key, body, project) VALUES (?,?,?,?,?,?,?)",
++        "INSERT OR IGNORE INTO prompts(id, ts, source, sha, title, title_key, body, project) VALUES ("
++        "(SELECT max(coalesce((SELECT max(id) FROM prompts), 0), coalesce((SELECT max(prompt_id) FROM history), 0)) + 1), ?,?,?,?,?,?,?)",
 +        (ts, source, sha, title, title.casefold(), body, project))
 +    if not cur.rowcount or source == "custom":
 +        return cur.rowcount
