@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..7ed46bd
+index 0000000..a4d22ba
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,498 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1753,7 +1753,7 @@ index 0000000..7ed46bd
 +        // New prompts are not put into the list here: that would move what the user is reading.
 +        if ((await db("sync")).added > 0) {
 +          this.newer = true;
-+          if (!this.rows?.length) this.restart(cx);
++          if (this.rows && !this.rows.length) this.restart(cx); // not while the first load is running
 +        }
 +      } catch (e) {
 +        this.fail(e, cx);
@@ -1765,27 +1765,34 @@ index 0000000..7ed46bd
 +
 +  // `before`: the number of prompts the list had, when held ones are being let in.
 +  // The limit grows by exactly those, so nothing is added or dropped at the bottom.
++  // Nothing is committed until the answer is in: a failed or superseded load leaves them held.
 +  load(cx, before = null) {
 +    const mine = ++this.seq;
 +    cx.spawn(async (cx) => {
 +      try {
-+        const search = () => db("search", this.sort, String(this.limit), this.query, this.only, String(this.ceil));
-+        let r = await search();
++        let limit = this.limit;
++        const search = (ceil) => db("search", this.sort, String(limit), this.query, this.only, String(ceil));
++        let r = await search(before === null ? this.ceil : 0);
++        const top = r.max;
 +        if (before !== null && r.total > before) {
-+          this.ceil = r.max;
-+          this.limit += r.total - before;
-+          r = await search();
++          limit += r.total - before;
++          r = await search(top);
 +        }
-+        if (mine !== this.seq) { if (before !== null) this.grow = null; return; } // a newer search started meanwhile
++        if (mine !== this.seq) return; // a newer search started meanwhile
++        if (before !== null) {
++          this.ceil = top; this.limit = limit;
++          if (r.total > before) {
++            // Measured now, not when the load started: an entry expanded meanwhile is not new rows.
++            this.grow = this.list.content_size().height; this.growTicks = 0;
++          }
++        }
 +        // Also lowered when the newest prompt was deleted: its id is given to the next one.
 +        if (!this.ceil || r.max < this.ceil) this.ceil = r.max;
 +        this.newer = r.max > this.ceil;
 +        this.rows = r.rows; this.total = r.total; this.error = null;
-+        if (before !== null) this.growReady = true;
 +        this.remember();
 +        cx.notify();
 +      } catch (e) {
-+        if (before !== null) this.grow = null;
 +        if (mine === this.seq) this.fail(e, cx);
 +      }
 +    });
@@ -1833,8 +1840,7 @@ index 0000000..7ed46bd
 +  // The held prompts go in above, and the offset grows by their height, so the entry on top stays put.
 +  reveal(cx) {
 +    if (this.sort !== "time") return; // by title they would go in all over the list
-+    this.newer = false; this.ceil = 0; this.growReady = false;
-+    this.grow = this.list.content_size().height; this.growTicks = 0;
++    this.newer = false;
 +    this.load(cx, this.total);
 +  }
 +
@@ -1843,7 +1849,7 @@ index 0000000..7ed46bd
 +    const height = this.list.viewport_size().height;
 +    if (!height) return;
 +    if (this.grow != null) {
-+      if (!this.growReady) return; // the prompts are still being read
++      // set by load() together with the new rows
 +      const added = Math.round(this.list.content_size().height - this.grow);
 +      // Added to where the list is now: the user may have scrolled while the prompts were loading.
 +      if (added > 0) { this.grow = null; this.lastY = Math.round(this.list.offset().y) + added; this.jump(this.lastY, cx); }
