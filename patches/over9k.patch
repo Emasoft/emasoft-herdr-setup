@@ -165,7 +165,7 @@ index fba3647..f562a57 100644
              continue
      windows_keep()
 diff --git a/over9k/mods/over9k/main.js b/over9k/mods/over9k/main.js
-index d367078..374c811 100644
+index d367078..232274e 100644
 --- a/over9k/mods/over9k/main.js
 +++ b/over9k/mods/over9k/main.js
 @@ -12,13 +12,14 @@
@@ -202,7 +202,7 @@ index d367078..374c811 100644
 +const BAND = 900; // px of the list drawn above and below the visible part
 +let RUNNING = null; // DBG: the render in progress
 +const CUT = []; // DBG: renders that never completed, waiting to be logged
-+const startRender = (name) => { if (RUNNING) CUT.push(RUNNING); RUNNING = name; }; // renders never nest: a stamp still set was cut
++const startRender = (name) => { RUNNING = name; };
 +const logical = (px) => px / (Number(settings()?.zoom) || 1); // a measured size in the px we write
 +const colChars = (px, size) => Math.max(8, Math.floor((SBW - px) / (size * 0.54)));
 +const wrapAt = (text, max, first = max) => {
@@ -1679,16 +1679,16 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..68831bb
+index 0000000..ecc5512
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,353 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
 +import { View, div, svg } from "gpui-kit";
 +import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle, Scrollbar } from "gpui-base";
-+import { appHome, theme, notify } from "herdr";
++import { appHome, theme, notify, settings } from "herdr";
 +import { exec } from "./paths.js";
 +
 +const PAGE = 60;
@@ -1721,12 +1721,7 @@ index 0000000..68831bb
 +    // Grows with its text inside our own scroll area: the built-in scrollbar can't be kept visible.
 +    this.box = null;
 +    this.scroll = ScrollHandle.new();
-+    this.list = ScrollHandle.new();
-+    this.narrow = false; this.armed = null;
-+    cx.timer.every(300, (cx) => {
-+      const w = this.composing ? 0 : this.list.viewport_size().width;
-+      if (w > 0 && (w < 340) !== this.narrow) { this.narrow = w < 340; cx.notify(); }
-+    });
++    this.armed = null; this.tip = null;
 +    this.load(cx);
 +    this.sync(cx);
 +    cx.timer.every(3000, (cx) => this.sync(cx));
@@ -1930,27 +1925,36 @@ index 0000000..68831bb
 +    cx.notify();
 +  }
 +
++  // `el` with `text` in a label to its left while the pointer is on it. Drawn here:
++  // Herdr's own tooltips don't show in this sidebar.
++  tipped(key, text, t, el) {
++    return div().relative().flex_none()
++      .child(el.on_hover((on, cx) => {
++        if (on) this.tip = key;
++        else if (this.tip === key) this.tip = null;
++        cx.notify();
++      }))
++      .when(this.tip === key, (w) => w.child(div().absolute().right(27).top(0).px(7).py(3).rounded(6)
++        .bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.foreground)
++        .whitespace_nowrap().child(text)));
++  }
++
 +  action(r, t, kind, label, fn) {
-+    return h_flex().id(`${kind}-${r.id}`).h(20).flex_none().items_center().justify_center().gap(5).rounded(5).cursor_pointer()
-+      .when(this.narrow, (el) => el.w(22))
-+      .when(!this.narrow, (el) => el.w(74).px(5).justify_start())
-+      .border_1().border_color(t.border).text_size(11).text_color(t.muted)
-+      .hover((s) => s.bg(t.raised).text_color(t.foreground))
-+      .when(kind === "delete" && this.armed === r.id, (el) => el.bg(t.ansi1).text_color("#ffffff"))
++    const key = `${kind}-${r.id}`;
++    return this.tipped(key, label, t, h_flex().id(key).w(22).h(20).flex_none().items_center().justify_center().rounded(5).cursor_pointer()
++      .border_1().border_color(t.border)
++      .hover((s) => s.bg(t.raised))
++      .when(kind === "delete" && this.armed === r.id, (e) => e.bg(t.ansi1))
 +      .on_click((_e, cx) => fn(cx))
-+      .child(svg(`mods/over9k/prompt-${kind}.svg`).size(12).flex_none().text_color("#ffffff"))
-+      .when(!this.narrow, (el) => el.child(label));
++      .child(svg(`mods/over9k/prompt-${kind}.svg`).size(12).flex_none().text_color("#ffffff")));
 +  }
 +
 +  actions(r, t) {
-+    const list = [
-+      this.action(r, t, "copy", this.copied === r.id ? "copied" : "copy", (cx) => this.copy(r.id, cx)),
-+      this.action(r, t, "edit", "edit", (cx) => this.edit(r.id, cx)),
-+      this.action(r, t, "delete", this.armed === r.id ? "sure?" : "delete", (cx) => this.remove(r.id, cx)),
-+    ];
-+    return (this.narrow ? h_flex() : v_flex()).flex_none().gap(3).items_end().children(list);
++    return h_flex().flex_none().gap(3)
++      .child(this.action(r, t, "copy", this.copied === r.id ? "copied" : "copy", (cx) => this.copy(r.id, cx)))
++      .child(this.action(r, t, "edit", "edit", (cx) => this.edit(r.id, cx)))
++      .child(this.action(r, t, "delete", this.armed === r.id ? "click again to delete" : "delete", (cx) => this.remove(r.id, cx)));
 +  }
-+
 +  // Two clicks: the first arms the button for 3 s, the second deletes.
 +  remove(id, cx) {
 +    if (this.armed !== id) {
@@ -1978,18 +1982,19 @@ index 0000000..68831bb
 +      .child(h_flex().w_full().gap(6).items_start()
 +        .child(div().id(`prompt-${r.id}`).flex_1().min_w(0).cursor_pointer()
 +          .on_click((_e, cx) => this.toggle(r.id, cx))
-+          .text_size(13).text_color(t.foreground).when(open, (el) => el.font_bold()).child(r.title))
-+        .child(h_flex().id(`star-${r.id}`).size(22).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
-+          .text_size(15).text_color(r.fav ? t.ansi3 : t.dim)
-+          .hover((s) => s.bg(t.raised))
-+          .on_click((_e, cx) => this.star(r, cx))
-+          .child(r.fav ? "★" : "☆"))
++          .font_family(settings().font_family).text_size(13).text_color(t.foreground).when(open, (el) => el.font_bold()).child(r.title))
++        .child(this.tipped(`star-${r.id}`, r.fav ? "remove from favourites" : "add to favourites", t,
++          h_flex().id(`star-${r.id}`).size(22).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
++            .text_size(15).text_color(r.fav ? t.ansi3 : t.dim)
++            .hover((s) => s.bg(t.raised))
++            .on_click((_e, cx) => this.star(r, cx))
++            .child(r.fav ? "★" : "☆")))
 +        .child(v_flex().flex_none().items_end().gap(3)
 +          .child(v_flex().items_end().text_size(10.5).text_color(t.ansi3)
 +            .child(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`)
 +            .child(`${pad(d.getHours())}:${pad(d.getMinutes())}`))
 +          .child(this.actions(r, t))))
-+      .when(open, (el) => el.child(div().w_full().text_size(12.5).text_color(t.muted).child(this.body || "…")));
++      .when(open, (el) => el.child(div().w_full().font_family(settings().font_family).text_size(12.5).text_color(t.muted).child(this.body || "…")));
 +  }
 +  render(_cx) {
 +    const t = theme();
@@ -2002,7 +2007,7 @@ index 0000000..68831bb
 +        .child(div().flex_none().text_size(12).text_color(t.ansi4).child(this.editing === null ? "New prompt" : "Edit prompt"))
 +        .child(div().relative().w_full().flex_1().min_h(0).rounded(8).border_1().border_color(t.border)
 +          .child(v_flex().id("prompt-edit").size_full().p(6).pr(16).overflow_y_scroll().track_scroll(this.scroll)
-+            .child(Textarea.new(this.box).w_full().flex_none().text_size(13).text_color(t.foreground))
++            .child(Textarea.new(this.box).w_full().flex_none().font_family(settings().font_family).text_size(13).text_color(t.foreground))
 +            .child(div().h(1).flex_none()))
 +          .child(Scrollbar.vertical("prompt-edit").mode("always").absolute().inset_0()))
 +        .child(h_flex().flex_none().gap(8).justify_end()
@@ -2024,7 +2029,6 @@ index 0000000..68831bb
 +        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim)
 +          .child(this.rows ? `${this.total} prompt${this.total === 1 ? "" : "s"}` : "Loading…")))
 +      .when(Boolean(this.error), (el) => el.child(div().px(12).py(4).text_size(12).text_color(t.ansi1).child(this.error)))
-+      .child(div().id("prompts-width").w_full().h(1).flex_none().overflow_y_scroll().track_scroll(this.list).child(div().h(1)))
 +      .child(v_flex().id("prompts-scroll").flex_1().min_h(0).px(4).pb(14).overflow_y_scrollbar()
 +        .child(v_flex().w_full().flex_none()
 +          .children(rows.map((r) => this.row(r, t)))
@@ -2034,10 +2038,10 @@ index 0000000..68831bb
 +}
 diff --git a/over9k/mods/over9k/prompts_db.py b/over9k/mods/over9k/prompts_db.py
 new file mode 100644
-index 0000000..6777dab
+index 0000000..90584bd
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts_db.py
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,250 @@
 +#!/usr/bin/env python3
 +"""Archive of the prompts the user typed into their agents, for the Prompts tab.
 +
@@ -2089,6 +2093,7 @@ index 0000000..6777dab
 +  INSERT INTO fts(rowid, body) VALUES (new.id, new.body);
 +END;
 +CREATE TABLE IF NOT EXISTS offsets(source TEXT PRIMARY KEY, inode INTEGER, pos INTEGER);
++CREATE TABLE IF NOT EXISTS deleted(source TEXT NOT NULL, ts INTEGER NOT NULL, sha TEXT NOT NULL, UNIQUE(source, ts, sha));
 +CREATE TRIGGER IF NOT EXISTS prompts_ad AFTER DELETE ON prompts BEGIN
 +  INSERT INTO fts(fts, rowid, body) VALUES ('delete', old.id, old.body);
 +END;
@@ -2140,6 +2145,8 @@ index 0000000..6777dab
 +        return 0
 +    title = title_of(body)
 +    sha = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
++    if db.execute("SELECT 1 FROM deleted WHERE source=? AND ts=? AND sha=?", (source, ts, sha)).fetchone():
++        return 0  # the user deleted it: a re-read of the history must not bring it back
 +    cur = db.execute(
 +        "INSERT OR IGNORE INTO prompts(ts, source, sha, title, title_key, body) VALUES (?,?,?,?,?,?)",
 +        (ts, source, sha, title, title.casefold(), body))
@@ -2275,6 +2282,7 @@ index 0000000..6777dab
 +    elif cmd == "delete" and len(argv) == 2:
 +        db = connect()
 +        db.execute("INSERT INTO history SELECT id, unixepoch() * 1000, body FROM prompts WHERE id=?", (int(argv[1]),))
++        db.execute("INSERT OR IGNORE INTO deleted SELECT source, ts, sha FROM prompts WHERE id=?", (int(argv[1]),))
 +        out = {"deleted": db.execute("DELETE FROM prompts WHERE id=?", (int(argv[1]),)).rowcount}
 +        db.commit()
 +    elif cmd == "update" and len(argv) == 3:
