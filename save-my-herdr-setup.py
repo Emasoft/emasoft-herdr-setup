@@ -240,6 +240,10 @@ def main():
                 origin[name] = "Over9k + patch"
 
         if new:
+            rejected = sorted(str(p.relative_to(mods)) for p in mods.glob("over9k*/**/*.rej"))
+            if rejected:
+                sys.exit("Nothing saved: some of your changes did not fit the new Over9k. Apply each by hand, then delete its .rej file:\n  "
+                         + "\n  ".join(rejected))
             lost = [p.stem for p in sorted((REPO / "patches").glob("*.patch")) if not (out / "patches" / p.name).exists()]
             if lost:
                 sys.exit("Nothing saved: the new Over9k is installed but your changes to these mods are not in it: "
