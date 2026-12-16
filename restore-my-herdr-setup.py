@@ -36,10 +36,13 @@ KEEP = (".git", ".gitignore")
 def ensure_vendor():
     """vendor/over9k is unpacked from the pinned-over9k-<commit> tag of this repo. Never fetched from upstream."""
     dest = REPO / "vendor/over9k"
-    if (dest / "install.sh").is_file():
-        return
     env = (REPO / "upstream.env").read_text()
     commit = next(x.split("=", 1)[1].strip() for x in env.splitlines() if x.startswith("UPSTREAM_COMMIT="))
+    marker = dest / ".pinned-commit"
+    if marker.is_file() and marker.read_text() == commit:
+        return
+    if dest.exists():  # unpacked from another pin: a pull or a rollback changed upstream.env
+        shutil.rmtree(dest)
     tag = "pinned-over9k-" + commit[:12]
     git = ["git", "-C", str(REPO)]
     if subprocess.run([*git, "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], capture_output=True, check=False).returncode:
@@ -47,6 +50,7 @@ def ensure_vendor():
     data = subprocess.run([*git, "archive", tag, "install.sh", "LICENSE", "VERSION", "over9k"], check=True, capture_output=True).stdout  # ubs:ignore argv list, no shell
     dest.mkdir(parents=True, exist_ok=True)
     subprocess.run(["tar", "-x", "-C", str(dest)], input=data, check=True)  # ubs:ignore argv list, no shell
+    marker.write_text(commit)
 
 
 def run(*cmd, **kw):

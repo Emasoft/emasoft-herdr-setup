@@ -38,11 +38,17 @@ Other people's mods change, and a new version may break the changes made here. S
 
 To move to a newer version:
 
-1. Install the new Over9k from a git clone of it, with its own `install.sh`.
-2. Fix any incompatibilities and check that Herdr works.
-3. Run `python3 save-my-herdr-setup.py`. It tags the version you installed as the new pin and regenerates the patches against it.
-4. Review, commit, and push with the tag: `git push origin main --tags`.
-5. Run `python3 restore-my-herdr-setup.py` once, so later saves keep this pin.
+**Over9k's `install.sh` overwrites your changes to its mods and deletes the files it doesn't know, including `.git` in those mod folders.** Do the steps in order.
+
+1. Save what works now: `python3 save-my-herdr-setup.py`, commit, push. Then make a full copy, which also keeps the local git history: `cp -Rp ~/.config/herdr-app ~/herdr-app-before-update`
+2. Install the new Over9k from a git clone of it: `sh install.sh`
+3. Put your changes back on top of it, from the folder `~/.config/herdr-app/mods`: `git apply -p3 --reject <this-repo>/patches/*.patch`. A change that no longer fits is left in a `.rej` file next to its file: apply it by hand.
+4. Check that Herdr works. Copy back any `.git` you want from `~/herdr-app-before-update/mods/`.
+5. Run `python3 save-my-herdr-setup.py`. It tags the version you installed as the new pin and regenerates the patches against it. It refuses if step 3 was skipped.
+6. Review, commit, and push with the tag: `git push origin main --tags`. Never delete old pin tags.
+7. Run `python3 restore-my-herdr-setup.py` once, so later saves keep this pin.
+
+To go back to an older pin: check out the older commit of this repo and run `python3 restore-my-herdr-setup.py`.
 
 Herdr itself and the mods built into it come with the Herdr app and are not stored here. `DEPENDENCIES.md` records the Herdr version this was saved with.
 

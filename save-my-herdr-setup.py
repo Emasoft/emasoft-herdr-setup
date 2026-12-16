@@ -75,10 +75,13 @@ def stage_pinned(up, commit, new):
 def ensure_vendor():
     """vendor/over9k is unpacked from the pinned-over9k-<commit> tag of this repo. Never fetched from upstream."""
     dest = REPO / "vendor/over9k"
-    if (dest / "install.sh").is_file():
-        return
     env = (REPO / "upstream.env").read_text()
     commit = next(x.split("=", 1)[1].strip() for x in env.splitlines() if x.startswith("UPSTREAM_COMMIT="))
+    marker = dest / ".pinned-commit"
+    if marker.is_file() and marker.read_text() == commit:
+        return
+    if dest.exists():  # unpacked from another pin: a pull or a rollback changed upstream.env
+        shutil.rmtree(dest)
     tag = "pinned-over9k-" + commit[:12]
     git = ["git", "-C", str(REPO)]
     if subprocess.run([*git, "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], capture_output=True, check=False).returncode:
@@ -86,10 +89,11 @@ def ensure_vendor():
     data = subprocess.run([*git, "archive", tag, "install.sh", "LICENSE", "VERSION", "over9k"], check=True, capture_output=True).stdout  # ubs:ignore argv list, no shell
     dest.mkdir(parents=True, exist_ok=True)
     subprocess.run(["tar", "-x", "-C", str(dest)], input=data, check=True)  # ubs:ignore argv list, no shell
+    marker.write_text(commit)
 
 
 def run(*cmd, **kw):
-    return subprocess.run([str(c) for c in cmd], check=True, **kw)  # ubs:ignore argv list, no shell; source.json values are validated
+    return subprocess.run([str(c) for c in cmd], check=True, **kw)
 
 
 def mod_files(folder):
@@ -235,6 +239,12 @@ def main():
                 (out / "patches" / f"{name}.patch").write_bytes(diff)
                 origin[name] = "Over9k + patch"
 
+        if new:
+            lost = [p.stem for p in sorted((REPO / "patches").glob("*.patch")) if not (out / "patches" / p.name).exists()]
+            if lost:
+                sys.exit("Nothing saved: the new Over9k is installed but your changes to these mods are not in it: "
+                         + ", ".join(lost) + "\nRe-apply them first (see 'Pinned versions' in README.md).")
+
         # 3. Only now, with everything built and clean, replace what is in the repo.
         for name, src in (("patches", out / "patches"), ("mods", out / "mods"),
                           ("config", snap / "config"), ("assets", snap / "assets")):
@@ -244,8 +254,8 @@ def main():
         if new:
             shutil.rmtree(REPO / "vendor/over9k", ignore_errors=True)
             shutil.copytree(tmp / "vendor", REPO / "vendor/over9k")
-            run("git", "-C", REPO, "fetch", "-q", new[0], new[1])
-            run("git", "-C", REPO, "tag", "-f", "pinned-over9k-" + new[1][:12], new[1])
+            subprocess.run(["git", "-C", str(REPO), "fetch", "-q", str(new[0]), new[1]], check=True)  # ubs:ignore argv list; path and commit validated in newly_installed()
+            subprocess.run(["git", "-C", str(REPO), "tag", "-f", "pinned-over9k-" + new[1][:12], new[1]], check=True)  # ubs:ignore argv list; commit validated in newly_installed()
             print(f"New pin: tag pinned-over9k-{new[1][:12]}. Push it with: git push origin main --tags")
             (REPO / "upstream.env").write_text(
                 "# The pinned Over9k stored in vendor/over9k. Written by save-my-herdr-setup.py.\n"
