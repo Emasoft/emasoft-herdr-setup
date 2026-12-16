@@ -25,14 +25,14 @@ DIR = os.environ.get("KEEPER_DIR") or os.path.join(HOME, ".config/herdr-app/data
 STORE = os.path.join(DIR, "records.json")
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 SHELLS = {"zsh", "bash", "fish", "sh", "-zsh", "-bash"}
-# Launch flags carried over to the resumed agent. Everything else is dropped on purpose:
-# prompts must not be sent twice, and permission bypasses must be asked for again.
+# Launch flags carried over to the resumed agent: an allowlist. Prompts must not be sent twice, and
+# nothing that can loosen permissions is kept. For Claude that excludes --settings; for Codex, the
+# sandbox and approval flags and also -c and -p, which can set both.
 VALUE_FLAGS = {
-    "claude": {"--model", "--add-dir", "--settings", "--plugin-dir", "--mcp-config", "--effort", "--agent"},
-    "codex": {"-m", "--model", "-c", "--config", "-p", "--profile", "-s", "--sandbox",
-              "-a", "--ask-for-approval", "--add-dir", "--enable", "--disable"},
+    "claude": {"--model", "--add-dir", "--plugin-dir", "--mcp-config", "--effort", "--agent"},
+    "codex": {"-m", "--model"},
 }
-PLAIN_FLAGS = {"claude": {"--chrome", "--no-chrome", "--ide"}, "codex": {"--search", "--oss", "--no-alt-screen"}}
+PLAIN_FLAGS = {"claude": {"--chrome", "--no-chrome", "--ide"}, "codex": {"--oss", "--no-alt-screen"}}
 
 
 def agent_of(argv):
@@ -153,10 +153,18 @@ def live_claude_sessions():
         try:
             os.kill(int(pid), 0)
             with open(file) as f:
-                out.add(json.load(f).get("sessionId"))
+                session = json.load(f).get("sessionId")
         except (OSError, ValueError):
-            pass
+            continue
+        if is_claude(pid):
+            out.add(session)
     return out
+
+
+def is_claude(pid):
+    """A pid from a session file can belong to something else by now, above all after a reboot."""
+    r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
+    return agent_of(r.stdout.split()) == "claude" or "/claude/versions/" in r.stdout
 
 
 @contextmanager
@@ -204,6 +212,8 @@ def hibernate(address, force=False):
     d = t and describe(t)
     if not d:
         raise RuntimeError(f"{address}: no Claude Code or Codex session is running there")
+    if d["status"] == "shell" and not force:
+        raise RuntimeError(f"{address}: the agent has background commands running, which quitting would end. Stop them first, or use force")
     if d["status"] in ("working", "blocked", "busy", "waiting") and not force:
         raise RuntimeError(f"{address}: the agent is {d['status']}. Wait for it, or use force")
     with records() as data:

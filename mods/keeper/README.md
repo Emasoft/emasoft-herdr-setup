@@ -10,9 +10,11 @@ Open it with `ctrl-shift-r`.
 - A project with several sessions has the same buttons for all of them.
 - **Not running any more** lists sessions that were running when last seen and whose terminal is back at a shell, for example after a reboot.
 
-hibernate, restart and forget need a second click. An agent that is working or waiting on a question is refused; `python3 keeper.py hibernate <terminal> --force` overrides that.
+hibernate, restart and forget need a second click.
 
-Permission-bypass flags and the original prompt are never carried over to a resumed session.
+**Before you hibernate or restart:** quitting the agent loses any text typed in its input box and not sent. An agent that is working, waiting on a question, or has background commands running is refused; `python3 keeper.py hibernate <terminal> --force` overrides that and ends what it was doing.
+
+A resumed session keeps only an allowlist of launch flags. The original prompt, Claude's `--settings` and `--permission-mode`, and all of Codex's flags except the model, `--oss` and `--no-alt-screen` are dropped, so no sandbox, approval or bypass setting is carried over.
 
 Records are in `~/.config/herdr-app/data/keeper/records.json`. Over9k's sidebar refreshes them once a minute.
 

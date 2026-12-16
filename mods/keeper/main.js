@@ -125,7 +125,7 @@ export default class Keeper extends View {
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       .child(h_flex().flex_none().px(12).py(10).border_b(1).border_color(t.border)
         .child(div().flex_1().text_color(t.foreground).font_weight(700).child("Keeper"))
-        .child(div().text_size(11).text_color(t.dim).child(this.busy ?? (this.loading && !this.data ? "Reading sessions…" : "hibernate quits the agent and keeps its session"))))
+        .child(div().min_w(0).text_size(11).text_color(t.dim).child(this.busy ?? (this.loading && !this.data ? "Reading sessions…" : "hibernate and restart quit the agent: text typed but not sent is lost"))))
       .when(Boolean(this.message), (el) => el.child(div().flex_none().px(12).py(6).text_size(12).text_color(t.ansi3).child(this.message)))
       .child(v_flex().id("keeper-scroll").flex_1().min_h(0).px(4).pb(12).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         .child(v_flex().w_full().flex_none()

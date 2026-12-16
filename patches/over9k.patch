@@ -1818,10 +1818,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..6f406e5
+index 0000000..d688b53
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,798 @@
+@@ -0,0 +1,802 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -2050,19 +2050,22 @@ index 0000000..6f406e5
 +  // before comes back where it was left; one never seen, and the list after +, starts at the top.
 +  restart(cx, added = false) {
 +    if (added) this.views.clear();
-+    else if (this.rows && this.shown && this.restore === null) {
++    else if (this.rows?.length && this.shown && this.restore === null) {
 +      this.views.delete(this.shown);
 +      this.views.set(this.shown, { rows: this.rows, total: this.total, limit: this.limit, ceil: this.ceil, y: Math.round(this.list.offset().y) });
 +      if (this.views.size > 8) this.views.delete(this.views.keys().next().value);
 +    }
 +    this.grow = null; this.anchor = null; this.merge = null; this.searching = false; this.restore = null; this.reserved = false;
 +    this.shown = null;
-+    const saved = added ? null : this.views.get(this.viewKey());
++    // An empty list is never brought back: it has to be asked for again.
++    const found = added ? null : this.views.get(this.viewKey());
++    const saved = found?.rows.length ? found : null;
++    this.catchUp = false;
 +    if (saved) {
 +      ++this.seq; this.loading = false; // whatever was loading is for another list
 +      this.shown = this.viewKey();
 +      this.rows = saved.rows; this.total = saved.total; this.limit = saved.limit; this.ceil = saved.ceil;
-+      this.newer = true; // prompts may have arrived meanwhile
++      this.catchUp = true; // prompts may have arrived meanwhile
 +      this.lastY = saved.y; this.error = null;
 +      this.jump(saved.y, cx);
 +      return;
@@ -2168,7 +2171,8 @@ index 0000000..6f406e5
 +      return;
 +    }
 +    const idle = !this.loading && !this.searching && !(Date.now() < this.retryAt);
-+    if (idle && this.newer && this.sort !== "time" && this.ceil) { this.mergeNew(cx); return; }
++    // A remembered list catches up with the database too, once the jump back to its place has landed.
++    if (idle && this.ceil && this.target == null && (this.catchUp || (this.newer && this.sort !== "time"))) { this.catchUp = false; this.mergeNew(cx); return; }
 +    const y = Math.round(this.list.offset().y);
 +    // Lazy loading: the next page is fetched before the bottom comes into view.
 +    if (idle && this.rows.length < this.total && this.list.content_size().height - 3000 - height - y < 8 * height) {
@@ -2622,10 +2626,10 @@ index 0000000..6f406e5
 +}
 diff --git a/over9k/mods/over9k/prompts_db.py b/over9k/mods/over9k/prompts_db.py
 new file mode 100644
-index 0000000..79ded1e
+index 0000000..6b5297a
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts_db.py
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,418 @@
 +#!/usr/bin/env python3
 +"""Archive of the prompts the user typed into their agents, for the Prompts tab.
 +
@@ -2723,26 +2727,44 @@ index 0000000..79ded1e
 +        except sqlite3.OperationalError as e:  # another call added it first
 +            if "duplicate column" not in str(e):
 +                raise
-+    if not any(c[1] == "dup" for c in db.execute("PRAGMA table_info(prompts)")):
++    if db.execute("PRAGMA user_version").fetchone()[0] < FLAGS_VERSION:
 +        hide_bursts(db)
 +    return db
 +
 +
-+# Claude Code has written one prompt to its history thousands of times within seconds.
-+# A copy of the same text, from the same folder, this soon after the previous one is hidden, not deleted.
++# Claude Code has written one prompt to its history thousands of times within seconds. Such a run
++# (BURST_MIN or more copies of one text from one folder, each within BURST_MS of the previous) is
++# hidden except its first copy, never deleted. Fewer copies stay: two agents can both get "continue".
 +BURST_MS = 5000
++BURST_MIN = 5
++FLAGS_VERSION = 2
 +
 +
 +def hide_bursts(db):
 +    try:
 +        db.execute("BEGIN IMMEDIATE")
-+        if any(c[1] == "dup" for c in db.execute("PRAGMA table_info(prompts)")):
++        if db.execute("PRAGMA user_version").fetchone()[0] >= FLAGS_VERSION:
 +            db.rollback()  # another call did it while this one waited for the lock
 +            return
-+        db.execute("ALTER TABLE prompts ADD COLUMN dup INTEGER NOT NULL DEFAULT 0")
-+        db.execute("""UPDATE prompts SET dup = 1 WHERE fav = 0 AND id IN (
-+            SELECT id FROM (SELECT id, ts - lag(ts) OVER (PARTITION BY source, sha, project ORDER BY ts, id) AS gap
-+                            FROM prompts WHERE source != 'custom') WHERE gap <= ?)""", (BURST_MS,))
++        if any(c[1] == "dup" for c in db.execute("PRAGMA table_info(prompts)")):
++            db.execute("UPDATE prompts SET dup = 0 WHERE dup != 0")  # flagged by an older rule
++        else:
++            db.execute("ALTER TABLE prompts ADD COLUMN dup INTEGER NOT NULL DEFAULT 0")
++        db.execute("""
++            WITH gaps AS (
++              SELECT id, ts, source, sha, project,
++                     coalesce(ts - lag(ts) OVER w > :ms, 1) AS starts
++              FROM prompts WHERE source != 'custom'
++              WINDOW w AS (PARTITION BY source, sha, project ORDER BY ts, id)),
++            runs AS (
++              SELECT *, sum(starts) OVER (PARTITION BY source, sha, project ORDER BY ts, id) AS run FROM gaps),
++            sized AS (
++              SELECT id, count(*) OVER (PARTITION BY source, sha, project, run) AS size,
++                     row_number() OVER (PARTITION BY source, sha, project, run ORDER BY ts, id) AS place FROM runs)
++            UPDATE prompts SET dup = 1
++            WHERE fav = 0 AND id IN (SELECT id FROM sized WHERE size >= :min AND place > 1)""",
++            {"ms": BURST_MS, "min": BURST_MIN})
++        db.execute(f"PRAGMA user_version = {FLAGS_VERSION}")
 +        db.commit()
 +    except BaseException:
 +        db.rollback()
@@ -2761,13 +2783,23 @@ index 0000000..79ded1e
 +    sha = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
 +    if db.execute("SELECT 1 FROM deleted WHERE source=? AND ts=? AND sha=?", (source, ts, sha)).fetchone():
 +        return 0  # the user deleted it: a re-read of the history must not bring it back
-+    dup = source != "custom" and db.execute(
-+        "SELECT 1 FROM prompts WHERE ts BETWEEN ? AND ? AND source=? AND sha=? AND project=? AND ts != ? LIMIT 1",
-+        (ts - BURST_MS, ts, source, sha, project, ts)).fetchone() is not None
 +    cur = db.execute(
-+        "INSERT OR IGNORE INTO prompts(ts, source, sha, title, title_key, body, project, dup) VALUES (?,?,?,?,?,?,?,?)",
-+        (ts, source, sha, title, title.casefold(), body, project, int(dup)))
-+    return 0 if dup else cur.rowcount
++        "INSERT OR IGNORE INTO prompts(ts, source, sha, title, title_key, body, project) VALUES (?,?,?,?,?,?,?)",
++        (ts, source, sha, title, title.casefold(), body, project))
++    if not cur.rowcount or source == "custom":
++        return cur.rowcount
++    new = cur.lastrowid
++    same = "ts BETWEEN ? AND ? AND source=? AND sha=? AND project=?"
++    args = (ts - BURST_MS, ts, source, sha, project)
++    n = db.execute(f"SELECT count(*) FROM (SELECT 1 FROM prompts WHERE {same} LIMIT ?)", (*args, BURST_MIN + 1)).fetchone()[0]
++    if n < BURST_MIN:
++        return 1
++    if n == BURST_MIN:  # this copy makes it a burst: the ones before it are hidden too, except the first
++        first = db.execute(f"SELECT id FROM prompts WHERE {same} ORDER BY ts, id LIMIT 1", args).fetchone()[0]
++        db.execute(f"UPDATE prompts SET dup = 1 WHERE {same} AND fav = 0 AND id != ?", (*args, first))
++    else:
++        db.execute("UPDATE prompts SET dup = 1 WHERE id=?", (new,))
++    return 0
 +
 +
 +def update(rowid, text):

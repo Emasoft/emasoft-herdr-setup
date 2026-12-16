@@ -11,8 +11,14 @@ class Flags(unittest.TestCase):
         self.assertEqual(keeper.parse_flags("claude", argv), ["--model", "opus", "--add-dir=/x"])
 
     def test_codex_bypass_dropped(self):
-        argv = ["codex", "-m", "o3", "--dangerously-bypass-approvals-and-sandbox", "hello"]
+        argv = ["codex", "-m", "o3", "--dangerously-bypass-approvals-and-sandbox", "-s", "danger-full-access",
+                "-a", "never", "-c", "sandbox_mode=danger-full-access", "--profile", "yolo", "--sandbox=danger-full-access", "hello"]
         self.assertEqual(keeper.parse_flags("codex", argv), ["-m", "o3"])
+
+
+    def test_claude_settings_dropped(self):
+        argv = ["claude", "--settings", "{}", "--permission-mode", "bypassPermissions", "--effort", "high"]
+        self.assertEqual(keeper.parse_flags("claude", argv), ["--effort", "high"])
 
 
 class Line(unittest.TestCase):
