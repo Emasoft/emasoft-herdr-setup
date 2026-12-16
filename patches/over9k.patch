@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..a698054
+index 0000000..0e521cb
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,503 @@
+@@ -0,0 +1,510 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1710,7 +1710,8 @@ index 0000000..a698054
 +    this.ceil = 0; this.newer = false; this.restore = null; this.lastY = 0; this.mark = 0;
 +    this.list = ScrollHandle.new();
 +    try {
-+      if (localStorage.getItem("prompts.sort") === "title") this.sort = "title";
++      const sort = localStorage.getItem("prompts.sort");
++      if (sort === "title" || sort === "agent") this.sort = sort;
 +      const s = JSON.parse(localStorage.getItem("prompts.state") || "null");
 +      if (s) {
 +        this.open = new Set((s.open || []).slice(-1));
@@ -2118,8 +2119,13 @@ index 0000000..a698054
 +
 +  row(r, t, odd) {
 +    const d = new Date(r.ts), open = this.open.has(`${r.id}:${r.ts}`);
-+    return v_flex().w_full().flex_none().px(8).py(7).gap(6).rounded(8).border_b(1).border_color(t.border)
++    const project = r.project || (r.source === "custom" ? "custom prompt" : "unknown project");
++    return v_flex().w_full().flex_none().px(8).py(7).gap(4).rounded(8).border_b(1).border_color(t.border)
 +      .when(odd, (el) => el.bg("#ffffff06")).when(open, (el) => el.bg("#ffffff0d"))
++      .child(h_flex().id(`prompt-head-${r.id}`).w_full().gap(8).items_center().cursor_pointer()
++        .on_click((_e, cx) => this.toggle(r.id, cx))
++        .child(div().flex_shrink(1).min_w(0).text_size(15).font_family("Helvetica Neue").font_weight(700).text_color("#E6EBF1").child(project))
++        .when(this.sort === "agent", (el) => el.child(div().flex_none().text_size(11).text_color(t.ansi4).child(r.source))))
 +      .child(h_flex().w_full().gap(6).items_start()
 +        .child(div().id(`prompt-${r.id}`).flex_1().min_w(0).cursor_pointer()
 +          .on_click((_e, cx) => this.toggle(r.id, cx))
@@ -2172,6 +2178,7 @@ index 0000000..a698054
 +      .child(h_flex().flex_none().px(8).py(6).gap(6).items_center()
 +        .child(this.button("prompts-by-time", "Time", t, this.sort === "time", (cx) => this.sortBy("time", cx)))
 +        .child(this.button("prompts-by-title", "Title", t, this.sort === "title", (cx) => this.sortBy("title", cx)))
++        .child(this.button("prompts-by-agent", "Agent", t, this.sort === "agent", (cx) => this.sortBy("agent", cx)))
 +        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim)
 +          .child(this.rows ? `${this.total} prompt${this.total === 1 ? "" : "s"}` : "Loading…")))
 +      .when(Boolean(this.error), (el) => el.child(div().px(12).py(4).text_size(12).text_color(t.ansi1).child(this.error)))
@@ -2188,10 +2195,10 @@ index 0000000..a698054
 +}
 diff --git a/over9k/mods/over9k/prompts_db.py b/over9k/mods/over9k/prompts_db.py
 new file mode 100644
-index 0000000..937237d
+index 0000000..b0b75c8
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts_db.py
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,335 @@
 +#!/usr/bin/env python3
 +"""Archive of the prompts the user typed into their agents, for the Prompts tab.
 +
@@ -2282,10 +2289,17 @@ index 0000000..937237d
 +    db.execute("PRAGMA journal_mode=WAL")
 +    db.execute("PRAGMA synchronous=NORMAL")
 +    db.executescript(SCHEMA)
++    # project: the folder the agent was running in. Added after the first release, hence the ALTER.
++    if not any(c[1] == "project" for c in db.execute("PRAGMA table_info(prompts)")):
++        try:
++            db.execute("ALTER TABLE prompts ADD COLUMN project TEXT NOT NULL DEFAULT ''")
++        except sqlite3.OperationalError as e:  # another call added it first
++            if "duplicate column" not in str(e):
++                raise
 +    return db
 +
 +
-+def insert(db, source, ts, text, key):
++def insert(db, source, ts, text, key, project=""):
 +    body = clean(text)
 +    # "<hc from=" is one agent writing into another's terminal, not the user.
 +    if not body or body.startswith("<hc from="):
@@ -2298,8 +2312,8 @@ index 0000000..937237d
 +    if db.execute("SELECT 1 FROM deleted WHERE source=? AND ts=? AND sha=?", (source, ts, sha)).fetchone():
 +        return 0  # the user deleted it: a re-read of the history must not bring it back
 +    cur = db.execute(
-+        "INSERT OR IGNORE INTO prompts(ts, source, sha, title, title_key, body) VALUES (?,?,?,?,?,?)",
-+        (ts, source, sha, title, title.casefold(), body))
++        "INSERT OR IGNORE INTO prompts(ts, source, sha, title, title_key, body, project) VALUES (?,?,?,?,?,?,?)",
++        (ts, source, sha, title, title.casefold(), body, project))
 +    return cur.rowcount
 +
 +
@@ -2334,7 +2348,9 @@ index 0000000..937237d
 +def parse(source, rec):
 +    if source == "codex":
 +        text, ts = rec.get("text"), rec.get("ts")
-+        return (int(ts * 1000), text, text) if isinstance(text, str) and isinstance(ts, (int, float)) else None
++        if not isinstance(text, str) or not isinstance(ts, (int, float)):
++            return None
++        return int(ts * 1000), text, text, codex_cwd(rec.get("session_id"))
 +    raw, ts = rec.get("display"), rec.get("timestamp")
 +    if not isinstance(raw, str) or not isinstance(ts, (int, float)):
 +        return None
@@ -2345,8 +2361,67 @@ index 0000000..937237d
 +            got = paste_text(pastes.get(m.group(1)))
 +            return m.group(0) if got is None else got
 +        text = PASTE_REF.sub(fill, raw)
++    project = rec.get("project")
 +    # raw is the dedupe key: the expanded text changes once a paste-cache file is gone
-+    return int(ts), text, raw
++    return int(ts), text, raw, project if isinstance(project, str) else ""
++
++
++def codex_cwd(session):
++    """Codex history lines carry no folder: it is in Codex thread database, or in the session rollout file."""
++    if not isinstance(session, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", session):
++        return ""
++    home = os.path.join(HOME, ".codex")
++    names = os.listdir(home) if os.path.isdir(home) else []
++    for name in sorted((n for n in names if re.fullmatch(r"state_\d+\.sqlite", n)), reverse=True):
++        state = None
++        try:
++            state = sqlite3.connect(os.path.join(home, name), timeout=2)
++            state.execute("PRAGMA query_only=ON")
++            row = state.execute("SELECT cwd FROM threads WHERE id=?", (session,)).fetchone()
++            if row and row[0]:
++                return row[0]
++        except sqlite3.Error:
++            pass
++        finally:
++            if state:
++                state.close()
++    for top, _dirs, files in os.walk(os.path.join(home, "sessions")):
++        for name in files:
++            if name.startswith("rollout-") and name.endswith(session + ".jsonl"):
++                try:
++                    with open(os.path.join(top, name), encoding="utf-8", errors="replace") as f:
++                        meta = json.loads(f.readline())
++                    cwd = (meta.get("payload") or meta).get("cwd") or ""
++                except (OSError, ValueError, AttributeError):
++                    return ""
++                return cwd if isinstance(cwd, str) else ""
++    return ""
++
++
++def backfill():
++    """Fill in the folder of prompts archived before the project column existed. Safe to repeat."""
++    db = connect()
++    filled = 0
++    for source, file in SOURCES.items():
++        if not os.path.exists(file):
++            continue
++        rows = []
++        with open(file, "rb") as f:
++            for line in f:
++                try:
++                    got = parse(source, json.loads(line.decode("utf-8", "replace")))
++                except (ValueError, AttributeError):
++                    continue
++                if got and got[3]:
++                    sha = hashlib.sha256(got[2].encode("utf-8", "surrogatepass")).hexdigest()
++                    rows.append((got[3], source, got[0], sha))
++        for start in range(0, len(rows), 5000):
++            cur = db.executemany(
++                "UPDATE prompts SET project=? WHERE source=? AND ts=? AND sha=? AND length(project)=0", rows[start:start + 5000])
++            filled += cur.rowcount
++            db.commit()
++    empty = db.execute("SELECT count(*) FROM prompts WHERE length(project)=0 AND source != ?", ("custom",)).fetchone()[0]
++    return {"filled": filled, "without_project": empty}
 +
 +
 +def sync():
@@ -2407,21 +2482,31 @@ index 0000000..937237d
 +        where.insert(0, "id IN (SELECT rowid FROM fts WHERE fts MATCH ?)")
 +        args.insert(0, " AND ".join(long_terms))
 +    cond = ("WHERE " + " AND ".join(where)) if where else ""
-+    order = "title_key, ts DESC" if sort == "title" else "ts DESC, id DESC"
 +    total = db.execute(f"SELECT count(*) FROM prompts {cond}", args).fetchone()[0]
 +    # The body comes along so that expanding a row needs no second call; huge ones are fetched on demand.
-+    rows = db.execute(
-+        f"SELECT id, ts, title, fav, CASE WHEN length(body) <= 200000 THEN body END FROM prompts {cond} ORDER BY {order} LIMIT ?",
-+        [*args, int(limit)]).fetchall()
++    cols = "id, ts, title, fav, source, project, CASE WHEN length(body) <= 200000 THEN body END AS text"
++    if sort == "agent":
++        # The newest `limit` of each agent: with one plain limit, Claude's rows would hide all the others.
++        sql = (f"SELECT id, ts, title, fav, source, project, text FROM (SELECT {cols}, "
++               f"row_number() OVER (PARTITION BY source ORDER BY ts DESC, id DESC) AS n FROM prompts {cond}) "
++               "WHERE n <= ? ORDER BY source, ts DESC, id DESC")
++    else:
++        order = "title_key, ts DESC" if sort == "title" else "ts DESC, id DESC"
++        sql = f"SELECT {cols} FROM prompts {cond} ORDER BY {order} LIMIT ?"
++    rows = db.execute(sql, [*args, int(limit)]).fetchall()
 +    top = db.execute("SELECT coalesce(max(id), 0) FROM prompts").fetchone()[0]
 +    return {"total": total, "max": top,
-+            "rows": [{"id": i, "ts": ts, "title": title, "fav": bool(fav), "body": body} for i, ts, title, fav, body in rows]}
++            "rows": [{"id": i, "ts": ts, "title": title, "fav": bool(fav), "source": source,
++                      "project": os.path.basename(project.rstrip("/")), "body": body}
++                     for i, ts, title, fav, source, project, body in rows]}
 +
 +
 +def main(argv):
 +    cmd = argv[0] if argv else ""
 +    if cmd == "sync":
 +        out = sync()
++    elif cmd == "backfill":
++        out = backfill()
 +    elif cmd == "search" and len(argv) in (5, 6):
 +        out = search(argv[1], argv[2], argv[3], argv[4] == "fav", int(argv[5]) if len(argv) == 6 else 0)
 +    elif cmd == "get" and len(argv) == 2:
