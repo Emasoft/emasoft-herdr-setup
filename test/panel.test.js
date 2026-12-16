@@ -4,18 +4,22 @@ import assert from "node:assert/strict";
 import module from "node:module";
 import { before, beforeEach, describe, mock, test } from "node:test";
 import { FILE, INSTALL } from "../mods/subagents/limits.js";
+import { Prompts } from "../mods/subagents/prompts.js";
 import { WHY } from "../mods/subagents/reader-windows.js";
 
 const HERDR = ["gpui-kit", "gpui-base", "herdr"];
 module.registerHooks?.({ resolve: (name, context, next) => (HERDR.includes(name) ? { url: import.meta.url, shortCircuit: true } : next(name, context)) });
 
 // gpui-kit and gpui-base. An element keeps the last arguments of every call.
+/** Herdr throws at half of a character, and then nothing of the panel is drawn. */
+const whole = (value) => { if (typeof value === "string") assert.ok(value.isWellFormed(), "half of a character"); };
 function element(path) {
   const node = { path, calls: {}, kids: [] };
   const add = (kids) => { for (const kid of kids) { assert.ok(kid != null, "nothing empty is drawn"); node.kids.push(kid.node ?? kid); } };
   const self = new Proxy({}, { get: (_, name) => {
     if (name === "node") return node;
     return (...args) => {
+      args.flat().forEach(whole);
       if (name === "when") { if (args[0]) args[1](self); }
       else if (name === "child") add(args);
       else if (name === "children") add(args[0]);
@@ -27,11 +31,12 @@ function element(path) {
 }
 export class View {}
 export const div = () => element(), h_flex = div, v_flex = div, svg = element;
+export const Button = { new: (id) => element().id(id) };
 export const PathBuilder = { stroke: div };
 globalThis.window = { paint_path: div };
 
 // herdr
-let saved, zoom, claude, now, limitsFile, reads, visible, tabInFront, system, noWindow, wsl, runs, watches, check, userHome;
+let saved, zoom, claude, alsoOpen, now, limitsFile, reads, visible, tabInFront, system, noWindow, wsl, runs, watches, check, userHome;
 const open = new Set(); // The panels on screen.
 const redrawAll = () => { for (const panel of open) panel.dirty = true; };
 export const checking = () => false, closeOverlay = () => {}, run = () => {}, home = () => userHome, props = () => ({ tab: "s1" });
@@ -43,7 +48,7 @@ export const exec = (command, args, options) => {
   if (args.at(-1) === WHY && !runs.length) return Promise.resolve({ code: 0, stdout: `${check}\r\n`, stderr: "" });
   return new Promise((done) => runs.push({ command, args, options, done }));
 };
-export const terminals = () => { onWindows("terminals()"); return [{ address: "t1", pid: 10, foreground: { pid: 12 } }]; };
+export const terminals = () => { assert.ok(!wsl, "another system's processes"); return [{ address: "t1", pid: 10, foreground: { pid: 12 } }]; };
 export const appHome = () => "C:\\Users\\me\\.config\\herdr-app";
 export const watchFolder = (path) => {
   onWindows("watching");
@@ -53,7 +58,7 @@ export const watchFolder = (path) => {
   return watch;
 };
 export const focused = () => ({ tab: tabInFront }), window = () => (noWindow ? null : { visible, platform: system }), settings = () => ({ zoom, wsl });
-export const panes = () => (claude ? [{ tab: "s1", app: "claude-code", terminal: "t1", title: "✳ Add export", focused: true }] : []);
+export const panes = () => [...(claude ? [{ tab: "s1", app: "claude-code", terminal: "t1", title: "✳ Add export", focused: true }] : []), ...alsoOpen];
 export const theme = () => new Proxy({}, { get: (_, color) => color });
 export const shared = (key) => saved[key];
 /** Like Herdr's: null without a file, and it rejects one it can't read. */
@@ -78,13 +83,21 @@ let Subagents;
 /** A panel in a window of this size, in window pixels. `above` and `below` are the heights of what is around the chart, before zoom. */
 class Panel {
   constructor({ width = 500, height = 900, above = 36, below = 90 } = {}) {
-    Object.assign(this, { width, height, above, below, data: session(), timers: [], later: [], copied: [], jobs: [], collects: 0, told: {}, wholes: [], dirty: true });
-    this.cx = { notify: () => { this.dirty = true; }, spawn: (job) => this.jobs.push(job), write_to_clipboard: (text) => this.copied.push(text),
+    Object.assign(this, { width, height, above, below, data: session(), timers: [], later: [], copied: [], jobs: [], collects: 0, told: {}, wholes: [], dirty: true, asks: [], typed: "", stamp: 1 });
+    this.cx = { notify: () => { this.dirty = true; }, spawn: (job) => this.jobs.push(job), write_to_clipboard: (text) => { whole(text); this.copied.push(text); },
       timer: { every: (_ms, job) => this.timers.push(job), after: (_ms, job) => this.later.push(job) } };
     this.view = new Subagents();
     this.view.init({}, this.cx);
-    if (claude && system === "macos") this.view.session.collector = { collect: async () => { this.collects++; return this.data; } };
+    if (claude && system === "macos") this.view.session.collector = this.collector();
     open.add(this);
+  }
+
+  /** A stand-in for the one of macOS, with the real Prompts. `typed` has its lines, or is a promise of them. */
+  collector() {
+    const prompts = new Prompts({ now: () => now, ask: (file) => { this.asks.push(file.path); return this.typed; } });
+    const transcript = () => ({ session: this.data.session.id, file: { path: `${this.data.session.id}.jsonl`, stamp: String(this.stamp), size: 1, inode: "1" } });
+    return { prompts, collect: async () => { this.collects++; return this.data; }, showMessages: (on) => prompts.turn(on),
+      readMessages: () => prompts.read(this.data.session ? transcript() : null) };
   }
 
   /** Draws until nothing asks for more. Like Herdr, it reports a size when it changes in window pixels. */
@@ -155,7 +168,7 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
   });
   beforeEach(() => {
     [saved, zoom, claude, now, limitsFile, reads, visible, tabInFront] = [{}, 1, true, START, null, [], true, "s1"];
-    noWindow = false;
+    [noWindow, alsoOpen] = [false, []];
     [system, wsl, runs, watches, check, userHome] = ["macos", undefined, [], new Set(), "failed", "/home/me"];
     open.clear();
   });
@@ -164,7 +177,7 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
     const one = await panel(), two = await panel({ width: 900 });
     one.click("settings");
     one.click("switch-limits");
-    assert.deepEqual(saved["subagents.sections"], [{ id: "agents", on: true }, { id: "limits", on: false }, { id: "usage", on: true }]);
+    assert.deepEqual(saved["subagents.sections"], [{ id: "agents", on: true }, { id: "limits", on: false }, { id: "usage", on: true }, { id: "messages", on: false }]);
     assert.deepEqual(one.parts, ["Sections", "Agents", "chart", "details", "Model usage"]);
     assert.deepEqual(two.parts, ["Agents", "chart", "details", "Model usage"], "its own settings stay closed");
     assert.deepEqual((await panel()).parts, two.parts, "a new panel");
@@ -192,11 +205,11 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
     const one = await panel();
     one.click("settings");
     assert.equal(find(one.root, "up-agents"), undefined, "already first");
-    assert.equal(find(one.root, "down-usage"), undefined, "already last");
+    assert.equal(find(one.root, "down-messages"), undefined, "already last");
     one.click("down-agents");
-    assert.deepEqual(savedOrder(), ["limits", "agents", "usage"]);
+    assert.deepEqual(savedOrder(), ["limits", "agents", "usage", "messages"]);
     one.click("up-usage");
-    assert.deepEqual(savedOrder(), ["limits", "usage", "agents"]);
+    assert.deepEqual(savedOrder(), ["limits", "usage", "agents", "messages"]);
     for (const way of ["up", "down"]) {
       const { calls, kids } = find(one.root, `${way}-usage`);
       assert.deepEqual([calls.accessibility_label[0], kids[0].path], [`Move Model usage ${way}`, `mods/subagents/${way}.svg`]);
@@ -432,6 +445,270 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
     assert.deepEqual(heard("switch-agents"), ["switch", "Agents: off"]);
   });
 
+  // --- Your messages.
+
+  const SECRET = "only-a-made-up-message", P = (seconds, text, { kind = "message", images = 0, long = 0 } = {}) => `P\t${new Date(START + seconds * 1000).toISOString()}\t${kind}\t${images}\t${long}\t${text}\n`;
+  const turn = (on) => setShared("subagents.sections", ["agents", "limits", "usage", "messages"].map((id) => ({ id, on: id !== "messages" || on })));
+  const OTHER = { tab: "s3", terminal: "t0", title: "" };
+  /** Everything the panel remembers and has drawn. */
+  const holds = (one, words) => { const { sessions, view, key, copied } = one.view; return JSON.stringify([[...sessions.all.values()].map(({ collector }) => (collector?.collector ?? collector)?.prompts), view, key, copied]).includes(words) || text(one.root).includes(words); };
+
+  test("Your messages is off, and reads nothing, until it's turned on. A reset turns it off again", async () => {
+    for (const before of [undefined, "damaged", [{ id: "messages", on: "yes" }], [{ id: "usage", on: true }, { id: "agents", on: false }, { id: "limits", on: true }]]) {
+      saved["subagents.sections"] = before;
+      const one = await panel();
+      one.typed = P(1, SECRET);
+      for (let i = 0; i < 3; i++) (await one.read()).draw();
+      assert.deepEqual([one.asks, one.parts.includes("Your messages"), holds(one, SECRET)], [[], false, false], JSON.stringify(before));
+      one.click("settings");
+      one.click("switch-messages");
+      (await one.read()).draw();
+      assert.deepEqual([one.asks, one.parts.includes("Your messages"), holds(one, SECRET)], [["s.jsonl"], true, true]);
+      one.click("reset-sections");
+      assert.deepEqual([saved["subagents.sections"].at(-1), holds(one, SECRET)], [{ id: "messages", on: false }, false]);
+      one.view.close(one.cx);
+      open.clear();
+    }
+  });
+
+  test("settings that can't be read turn Your messages off", async () => {
+    turn(true);
+    const one = await panel();
+    one.typed = P(1, SECRET);
+    one.stamp++;
+    (await one.read()).draw();
+    assert.ok(holds(one, SECRET));
+    saved = { get "subagents.sections"() { throw new Error("damaged"); } };
+    (await one.read()).draw();
+    assert.deepEqual([holds(one, SECRET), one.parts[0]], [false, "Agents"]);
+  });
+
+  test("turning it off in one panel drops the text in all, also in a hidden one that Herdr doesn't draw", async () => {
+    turn(true);
+    const panels = [];
+    for (let i = 0; i < 2; i++) {
+      const one = new Panel();
+      one.typed = P(1, SECRET);
+      one.draw();
+      panels.push((await one.read()).draw());
+    }
+    const [one, other] = panels;
+    // A terminal it showed before, whose text is still there.
+    alsoOpen = [OTHER];
+    const former = other.view.sessions.get("t0");
+    former.collector = other.collector();
+    former.collector.showMessages(true);
+    await former.collector.readMessages();
+    assert.ok(panels.every((each) => holds(each, SECRET)) && former.collector.prompts.messages.length === 1);
+    for (const hide of [() => { tabInFront = "s2"; }, () => { visible = false; }]) hide();
+    open.delete(other);
+    other.asks = [];
+    one.click("settings");
+    one.click("switch-messages");
+    assert.equal(holds(one, SECRET), false);
+    for (const job of other.timers) job(other.cx);
+    assert.deepEqual([other.view.sessions.all.size, other.asks, other.dirty], [2, [], true]);
+    assert.equal(holds(other.draw(), SECRET), false);
+  });
+
+  test("what was typed in a terminal that closes is gone, also while the panel is hidden", async () => {
+    const one = await typing(P(1, SECRET)), former = one.view.sessions.get("t0");
+    [former.collector, alsoOpen] = [one.collector(), [OTHER, { tab: "s1", mod: "subagents" }]];
+    tabInFront = "s2";
+    for (const job of one.timers) job(one.cx);
+    assert.deepEqual([one.view.sessions.all.size, holds(one, SECRET)], [2, true]);
+    [alsoOpen, claude] = [alsoOpen.slice(1), false];
+    for (const job of one.timers) job(one.cx);
+    assert.deepEqual([[...one.view.sessions.all.keys()], holds(one.draw(), SECRET)], [[undefined], false]);
+    [claude, tabInFront] = [true, "s1"];
+    for (const job of one.timers) job(one.cx);
+    assert.equal(one.view.terminal, "t1", "and back");
+  });
+
+  test("turning it off throws away a read that is still going", async () => {
+    turn(true);
+    const one = new Panel().draw();
+    let answer;
+    one.typed = new Promise((done) => { answer = done; });
+    const reading = one.read();
+    while (!one.asks.length) await new Promise(setImmediate);
+    turn(false);
+    one.draw();
+    answer(P(1, SECRET));
+    await reading;
+    assert.deepEqual([holds(one.draw(), SECRET), one.view.session.collector.prompts.state], [false, null]);
+  });
+
+  /** A panel with the section on and these messages. `say` gives it others. */
+  async function typing(lines, options) {
+    turn(true);
+    const one = new Panel(options);
+    const say = async (next) => { one.typed = next; one.stamp++; (await one.read()).draw(); };
+    one.draw();
+    await say(lines);
+    return Object.assign(one, { say });
+  }
+  const idOf = (seconds) => `${new Date(START + seconds * 1000).toISOString()}#0`;
+  const listed = (one) => all(one.root).map(({ calls }) => calls.id?.[0]).filter((id) => id?.startsWith("message-")).map((id) => (Date.parse(id.slice(8, -2)) - START) / 1000);
+  const row = (one, seconds) => find(one.root, `message-${idOf(seconds)}`), copyOf = (one, seconds) => find(one.root, `copy-${idOf(seconds)}`);
+  const many = (count) => Array.from({ length: count }, (_, i) => P(i + 1, `Message ${i + 1}.`)).join("");
+  const clockOf = (seconds) => new Date(START + seconds * 1000).toTimeString().slice(0, 5);
+
+  test("the latest 5 messages with their times, all of them, and back", async () => {
+    const one = await typing(many(31));
+    assert.deepEqual(listed(one), [31, 30, 29, 28, 27]);
+    assert.equal(text(row(one, 31)), `Message 31.${clockOf(31)}`);
+    assert.equal(text(find(one.root, "all-messages")), "Show all 31");
+    one.click("all-messages");
+    assert.deepEqual([listed(one).length, listed(one).at(-1), text(find(one.root, "all-messages"))], [31, 1, "Show last 5"]);
+    one.click("all-messages");
+    assert.equal(listed(one).length, 5);
+    await one.say(many(5));
+    assert.equal(find(one.root, "all-messages"), undefined);
+  });
+
+  test("a click opens a message and another closes it, and Copy gives its exact text", async () => {
+    const WHOLE = 'First "line"\n\n\tthen <b>this</b> https://example.com/' + "x".repeat(3000), one = await typing(P(1, JSON.stringify(WHOLE).slice(1, -1).replaceAll('\\"', "\u0001")) + P(2, "Other"));
+    const isOpen = () => text(row(one, 1)).length > 2000;
+    assert.deepEqual([isOpen(), copyOf(one, 1)], [false, undefined]);
+    assert.match(text(row(one, 1)), /^First "line" then <b>this<\/b> https/);
+    const [words] = row(one, 1).kids;
+    assert.deepEqual([words.calls.max_h[0], words.calls.line_height[0], "overflow_hidden" in words.calls, words.calls.min_w[0]], [36, "18px", true, 0], "two lines");
+    one.click(`message-${idOf(1)}`);
+    assert.equal(text(row(one, 1)), WHOLE.replace("\t", "    "));
+    assert.ok(!("max_h" in row(one, 1).kids[0].calls));
+    assert.equal(find(row(one, 1), `copy-${idOf(1)}`), undefined, "a click on Copy isn't one on the message");
+    one.click(`copy-${idOf(1)}`);
+    assert.deepEqual([one.copied, isOpen()], [[WHOLE], true]);
+    one.click(`message-${idOf(1)}`);
+    assert.deepEqual([isOpen(), copyOf(one, 1)], [false, undefined]);
+  });
+
+  test("only the button that was clicked says Copied", async () => {
+    const one = await typing(P(1, "Same") + P(2, "Same"));
+    for (const seconds of [1, 2]) one.click(`message-${idOf(seconds)}`);
+    const labels = () => [copyOf(one, 1), copyOf(one, 2), find(one.root, "copy-install")].map(text);
+    for (const [id, said] of [[`copy-${idOf(1)}`, ["Copied", "Copy", "Copy"]], [`copy-${idOf(2)}`, ["Copy", "Copied", "Copy"]], ["copy-install", ["Copy", "Copy", "Copied"]]]) {
+      one.click(id);
+      assert.deepEqual(labels(), said);
+    }
+    one.later.at(-1)(one.cx);
+    one.draw();
+    assert.deepEqual(labels(), ["Copy", "Copy", "Copy"]);
+  });
+
+  test("an open message stays open when others arrive, and is forgotten with another session", async () => {
+    const one = await typing(many(5));
+    one.click(`message-${idOf(1)}`);
+    await one.say(many(9));
+    assert.deepEqual([listed(one), Boolean(copyOf(one, 1))], [[9, 8, 7, 6, 5, 1], true]);
+    one.data = { ...session(), session: { id: "other", startedAt: START, status: "idle" } };
+    await one.say(many(6));
+    assert.deepEqual([listed(one), copyOf(one, 1)], [[6, 5, 4, 3, 2], undefined]);
+  });
+
+  test("another session's messages are gone before its own are read", async () => {
+    const one = await typing(P(1, SECRET));
+    let answer;
+    one.typed = new Promise((done) => { answer = done; });
+    one.data = { ...session(), session: { id: "other", startedAt: START, status: "idle" } };
+    const reading = one.read();
+    while (one.asks.length < 2) await new Promise(setImmediate);
+    assert.ok(!holds(one.draw(), SECRET) && has(one, "Loading…"));
+    answer(P(1, "Mine"));
+    await reading;
+    assert.ok(has(one.draw(), "Mine"));
+  });
+
+  test("Show all closes nothing, and going back to the latest 5 does", async () => {
+    const one = await typing(many(9));
+    one.click(`message-${idOf(9)}`);
+    one.click("all-messages");
+    assert.deepEqual([listed(one).length, Boolean(copyOf(one, 9))], [9, true]);
+    one.click(`message-${idOf(1)}`);
+    one.click("all-messages");
+    assert.deepEqual([listed(one), copyOf(one, 9)], [[9, 8, 7, 6, 5], undefined]);
+  });
+
+  test("half of a character never reaches Herdr, whatever is cut", async () => {
+    const one = await typing(P(1, `${"a".repeat(99)}😀`) + P(2, "half \\ud83d") + P(3, `${"a".repeat(999)}😀 b`));
+    assert.ok(row(one, 1).calls.accessibility_label[0].endsWith(`: ${"a".repeat(99)}`));
+    for (const seconds of [1, 2, 3]) one.click(`message-${idOf(seconds)}`);
+    one.click(`copy-${idOf(2)}`);
+    assert.deepEqual(one.copied, ["half \ufffd"]);
+  });
+
+  test("what could mislead shows as a mark in the preview, the open text and the label, and Copy is exact", async () => {
+    const TEXT = "rm \u202egpj.exe", SEEN = "rm \ufffdgpj.exe", one = await typing(P(1, TEXT));
+    assert.equal(text(row(one, 1)), SEEN + clockOf(1));
+    one.click(`message-${idOf(1)}`);
+    one.click(`copy-${idOf(1)}`);
+    assert.deepEqual([text(row(one, 1)), row(one, 1).calls.accessibility_label[0].split(": ")[1], one.copied], [SEEN, SEEN, [TEXT]]);
+  });
+
+  test("commands are in the terminal's font, and images and long texts say what they are", async () => {
+    const one = await typing(P(1, "/model opus", { kind: "command" }) + P(2, "!ls -a", { kind: "shell" }) + P(3, "Look", { images: 2 }) + P(4, "", { images: 1 }) + P(5, "", { long: 1 }) + "P\t\tmessage\t0\t0\tNo time\n");
+    one.click("all-messages");
+    const font = (seconds) => row(one, seconds).kids[0].calls.font_family?.[0];
+    assert.deepEqual([1, 2, 3].map((seconds) => [text(row(one, seconds)), font(seconds)]), [[`/model opus${clockOf(1)}`, "JetBrains Mono"], [`!ls -a${clockOf(2)}`, "JetBrains Mono"], [`Look${clockOf(3)}2 images`, undefined]]);
+    assert.ok(has(one, `Too long to show here${clockOf(5)}Image${clockOf(4)}Look`));
+    assert.deepEqual([row(one, 4), row(one, 5)], [undefined, undefined], "nothing to open or copy");
+    assert.equal(text(find(one.root, "message-#0")), "No time");
+    one.click("message-#0");
+    assert.ok(has(one, "No timeCopy"));
+  });
+
+  test("what Your messages says without any, and the rest goes on", async () => {
+    const says = (one, words) => assert.ok(has(one, words) && has(one, "Plan limits") && has(one, "Model usage"), words);
+    const one = await typing("");
+    says(one, "Nothing typed in this session yet.");
+    one.typed = null;
+    for (let i = 0; i < 3; i++) { one.stamp++; now += 10000; (await one.read()).draw(); }
+    says(one, "Can't read your messages.");
+    assert.ok(find(one.root, "box-main"));
+    claude = false;
+    says(await typing(""), "No Claude Code session in this tab.");
+  });
+
+  test("with Your messages on, the whole panel scrolls, so opening one moves nothing above it", async () => {
+    for (const order of [["messages", "agents", "limits", "usage"], ["agents", "limits", "usage", "messages"]]) for (const width of [280, 1200]) {
+      const one = await typing(P(1, "x".repeat(5000)), { width, height: 900 });
+      setShared("subagents.sections", order.map((id) => ({ id, on: true })));
+      one.draw();
+      const check = () => { assert.equal(one.whole, true); assert.equal(find(one.root, "subagents-chart"), undefined); };
+      check();
+      one.click(`message-${idOf(1)}`);
+      Object.assign(one, { above: 2000, below: 2000, dirty: true });
+      one.draw();
+      check();
+      assert.ok(all(find(one.root, "subagents-body")).every(({ calls }, i) => !i || !Object.keys(calls).some((call) => /scroll/.test(call))), "nothing inside scrolls");
+      turn(false);
+      Object.assign(one, { above: 36, below: 90, dirty: true });
+      one.draw();
+      assert.equal(one.whole, false, "a chart can scroll by itself again");
+    }
+  });
+
+  test("a screen reader hears which message a button is for", async () => {
+    const one = await typing(P(1, "Fix this")), heard = (node) => node.calls.accessibility_label[0];
+    assert.equal(heard(row(one, 1)), `Open message from ${clockOf(1)}: Fix this`);
+    one.click(`message-${idOf(1)}`);
+    assert.deepEqual([heard(row(one, 1)), heard(copyOf(one, 1))], [`Close message from ${clockOf(1)}: Fix this`, `Copy message from ${clockOf(1)}`]);
+  });
+
+  test("a hidden panel doesn't read what was typed, also if it's hidden while it reads the agents", async () => {
+    turn(true);
+    const one = new Panel().draw(), { collector } = one.view.session, { collect } = collector;
+    collector.collect = () => { tabInFront = "s2"; return collect(); };
+    await one.read();
+    await one.read();
+    assert.deepEqual([one.collects, one.asks], [2, []], "both started while it could be seen");
+    Object.assign(collector, { collect });
+    tabInFront = "s1";
+    await one.read();
+    assert.equal(one.asks.length, 1);
+  });
+
   // --- On Windows, where a run is PowerShell.
 
   const UUID = "11111111-1111-4111-8111-111111111111", TRANSCRIPT = `./-p/${UUID}.jsonl`, AGENT = `./-p/${UUID}/subagents/agent-a1`;
@@ -456,6 +733,24 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
     [...watches][1].changed(`\\\\?\\C:\\Users\\me\\.claude\\projects\\-p\\${UUID}.jsonl`);
     await one.pass(1000);
     assert.equal(runs.length, 2, "a change");
+  });
+
+  test("Windows: the runs ask for what you typed only while the section is on", async () => {
+    const one = await onWindows(), asks = () => runs.at(-1).args.includes("-Prompts");
+    answer(OUTPUT);
+    await one.pass(20000);
+    assert.deepEqual([runs.length, asks()], [1, false]);
+    turn(true);
+    await one.pass(1000);
+    assert.deepEqual([runs.length, asks()], [2, true], "at once");
+    answer(`${OUTPUT}${P(1, SECRET)}M\t${TRANSCRIPT}\t0\n`);
+    await one.pass(1000);
+    assert.equal(holds(one, SECRET), true);
+    turn(false);
+    assert.equal(holds(one.draw(), SECRET), false);
+    [...watches][1].changed(`C:\\Users\\me\\.claude\\projects\\-p\\${UUID}.jsonl`);
+    await one.pass(10000);
+    assert.deepEqual([runs.length, asks()], [3, false]);
   });
 
   test("only on Windows, Plan limits says that the plugin's command needs Git", async () => {

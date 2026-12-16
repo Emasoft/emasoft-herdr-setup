@@ -2,10 +2,11 @@
 // comes in as an argument. They all print the same lines, described in docs/reader.md, and this file parses them.
 import { branchName } from "./branches.js";
 import { statusOf } from "./model.js";
+import { Prompts } from "./prompts.js";
 
 export const RUN_MS = 10000;
-const EXEC_MS = RUN_MS - 500; // A script that hangs fails before its run is dropped, so the failure counts.
-const FAILURES = 3; // In a row, before a good result is given up.
+export const EXEC_MS = RUN_MS - 500; // A script that hangs fails before its run is dropped, so the failure counts.
+export const FAILURES = 3; // In a row, before a good result is given up.
 export const BIG = 20e6, BIG_MS = 10000; // Reading a big transcript again on every refresh would keep a core busy.
 const TERMINAL = /^t[0-9a-z]+$/;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -15,18 +16,22 @@ const EMPTY = { first: null, last: null, models: {}, tool: null, reply: null, co
 
 const text = (value) => (typeof value === "string" && value ? value : null);
 const time = (value) => Date.parse(value) || null;
-// The scripts take JSON's escapes out of the way as control characters, which JSON itself can't contain.
-const decode = (raw = "") => {
-  try { return text(JSON.parse(`"${raw.replaceAll("\u0001", '\\"').replaceAll("\u0002", "\\\\")}"`)); } catch { return null; }
+// The scripts take JSON's escapes out of the way as control characters, which JSON itself can't contain. Half of a
+// character, which an escape can be, becomes U+FFFD: Herdr draws nothing at all if one text has it.
+export const decode = (raw = "") => {
+  try { return text(JSON.parse(`"${raw.replaceAll("\u0001", '\\"').replaceAll("\u0002", "\\\\")}"`)?.replace(/\p{Cs}/gu, "\ufffd")); } catch { return null; }
 };
 
-/** The session a terminal shows: undefined when Claude isn't there, null when its files can't be understood. */
+/** The session a terminal shows: undefined when Claude isn't there, null when its files can't be understood. It is
+ *  `unsure` if another one may be the terminal's just as well. */
 export function pickSession(registry) {
   // `claude -p` run inside the session has the same terminal, but another entrypoint.
-  const [entry] = registry.filter((entry) => entry?.entrypoint === "cli" && UUID.test(entry.sessionId) && Number.isFinite(entry.startedAt))
+  const all = registry.filter((entry) => !text(entry?.entrypoint) || entry.entrypoint === "cli");
+  const [entry] = all.filter((entry) => entry?.entrypoint === "cli" && UUID.test(entry.sessionId) && Number.isFinite(entry.startedAt))
     .sort((a, b) => a.startedAt - b.startedAt);
-  if (entry) return { id: entry.sessionId, startedAt: entry.startedAt, status: text(entry.status) };
-  return registry.some((entry) => !text(entry?.entrypoint) || entry.entrypoint === "cli") ? null : undefined;
+  if (!entry) return all.length ? null : undefined;
+  const unsure = all.some((each) => each?.sessionId !== entry.sessionId);
+  return { id: entry.sessionId, startedAt: entry.startedAt, status: text(entry.status), ...(unsure && { unsure }) };
 }
 
 export function parseList(stdout) {
@@ -88,13 +93,19 @@ export class Collector {
     this.reader = reader;
     this.now = now;
     this.session = "";
+    // For Prompts: { session, file }, where `file` is null until the main transcript exists. Null without a session, and
+    // `unsure` instead of a file if nobody knows whether it's this terminal's. It isn't in the result, which would then
+    // change with every line Claude writes.
+    this.transcript = null;
+    /** What was typed in the session, for "Your messages". It reads and keeps nothing until it's turned on. */
+    this.prompts = new Prompts({ now, ask: reader.messages ? (file, options) => reader.messages(file, options) : null });
     this.failures = 0;
     this.files = new Map(); // path -> { stamp, size, inode, at, data, failures }
     this.agents = new Map(); // id -> the fields used from its meta.json
     this.owed = null; // While the runs have no time for everything: the paths that none of them has read yet.
     /** What the last run left unread: whether something failed, whether the next one can go on with what there was no time
-     *  for, and from when on a big transcript can be read again. */
-    this.left = { failed: false, more: false, big: null };
+     *  for, from when on a big transcript can be read again, and whether there was no time for the messages. */
+    this.left = { failed: false, more: false, big: null, messages: false };
   }
 
   /** Null when there is nothing new to say: not visible, a run is still going, or this run was dropped. The same
@@ -105,11 +116,17 @@ export class Collector {
   async collect(terminal, { visible = true } = {}) {
     const started = this.now();
     if (!visible || (this.run && started - this.run.started < RUN_MS)) return null;
-    const run = (this.run = { started });
+    const run = (this.run = { started, asked: this.prompts.begin(this.transcript) });
     let result;
-    try { result = await this.read(terminal); } catch { result = { state: "unreadable" }; }
+    try { result = await this.read(terminal, run); } catch { result = { state: "unreadable" }; }
     if (this.run !== run) return null; // It took too long, and another run took over.
     this.run = null;
+    // Also when something else couldn't be read.
+    if (run.transcript !== undefined) {
+      this.transcript = run.transcript;
+      if (run.asked) this.prompts.take(run.asked, run.transcript, run.messages);
+      this.prompts.follow(run.transcript); // At once: a hidden panel won't call readMessages().
+    }
     const isGood = Boolean(this.good) && this.good.terminal === terminal && this.good.session === this.session;
     if (result.state === "loading") {
       this.failures = 0;
@@ -120,7 +137,13 @@ export class Collector {
       this.good = { terminal, session: this.session };
     } else if (isGood && ++this.failures < FAILURES) {
       return this.result;
-    } else this.good = null;
+    } else {
+      this.good = null;
+      if (run.transcript === undefined) { // Nobody knows any more which session it is.
+        this.transcript = null;
+        this.prompts.follow(null);
+      }
+    }
     const key = JSON.stringify(result);
     if (key !== this.key) { this.key = key; this.result = result; }
     return this.result;
@@ -137,23 +160,40 @@ export class Collector {
     return this.result;
   }
 
-  async read(terminal) {
-    if (!TERMINAL.test(terminal)) return { state: "none" };
+  /** Turns "Your messages" on or off. True if that is a change. */
+  showMessages(on) {
+    return this.prompts.turn(on);
+  }
+
+  /** Call it after each collect(), without waiting for it: what was typed may take a run of its own. True when `prompts`
+   *  may have something new to show. */
+  readMessages() {
+    return this.prompts.read(this.transcript);
+  }
+
+  async read(terminal, run) {
+    if (!TERMINAL.test(terminal)) { run.transcript = null; return { state: "none" }; }
     const at = this.now(), { branches } = this.reader;
     const known = new Map([...this.files].map(([path, { stamp, size, inode, at: before }]) => [path, { stamp, size, inode, recent: Math.abs(at - before) < BIG_MS }]));
     const timeLeft = () => Math.min(EXEC_MS, Math.max(1, this.run.started + EXEC_MS - this.now())); // The clock may have gone back.
-    this.left = { failed: true, more: false, big: null };
-    const seen = await this.reader.refresh(terminal, { session: this.session, known, timeLeft, owed: this.owed });
+    this.left = { failed: true, more: false, big: null, messages: false };
+    const seen = await this.reader.refresh(terminal, { session: this.session, known, timeLeft, owed: this.owed, messages: run.asked && { due: run.asked.due } });
     const { session, metas, transcripts, fresh, failed, incomplete, unfinished } = seen;
-    if (session === undefined) this.left.failed = false;
-    if (!session) return { state: session === null ? "unreadable" : "none" };
+    if (session === null) return { state: "unreadable" };
+    if (!session) { this.left.failed = false; run.transcript = null; return { state: "none" }; }
     if (session.id !== this.session) {
       this.session = session.id;
+      run.transcript = null; // Until its files are listed. The former session's must not be read for this one.
       this.agents.clear();
       // A subagent keeps its ID, but this may be another Claude in another folder.
       branches.forget("main");
     }
     if (!transcripts) return { state: "unreadable" };
+    run.transcript = session.unsure ? { session: session.id, file: null, unsure: true } : { session: session.id, file: transcripts.get("main") ?? null };
+    run.messages = seen.messages;
+    // Those of a session that was unsure until now weren't asked for.
+    const isDue = run.asked ? run.asked.due : this.transcript?.unsure && this.prompts.on && !this.prompts.ask;
+    const isMissing = Boolean(isDue && run.transcript.file && !seen.messages);
 
     const tried = new Set(staleFiles(seen, known).map((file) => file.path));
     const missing = [...transcripts.values()].some(({ path }) => !fresh.has(path) && !this.files.has(path));
@@ -175,7 +215,7 @@ export class Collector {
     const unread = [...transcripts.values()].filter(({ path, stamp }) => files.get(path)?.stamp !== stamp);
     const waiting = unread.filter(({ path }) => !tried.has(path)).map(({ path }) => files.get(path).at + BIG_MS);
     const isLeft = more ? failed.length > 0 : unread.length > waiting.length;
-    this.left = { failed: Boolean(incomplete) || isLeft || [...metas.values()].some(({ fields }) => !fields), more, big: waiting.length ? Math.min(...waiting) : null };
+    this.left = { failed: Boolean(incomplete) || isLeft || [...metas.values()].some(({ fields }) => !fields), more, big: waiting.length ? Math.min(...waiting) : null, messages: isMissing && !unfinished };
     // What was read is kept above, so the next run only has to read the rest.
     if (incomplete || (unfinished && !more) || failed.some((path) => !files.has(path))) return { state: "unreadable" };
     if ([...files.values()].some((file) => file.failures >= FAILURES)) {

@@ -36,6 +36,21 @@ export class Session {
     this.id = null; // Outlives `data`, so a session that can be read again keeps its selection.
     this.selected = "main";
     this.open = new Set(); // Callers whose "done" box is open.
+    this.unreadable = false; // Whether the last result says so.
+    this.opened = new Set(); // The IDs of your messages that are shown whole.
+    this.showsAll = false; // Whether more than the latest ones are listed.
+  }
+
+  /** Turns reading what you typed on or off. Off, its text is dropped. True if that is a change. */
+  showMessages(on) {
+    const is = this.collector?.showMessages(on) ?? false;
+    if (is) this.foldMessages();
+    return is;
+  }
+
+  foldMessages() {
+    this.opened.clear();
+    this.showsAll = false;
   }
 
   /** Takes a result of the collector. */
@@ -44,8 +59,10 @@ export class Session {
       this.id = result.session.id;
       this.selected = "main";
       this.open.clear();
+      this.foldMessages();
     }
     this.data = result.session ? result : null;
+    this.unreadable = result.state === "unreadable";
     this.problem = this.collector?.problem ?? null;
     this.message = result.state === "unreadable" ? PROBLEMS[this.problem] ?? CANT_READ : result.state === "none" ? NO_CLAUDE : result.state === "loading" ? LOADING : null;
   }
@@ -61,6 +78,11 @@ export class Sessions {
   get(terminal) {
     if (this.all.get(terminal)?.waiting ?? true) this.all.set(terminal, new Session(terminal, this.newCollector));
     return this.all.get(terminal);
+  }
+
+  /** The same as a session's, for all of them. */
+  showMessages(on) {
+    return [...this.all.values()].filter((session) => session.showMessages(on)).length > 0;
   }
 
   /** Forgets the terminals without a pane. */

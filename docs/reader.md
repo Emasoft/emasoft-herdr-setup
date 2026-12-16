@@ -7,8 +7,9 @@ This page is the contract between a reader and the collector (`collect.js`). `te
 ## The object
 
 ```js
-reader.refresh(terminal, { session, known, timeLeft, owed })
-  // -> { session, metas, transcripts, fresh, failed, incomplete, unfinished }
+reader.refresh(terminal, { session, known, timeLeft, owed, messages })
+  // -> { session, metas, transcripts, fresh, failed, incomplete, unfinished, messages }
+reader.messages(file, { timeout }) // -> the P lines, or null. Only if refresh() doesn't bring them
 reader.branches // { follow(live), of(id), forget(id) }
 ```
 
@@ -23,12 +24,13 @@ It gets:
 | `known` | For each transcript already read, by path: `{ stamp, size, inode, recent }`. `recent` is true if it was read less than 10 s ago |
 | `timeLeft()` | Milliseconds until this refresh must be over. It is the `timeout` of each run |
 | `owed` | After an `unfinished` refresh, the paths of the transcripts that none has read since the first of them, or null. A reader must give each its turn. The macOS one tries all of them each time, so it doesn't need it |
+| `messages` | Null unless "Your messages" is on and this reader's refresh brings them. Then `{ due }`, where `due` says that they must be read though the main transcript didn't change. See [What you typed](#what-you-typed) |
 
 It gives:
 
 | | |
 |---|---|
-| `session` | What `pickSession()` says about the `S` lines: the session, `undefined` if there is no Claude, or `null` if its file can't be understood. In the last two cases nothing else is needed |
+| `session` | What `pickSession()` says about the `S` lines: the session, `undefined` if there is no Claude, or `null` if its file can't be understood. In the last two cases nothing else is needed. It is `unsure` if [several may be the terminal's](#which-session-is-the-terminals) |
 | `metas`, `transcripts` | What `parseList()` makes of the `A` and `F` lines **of that session**, also right after `/clear`. Without `transcripts`, the session is known but its files couldn't be listed |
 | `fresh`, `failed` | What `parseRead()` makes of the `T`, `U` and `E` lines, for exactly the transcripts that `staleFiles()` picks |
 | `incomplete` | True if a run failed and others didn't. What they read is kept, and the refresh counts as a failure |
@@ -37,6 +39,45 @@ It gives:
 It rejects if nothing could be read. Every complete `meta.json` has its `fields` each time: a reader that doesn't read unchanged ones again must remember what they said.
 
 `branches` never holds up a refresh. `follow(live)` gets `[id, transcript path]` of every agent whose branch may change, the main session being `main`, and returns at once. `of(id)` is the last branch seen, or null. `forget("main")` is called when the session changes. When to look is the reader's business: `Branches` in `branches.js` is for folders that are asked about separately.
+
+### Which session is the terminal's
+
+Both readers use the process numbers that Herdr's `terminals()` has, through `processesOf()` in `watch.js`: the terminal's process in front, and the one Herdr started.
+
+1. If the process in front is a Claude, it's that one. If its file is half-written, it waits for it.
+2. Otherwise, those that descend from the terminal's own process.
+3. On macOS only, if there are none, every Claude with this terminal's `HC_TERMINAL_ID`. What a tab starts inherits it, also a tmux server or an editor that no longer descends from the tab. Without numbers from Herdr it starts here. On Windows there is no Claude then.
+
+Only entrypoint `cli` counts, so `claude -p` doesn't. Neither does a file whose `startedAt` is more than 2 s before its process started: that process only has the number of a Claude that ended. On macOS, only processes with this `HC_TERMINAL_ID` are looked at in all three steps.
+
+If several sessions are left, or one and a half-written file, nothing tells them apart. The agents are those of the one that started first, as ever. But its messages aren't read, as they may be from somewhere else: `pickSession()` says `unsure`, and the section "Can't tell which Claude Code session is this tab's.". If only one is left it counts as the terminal's, also when it was found by the variable alone.
+
+### What you typed
+
+`Prompts` in `prompts.js` is the same for every reader. It keeps what you typed in the session, for the section "Your messages", and decides when to read it: only while the section is on, and when the main transcript changed. Nothing is read, printed or kept while it's off, and then the runs are those of before, with the same arguments and output. Turning it off drops the text, and what a read that is still going finds is thrown away. The panel uses it through the collector: `showMessages(on)`, `prompts`, and `readMessages()` after each `collect()`.
+
+The text of a session goes as soon as `collect()` finds another one, also if the panel is hidden by then and nobody calls `readMessages()`. It also goes when the session can't be listed three times in a row, along with the last good result, and when the terminal closes.
+
+A reader gives the messages in one of two ways:
+
+- **In a run of their own,** with `reader.messages(file, { timeout })`. macOS does this, with the script `PROMPTS`. The collector's refresh doesn't know about it, and nothing waits for it. It gives the `P` lines, or null if it couldn't read them or doesn't understand the format.
+- **With the refresh,** without `reader.messages`. Windows does this, because it already reads that transcript, and a second start of PowerShell for each change would fill Windows' log twice as fast. `refresh()` gets `messages` and gives `messages: { file, lines }`: the main transcript as it listed it, and its `P` lines, or null for the same reasons. It leaves `messages` out if it didn't look, as when nothing changed or there was no time.
+
+What both must do:
+
+- Only the session's main transcript counts, never an agent's.
+- The same messages with the same text, letter by letter. `test/prompts.test.js` runs against both.
+- A failure is only the section's. The agents are read and shown as always.
+
+On Windows, `-Prompts` is added to the run, and then:
+
+- If the messages are due though nothing changed, as when the section was just turned on, the reader leaves that transcript out of what it says is known, and puts it first. So it's read once more, also if it's over 20 MB and was read a moment ago. `Pace` starts that run at once, after the short rest.
+- The script picks the messages in the same pass. Anything that goes wrong there ends with `M` and code 1, and so does picking for more than 3 s. It looks at the clock between lines and between the images of one, but can't stop while Windows' JSON library reads a line.
+- If several sessions may be the terminal's, the script picks nothing, and `Prompts` doesn't ask again until only one is left. The run that finds that out is followed by one that brings the messages.
+- If the whole run fails, nobody knows why. So the next ones go without `-Prompts` for a minute, and the section says it can't read the messages.
+- If there was no time for them, the next run goes on, as with any transcript.
+
+After three failures in a row, on both systems, it tries again 10 s after the last one, then 30 s, 60 s, and every 5 minutes while the transcript stays the same. If it changed, 10 s are enough. On Windows that never starts a run: it only counts for those that start anyway.
 
 ### The first load on macOS
 
@@ -91,6 +132,7 @@ What identifies a file is its mark: the last 10 digits of its creation time, the
 | `-First` | The mark of the transcript to read before the rest |
 | `-Ask` | The marks of the transcripts whose branch is due |
 | `-Branch` | For a run that only looks up one branch, the mark of its transcript |
+| `-Prompts` | No value. It also picks [what was typed](#what-you-typed) when it reads the main transcript. So the log says that the section is on, and nothing about the text |
 
 The collector sees every file's stamp in the `F` lines. If a file changed and kept an older time, so that the script took it for known, or if two files have the same mark, it finds out there. Then a second run follows at once and reads it. That also happens when a transcript is moved, as its mark stays the same, and it's rare. If the list doesn't fit in the 32,767 characters that Windows allows, files are read again instead.
 
@@ -149,12 +191,14 @@ T  path, first, last, odd, tool, file, model, effort, context, compacted
 U  path, model, output, input, cache read, cache creation
 E  path
 B  path, code, branch
+P  time, kind, images, long, text
+M  path, code
 I
 ```
 
 `F` is the exception: it has spaces instead of tabs, and the path is the rest of the line.
 
-**S**: one for each Claude process in the terminal, from `sessions/<pid>.json`. If one is enough to know the session, the others may be missing. `start` is `startedAt`, in milliseconds since 1970. An `S` alone means that the file is incomplete or isn't a JSON object.
+**S**: one for each Claude that [may be the terminal's](#which-session-is-the-terminals), from `sessions/<pid>.json`. If one is enough to know the session, the others may be missing. Both readers print only the one in front if that is a Claude. `start` is `startedAt`, in milliseconds since 1970. An `S` alone means that the file is incomplete or isn't a JSON object.
 
 **A**: one for each complete `agent-*.meta.json` of the session, or only for those that changed if the reader remembers the rest. The fields are `agentType`, `description`, `model`, `parentAgentId`, `finished`, `stoppedByUser`, `worktreeBranch` and `worktreeCleanlyRemoved`. `finished`, `stopped` and the last one are `true`, `false` or empty. When an agent ends without changing its worktree, Claude Code removes it and writes the file anew, with the last field and without the branch. The collector keeps the name it saw before. One that is empty or half-written has its `F` line but no `A`.
 
@@ -184,6 +228,22 @@ If there are copies, print them all: the collector takes the newest.
 
 **B**: what a lookup of a transcript's branch found. See [Branches](#branches). Only a reader that looks up several in one run prints it.
 
+**P**: one for each thing typed in the session, the latest 200 and the oldest first. Only when asked for, and only from the main transcript.
+
+| Field | |
+|---|---|
+| time | Its `timestamp`, as written in the file, or empty |
+| kind | `message`, `command` for `/` or `shell` for `!` |
+| images | How many it has. Nothing else about them |
+| long | `1` if it's over 10,000 bytes, otherwise `0`. Then `text` is empty. They are counted as the file has them: an accent, a line break or a backslash takes 2, an emoji 4 and `\u00f1` 6. An escaped quote takes 1 |
+| text | What was typed, with [escapes](#escapes). For a command, its `/` or `!` and what came after it. The name of an MCP server's command ends with ` (MCP)` |
+
+`PICK` in `script.js` and `Add-Picked` in `reader.ps1` say what counts as typed, in the same order. A message that is wholly an `<hc from=…>` note isn't, also as a paste, with white space around it or too long to show. Claude Code's tags around a paste are still in the text, and control characters are still escaped: `prompts.js` removes both.
+
+`clean()` there also turns half of a character into U+FFFD, as Herdr throws at a text with one and then draws nothing of the panel. `decode()` does the same for all other text. What is drawn, and what a screen reader hears, goes through `visible()` too: direction controls and tag characters, which can make a text look like another, show as U+FFFD. Flags made of tags stay. Copy gives the text without that change.
+
+**M**: after the `P` lines of a transcript. The code is `0` if it was read to the end, also if nothing was typed, and `1` if it couldn't be read or its format isn't understood. Then there are no `P` lines. Only a reader that brings them with the refresh prints it: the macOS one says it with the script's exit code.
+
 **I**: the run ended before it read every transcript, and the reader gives `unfinished`.
 
 ### Paths
@@ -205,7 +265,7 @@ The Windows reader uses the last 10 digits of the creation time, which nearly do
 
 Text keeps its JSON escapes, such as `\n` and `ñ`, with two exceptions: `\"` becomes the character U+0001, and `\\` becomes U+0002. JSON can't contain either one unescaped, so nothing is lost, and no text can break a line or a field. Replace `\\` first. The collector undoes it. Escapes may also be written another way that means the same, such as `ñ` for `\u00f1`, and half of an emoji may become U+FFFD: Windows' JSON library gives plain text.
 
-This is for type, task, model and worktree branch in `A`, and file in `T`. The other fields are printed only if they need no escapes. A string over 10,000 characters counts as empty.
+This is for type, task, model and worktree branch in `A`, file in `T`, and text in `P`, where both readers leave the other escapes as the file has them. The other fields are printed only if they need no escapes. A string over 10,000 characters counts as empty, except in `P`, which [says so](#the-lines).
 
 ## When something is wrong
 
@@ -263,12 +323,14 @@ Opening a folder of another computer sends it proof of who the user is. The only
 
 Only these fields may leave a script, on any output. No prompts, replies, commands, working folders, computer name or environment values, and errors carry no paths. `collect.test.js` checks this.
 
-There is one exception, on macOS: the name of the project folder in the paths is made of the folder where the session started, such as `-Users-me-app`. It stays in the panel's memory and is never shown. Windows' lines don't have it.
+While the section "Your messages" is on, the `P` lines have what the person typed. That is the only exception for text, and no other line changes. It goes from the script's output to `Prompts`, in the panel's memory, and from there only to what Herdr draws: the text on screen, and the first 100 characters in the button's accessible name, which screen readers and other programs with that permission can read. Copy puts a message on the clipboard, where any program can read it, only when the person clicks. It never goes to a file, an error, the log or the arguments of a program. `prompts.test.js` checks that nothing of it is printed or kept while the section is off.
+
+There is another exception, on macOS: the name of the project folder in the paths is made of the folder where the session started, such as `-Users-me-app`. It stays in the panel's memory and is never shown. Windows' lines don't have it.
 
 On Windows, what goes into the script matters too, as [Windows logs it](#what-windows-logs). `reader-windows.test.js` looks for private words in the log itself.
 
 ## Testing a reader
 
-`test/made-up.js` has the made-up sessions. `collect.test.js`, `branches.test.js` and `lines.test.js` have the expected results, and get everything that depends on the system from `system.js`, which is `system-mac.js` or `system-windows.js`. How each one runs, and what only its system has, is in `reader-mac.test.js` and `reader-windows.test.js`.
+`test/made-up.js` has the made-up sessions. `collect.test.js`, `branches.test.js`, `lines.test.js` and `prompts.test.js` have the expected results, and get everything that depends on the system from `system.js`, which is `system-mac.js` or `system-windows.js`. How each one runs, and what only its system has, is in `reader-mac.test.js` and `reader-windows.test.js`.
 
 Only GitHub's Windows job runs the real `reader.ps1`. It also runs three files that `npm test` leaves out: `test/windows/policies.js`, which changes the script policy of the whole PC, and `test/windows/speed.js` and `log.js`, which only print times and how much is logged.

@@ -1,13 +1,13 @@
 // Runs the real reader against made-up session files in a temporary home. What only one reader can be asked is in its
 // own file, such as reader-mac.test.js.
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, renameSync, utimesSync } from "node:fs";
+import { appendFileSync, mkdirSync, renameSync, unlinkSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { Collector, pickSession } from "../mods/subagents/collect.js";
 import { usageByModel } from "../mods/subagents/model.js";
 import { NEW, OLD, PROJECT, SECRET, SIDE, START, asked, at, calls, compacted, folder, home, keepsTheLastGood, lines, lookups, main, meta, outputs, register, reply, said, silent, tokens, tool, transcript, usage, write } from "./made-up.js";
-import { CANT_LOCK, HARD_FILE, Reader, TWO_REFRESHES, claude, exec, lock, onlyRuns, other, print, startClaudes, unlock } from "./system.js";
+import { CANT_LOCK, HARD_FILE, Reader, TWO_REFRESHES, cantList, claude, exec, folderName, lock, onlyRuns, other, print, startClaudes, unlock } from "./system.js";
 
 startClaudes();
 const collector = ({ exec: run = exec, now } = {}) => new Collector({ reader: new Reader({ exec: run, home, now }), now });
@@ -125,6 +125,9 @@ test("pickSession", () => {
   assert.equal(pickSession([null]), null);
   assert.equal(pickSession([null, { ...entry, entrypoint: undefined, startedAt: 0 }, { ...entry, sessionId: "x", startedAt: 0 }, entry]).id, NEW, "a valid one is enough");
   assert.equal(pickSession([null, { ...entry, entrypoint: "sdk-cli" }]), null, "the broken one may be the session");
+  const other = { ...entry, sessionId: SIDE, startedAt: 2 }, unsure = (...all) => pickSession(all).unsure ?? false;
+  assert.deepEqual(pickSession([other, entry]), { id: NEW, startedAt: 1, status: "idle", unsure: true });
+  assert.deepEqual([unsure(entry, null), unsure(entry, { ...entry, startedAt: 2 }), unsure(entry, { ...other, entrypoint: "sdk-cli" })], [true, false, false]);
 });
 
 test("tokens count once per message, with its last value, and per model", async () => {
@@ -338,6 +341,13 @@ test("text from meta.json keeps its escapes", async () => {
   assert.deepEqual([agent.task, agent.type, agent.finished], ['Fix "a\\b"\tñ {"finished":true} \u2028', "Explore", false]);
 });
 
+test("half a character in a text becomes U+FFFD, as Herdr draws nothing with one", async () => {
+  register(claude);
+  meta("a1", { description: "half \ud83d", agentType: "\ude00x", model: "\ud83d" });
+  const [agent] = (await collector().collect("t1c")).agents;
+  assert.deepEqual([agent.task, agent.type, agent.model], ["half \ufffd", "\ufffdx", "\ufffd"]);
+});
+
 test("an agent whose worktree was removed still says it had one, and only while the panel is open which", async () => {
   register(claude);
   const worktrees = async (c) => Object.fromEntries((await c.collect("t1c")).agents.map(({ id, worktree }) => [id, worktree]));
@@ -400,6 +410,57 @@ test("only changed transcripts are read again", async () => {
   appendFileSync(file, lines(said("msg_4", 2, usage(5))));
   assert.deepEqual((await c.collect("t1c")).agents[0].models, { "claude-a": tokens(6) });
   assert.deepEqual(calls, ["list", [`./${PROJECT}/${NEW}/subagents/agent-a1.jsonl`]]);
+});
+
+test("the main transcript is handed over, apart from the result", async () => {
+  write("projects/.keep", "");
+  const c = collector(), of = () => c.transcript && [c.transcript.session, c.transcript.file?.path ?? null];
+  await c.collect("t1c");
+  assert.equal(of(), null);
+  register(claude);
+  await c.collect("t1c");
+  assert.deepEqual(of(), [NEW, null], "a new session has no file yet");
+  const file = main(lines(asked(1, "Go")));
+  meta("a1");
+  transcript("a1", lines(asked(1, "Go")));
+  const first = await c.collect("t1c"), { stamp } = c.transcript.file;
+  const path = `./${folderName(join(home, ".claude/projects", PROJECT))}/${NEW}.jsonl`;
+  assert.deepEqual(of(), [NEW, path]);
+  appendFileSync(file, lines({ type: "mode", mode: "normal" }));
+  assert.equal(await c.collect("t1c"), first, "a new stamp alone changes nothing on screen");
+  assert.notEqual(c.transcript.file.stamp, stamp);
+  write(`sessions/${claude.pid}.json`, "{");
+  await c.collect("t1c");
+  assert.deepEqual(of(), [NEW, path], "a half-written registry");
+  main(lines({ kind: "x" }));
+  register(claude);
+  await c.collect("t1c");
+  assert.notEqual(c.transcript.file.stamp, stamp, "also when the rest can't be understood");
+  register(claude, { sessionId: SIDE });
+  await c.collect("t1c");
+  assert.deepEqual(of(), [SIDE, null]);
+  unlinkSync(join(home, ".claude/sessions", `${claude.pid}.json`));
+  await c.collect("t1c");
+  assert.equal(of(), null);
+  assert.ok(calls.every((call) => call !== "messages"), "and what you typed isn't read");
+});
+
+test("after /clear, the former session's transcript isn't handed over, though the new one can't be listed", async () => {
+  register(claude);
+  main(lines(asked(1, "Go")));
+  main(lines(asked(1, "Go")), SIDE);
+  let run = exec, broken = 0;
+  const c = collector({ exec: (...args) => run(...args) });
+  await c.collect("t1c");
+  assert.equal(c.transcript.session, NEW);
+  run = cantList(SIDE, () => { broken++; });
+  register(claude, { sessionId: SIDE });
+  await c.collect("t1c");
+  assert.deepEqual([broken, c.session, c.transcript?.file ?? null], [1, SIDE, null]);
+  assert.notEqual(c.transcript?.session, NEW);
+  run = exec;
+  await c.collect("t1c");
+  assert.ok(c.transcript.file.path.endsWith(`/${SIDE}.jsonl`), "it was only that");
 });
 
 test("a big transcript that grows is read again every 10 s, or once its agent finishes", async () => {

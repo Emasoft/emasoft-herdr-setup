@@ -2,7 +2,7 @@
 // in docs/reader.md. `exec` comes in as an argument, so Node can test this without Herdr.
 import { Branches } from "./branches.js";
 import { parseList, parseRead, pickSession, staleFiles } from "./collect.js";
-import { BRANCH, LIST, READ } from "./script.js";
+import { BRANCH, LIST, PROMPTS, READ } from "./script.js";
 
 const READERS = 4; // Reading is all CPU: four processes load the largest session seen (about 750 MB) in under 2 s.
 // On the first load, the most one process gets at a time. Nothing is known of a run that had no time for all its files, so
@@ -34,9 +34,10 @@ function inParts(paths, sizeOf) {
 }
 
 export class MacReader {
-  constructor({ exec, home, now = Date.now }) {
-    this.exec = exec;
-    this.home = home;
+  /** `pids(terminal)` gives that terminal's processes, as Herdr has them: `foreground`, the one in front, and `own`, the
+   *  one it started. Either may be missing. */
+  constructor({ exec, home, pids = () => null, now = Date.now }) {
+    Object.assign(this, { exec, home, pids });
     this.loaded = null; // The session whose transcripts have all been read once.
     this.branches = new Branches({ now, ask: (path, options) => this.run(BRANCH, [path], options) });
   }
@@ -51,13 +52,21 @@ export class MacReader {
     return stdout;
   }
 
+  /** What was typed in a transcript, in a run of its own, so nothing waits for it. Null if it can't be understood. */
+  async messages({ path }, options) {
+    const { code, stdout } = await this.run(PROMPTS, [path], options);
+    return code === 0 ? stdout : null;
+  }
+
   async refresh(terminal, { session: last, known, timeLeft }) {
-    let list = parseList(await this.sh(timeLeft, LIST, terminal, last));
+    const { foreground, own } = this.pids(terminal) ?? {}, pid = (value) => (Number.isInteger(value) && value > 0 ? `${value}` : "");
+    const processes = pid(foreground) || pid(own) ? [pid(foreground), pid(own)] : [];
+    let list = parseList(await this.sh(timeLeft, LIST, terminal, last, ...processes));
     const session = pickSession(list.registry);
     if (!session) return { session };
     if (session.id !== last) {
       // The first run, or /clear: only now is it known which session's files to list.
-      try { list = parseList(await this.sh(timeLeft, LIST, terminal, session.id)); } catch { return { session }; }
+      try { list = parseList(await this.sh(timeLeft, LIST, terminal, session.id, ...processes)); } catch { return { session }; }
     }
     const { metas, transcripts } = list;
     const stale = staleFiles(list, known), sizeOf = new Map(stale.map(({ path, size }) => [path, size])), isFirst = this.loaded !== session.id;

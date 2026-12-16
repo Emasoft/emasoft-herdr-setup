@@ -24,7 +24,9 @@ cd "$1/.claude" || exit 3
 //   msg, use: strings of its "message", and numbers of that message's "usage"
 //   lastTool, lastFile, results: the message's last tool call, its file, and whether it holds tool results
 //   spaced: there is space around the structure, which Claude Code doesn't write today
-const SCAN = String.raw`
+// A script that needs more adds its own lines: `begin` runs at the start of each string, and `value` once `v` is the value
+// of `key`. The others don't get them, so they neither see more nor get slower.
+const scanner = (begin = "", value = "") => String.raw`
 # Whether the quote after this part belongs to the string: it follows an odd number of backslashes.
 function escaped(s,  n, from, count) {
   for (n = length(s); n && substr(s, n, 1) == "\\"; n = from - 1) {
@@ -65,7 +67,7 @@ function scan(text,  part, where, n, p, q, i, s, v, ch, piece, size, depth, key,
       }
     }
     if (p == n) return depth == 0 && text ~ /^[ \t\r]*[{]/
-    v = part[++p]
+    v = part[++p]${begin}
     for (size = length(v); escaped(part[p]) && p < n; size += length(part[p])) {
       p++
       v = size < 10000 ? v "\"" part[p] : ""
@@ -73,7 +75,7 @@ function scan(text,  part, where, n, p, q, i, s, v, ch, piece, size, depth, key,
     if (p == n) return 0
     if (size > 10000) v = ""
     if (v ~ /\\/) { gsub(/\\\\/, "\002", v); gsub(/\\"/, "\001", v) }
-    if (substr(s, length(s)) != ":") { key = v; continue }
+    if (substr(s, length(s)) != ":") { key = v; continue }${value}
     if (depth == 1) top[key] = v
     else if (where[2] != "message") continue
     else if (depth == 2) msg[key] = v
@@ -84,14 +86,31 @@ function scan(text,  part, where, n, p, q, i, s, v, ch, piece, size, depth, key,
   }
   return 0
 }`;
+const SCAN = scanner();
 
 // Only the fields the mod uses. The registry also holds folders, a socket and titles.
 const REGISTRY = SCAN + String.raw`
 { text = text $0 }
 END {
-  if (scan(text)) printf "S\t%s\t%s\t%s\t%s\n", top["sessionId"], plain["startedAt"], top["entrypoint"], top["status"]
-  else print "S"
+  if (!scan(text)) { print "S"; exit }
+  if (top["entrypoint"] != "" && top["entrypoint"] != "cli") exit
+  # The number of a Claude that has ended can be another process now. Two seconds, as both times are rounded.
+  if (born != "" && plain["startedAt"] != "" && born > plain["startedAt"] / 1000 + 2) exit
+  printf "S\t%s\t%s\t%s\t%s\n", top["sessionId"], plain["startedAt"], top["entrypoint"], top["status"]
 }`;
+
+// Of several "<pid> <tab> <line>", the lines of those that descend from the terminal's own process, or all if none does.
+// The list of every process comes first, and then an empty line.
+const DESCENDANTS = String.raw`
+$0 == "" { listed = 1; next }
+!listed { above[$1] = $2; next }
+{
+  pid = at = $1
+  for (steps = 0; at != own && at in above && steps < 100; steps++) at = above[at]
+  line[++n] = substr($0, length(pid) + 2)
+  if (at == own) { isBelow[n] = 1; some = 1 }
+}
+END { for (i = 1; i <= n; i++) if (!some || i in isBelow) print line[i] }`;
 
 const METAS = SCAN + String.raw`
 function flush() {
@@ -103,22 +122,40 @@ FNR == 1 { flush(); path = FILENAME }
 { text = text $0 }
 END { flush() }`;
 
-/** Arguments: home, terminal id, and the session id seen last time, or "". Prints:
- *    S <tab> session id, start, entrypoint, status    for each Claude process in that terminal. Only "S" if its file is incomplete
+/** Arguments: home, terminal id, the session id seen last time, or "", and if Herdr knows them, the numbers of the
+ *  terminal's process in front and of its own. Prints:
+ *    S <tab> session id, start, entrypoint, status    for each Claude that may be the terminal's. Only "S" if its file is incomplete
  *    A <tab> path, type, task, model, parent, finished, stopped, worktree branch, worktree removed    for each complete meta.json of the session
  *    F size:mtime:inode path                          for the session's files */
 export const LIST = SETUP + String.raw`
+tab=$(printf '\t')
 cd sessions || exit 3
-for f in *.json; do
+found= count=0
+for f in "$4.json" *.json; do
   pid=${$}{f%.json}
-  case $pid in *[!0-9]*) continue;; esac
+  case $pid in ""|*[!0-9]*) continue;; esac
   # The environment can hold secrets: it stays in this variable, and only the comparison's result is used.
-  # ps puts the arguments first, and those can mention any terminal.
-  args=$(ps -ww -o command= -p "$pid" 2>/dev/null)
-  env=$(ps eww -o command= -p "$pid" 2>/dev/null)
+  env=$(TZ=UTC ps eww -o lstart=,command= -p "$pid" 2>/dev/null)
+  case $env in *"HC_TERMINAL_ID=$2"*) ;; *) continue;; esac
+  # ps puts the arguments before it, and those can mention any terminal.
+  args=$(TZ=UTC ps -ww -o lstart=,command= -p "$pid" 2>/dev/null)
   printf '%s\n' "${$}{env#"$args"}" | tr ' ' '\n' | grep -q -x -F "HC_TERMINAL_ID=$2" || continue
-  awk '` + REGISTRY + String.raw`' "$f"
+  # When it started: 24 characters, such as "Thu Jan  1 10:00:00 2026".
+  born=$(printf %.24s "$args")
+  born=$(TZ=UTC date -j -f '%a %b %d %T %Y' "$born" +%s 2>/dev/null || TZ=UTC date -d "$born" +%s 2>/dev/null)
+  line=$(awk -v born="$born" '` + REGISTRY + String.raw`' "$f" 2>/dev/null)
+  [ -n "$line" ] || continue
+  found="$found$pid$tab$line
+" count=$((count + 1))
+  # What a program in this tab starts has the same variable, such as an editor with a Claude of its own. The one in
+  # front is this tab's.
+  [ "$pid" = "$4" ] && break
 done
+if [ $count -gt 1 ] && [ -n "$5" ]; then
+  { ps -ax -o pid=,ppid=; printf '\n%s' "$found"; } | awk -v own="$5" '` + DESCENDANTS + String.raw`'
+else
+  printf %s "$found" | cut -f 2-
+fi
 [ -n "$3" ] || exit 0
 cd ../projects || exit 3
 # GNU stat is only there for CI on Linux.
@@ -290,3 +327,149 @@ case $line in
   "ref: refs/heads/"?*) printf '%s\n' "${$}{line#ref: refs/heads/}";;
 esac
 exit 0`;
+
+
+// What you typed. Text can be in four places: a command's "content" in a system line, the message's "content", an
+// attachment's "prompt", and the text blocks of those two.
+const TYPED = scanner(`
+    head = substr(v, 1, 40); begun = p # They tell what a string is, also when that is too long to keep.`, `
+    typed(depth, where, key, v, size, part, p)`) + String.raw`
+function typed(depth, where, key, v, size, part, over,  from, list) {
+  from = where[2]
+  if (depth == 1) { if (key == "content") add(v, size, part, over) }
+  else if (depth == 2) {
+    if (from == "message" && key == "content") add(v, size, part, over)
+    else if (from == "origin" && key == "kind") origin = v
+    else if (from == "attachment") {
+      if (key == "prompt") add(v, size, part, over)
+      else if (key == "type") attached = v
+      else if (key == "source_uuid") source = v
+    }
+  } else if (depth == 3) { if (from == "attachment" && where[3] == "origin" && key == "kind") sender = v }
+  else if (depth == 4) {
+    list = (from == "message" && where[3] == "content") || (from == "attachment" && where[3] == "prompt")
+    if (list && key == "type" && v == "image") images++
+    # Claude Code can put a reminder in a block of its own, before what was typed.
+    if (list && key == "text" && !(head ~ /^<system-reminder>/ && (v == "" || ending(v) ~ /<\/system-reminder>( |\\n)*$/))) add(v, size, part, over)
+  }
+}
+function add(v, size, part, over) {
+  if (!blocks++) { start = head; opening = v == "" ? edge(part, begun, over, 1) : substr(v, 1, 200) }
+  closing = v == "" ? edge(part, begun, over, -1) : ending(v)
+  total += size
+  # The scanner empties what is too long.
+  if ((v == "" && size) || total > 10000) { long = 1; text = "" }
+  if (!long) text = blocks > 1 ? text "\\n" v : v
+}
+# Only the end of a text, as looking for something there in all of it can be slow.
+function ending(s) { return substr(s, length(s) > 200 ? length(s) - 199 : 1) }
+# The first 200 characters of a string the scanner emptied, or with -1 the last ones, from the parts between its quotes.
+function edge(part, from, to, step,  p, s, piece) {
+  for (p = step > 0 ? from : to; p >= from && p <= to && length(s) < 400; p += step) {
+    piece = part[p]
+    if (step > 0) s = s (p > from ? "\"" : "") substr(piece, 1, 400)
+    else s = substr(piece, length(piece) > 400 ? length(piece) - 399 : 1) (p < to ? "\"" : "") s
+  }
+  gsub(/\\\\/, "\002", s); gsub(/\\"/, "\001", s)
+  return step > 0 ? substr(s, 1, 200) : ending(s)
+}
+# The hc program of Herdr types messages from other terminals and agents into this one, so Claude Code marks them as typed.
+# True if that is all there is, also as a paste or with space around it.
+function sent(  s, e) {
+  s = long ? opening : substr(text, 1, 200)
+  e = long ? closing : ending(text)
+  sub(/^( |\\[nrt])+/, "", s)
+  if (sub(/^<pasted_content id=\001[0-9a-f]+\001>/, "", s)) {
+    if (!sub(/<\/pasted_content id=\001[0-9a-f]+\001>( |\\[nrt])*$/, "", e)) return 0
+    sub(/^( |\\[nrt])+/, "", s)
+  }
+  return s ~ /^<hc from=/ && e ~ /<\/hc>( |\\[nrt])*$/
+}
+# What is after a tag, up to its closing tag at the end of the text, or "" if it has none. What was typed may have tags too.
+function inside(tag,  i, s) {
+  i = index(text, "<" tag ">")
+  if (!i) return ""
+  s = substr(text, i + length(tag) + 2)
+  return match(s, "</" tag ">( |\\\\n)*$") ? substr(s, 1, RSTART - 1) : ""
+}
+# Turns the tags of a command into what was typed. False if it is something else.
+function command(  i, name, args) {
+  if (start ~ /^<bash-input>/) {
+    kind = "shell"
+    if (long) return 1
+    i = index(text, "</bash-input><bash-") # Its output may follow.
+    if (i) text = substr(text, 1, i + 12)
+    text = inside("bash-input")
+    if (text == "") return 0
+    text = "!" text
+    return 1
+  }
+  if (start !~ /^<command-(name|message)>/) return 0
+  kind = "command"
+  if (long) return 1
+  i = index(text, "<command-name>")
+  name = i ? substr(text, i + 14) : ""
+  i = index(name, "</command-name>")
+  name = i ? substr(name, 1, i - 1) : ""
+  if (name !~ /^[^ \\<>]+( \(MCP\))?$/) return 0 # Those of an MCP server end that way.
+  args = inside("command-args")
+  text = (name ~ /^\// ? "" : "/") name (args == "" ? "" : " " args)
+  return 1
+}`;
+
+const PICK = TYPED + String.raw`
+$0 == "@end" { ended = 1; next }
+/^[{]/ {
+  origin = attached = source = sender = head = start = text = kind = ""
+  blocks = images = total = long = 0
+  if (!scan($0)) next # Claude Code is still writing this line.
+  if (plain["isSidechain"] == "true" || plain["isMeta"] == "true" || plain["isCompactSummary"] == "true") next
+  type = top["type"]
+  id = top["uuid"]
+  # The mark comes first: a message can have anything in it, also the tags of a command.
+  if (type == "attachment" && attached == "queued_command" && sender == "human") { kind = "message"; id = source }
+  else if (type == "user" && origin == "human") kind = "message"
+  else if (type == "user" ? origin != "" || results : type != "system" || top["subtype"] != "local_command") next
+  else if (!command()) {
+    # Every message typed in a terminal has a mark today, so this one means that the mark changed.
+    if (type == "user" && start != "" && start !~ /^(<|\[Request interrupted)/) odd = 1
+    next
+  }
+  if (kind == "message" && (sent() || (text == "" && !long && !images))) next
+  if (id != "" && id in seen) next
+  seen[id]
+  # The /clear that started this session.
+  if (!first++ && text == "/clear") next
+  t = top["timestamp"]
+  if (t !~ /^[0-9][0-9:.TZ-]+$/) t = ""
+  # Not printf: some versions of awk have a limit for it.
+  row[++n] = "P\t" t "\t" kind "\t" images "\t" long "\t" text
+  delete row[n - 200]
+}
+END {
+  if (!ended) exit 4
+  for (i = n > 200 ? n - 199 : 1; i <= n; i++) print row[i]
+  if (!n) exit again ? (odd ? 4 : 0) : 6
+}`;
+
+/** Arguments: home, then the main transcript's path as LIST printed it. The only script that lets out what you typed. It
+ *  prints the latest 200, oldest first, and nothing if there are none:
+ *    P <tab> time, kind (message, command or shell), number of images, 1 if it's too long to show, text
+ *  Ends with another code than 0 if it couldn't be read to the end, or if its format is not understood. Errors are
+ *  silenced, as they have the path. */
+export const PROMPTS = "exec 2>/dev/null\n" + SETUP + String.raw`
+cd projects && [ -f "$2" ] || exit 5
+prompts() { awk "$@" '` + PICK + String.raw`'; }
+# grep says 1 when nothing matched, and more when it couldn't read. One -E is three times as fast as three -e.
+{
+  grep -a -E '"(kind":"human"|content":"<(command-|bash-input>))' "$2"
+  [ $? -lt 2 ] && printf '\n@end\n'
+} | prompts
+code=$?
+[ $code = 6 ] || exit $code
+# Nothing was typed, or Claude Code changed how it says so.
+grep -a -q -F '"type":"' "$2" || { grep -a -q '}$' "$2" && exit 4; }
+{
+  grep -a -F '"type":"user"' "$2" | grep -a -v -F '"type":"tool_result"'
+  printf '\n@end\n'
+} | prompts -v again=1`;
