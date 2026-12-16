@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import module from "node:module";
 import { before, beforeEach, describe, mock, test } from "node:test";
 import { FILE, INSTALL } from "../mods/subagents/limits.js";
+import { WHY } from "../mods/subagents/reader-windows.js";
 
 const HERDR = ["gpui-kit", "gpui-base", "herdr"];
 module.registerHooks?.({ resolve: (name, context, next) => (HERDR.includes(name) ? { url: import.meta.url, shortCircuit: true } : next(name, context)) });
@@ -30,12 +31,28 @@ export const PathBuilder = { stroke: div };
 globalThis.window = { paint_path: div };
 
 // herdr
-let saved, zoom, claude, now, limitsFile, reads, visible, tabInFront;
+let saved, zoom, claude, now, limitsFile, reads, visible, tabInFront, system, noWindow, wsl, runs, watches, check, userHome;
 const open = new Set(); // The panels on screen.
 const redrawAll = () => { for (const panel of open) panel.dirty = true; };
-export const checking = () => false, closeOverlay = () => {}, run = () => {}, home = () => "/home/me", props = () => ({ tab: "s1" });
-export const exec = () => assert.fail("nothing runs a command here");
-export const focused = () => ({ tab: tabInFront }), window = () => ({ visible }), settings = () => ({ zoom });
+export const checking = () => false, closeOverlay = () => {}, run = () => {}, home = () => userHome, props = () => ({ tab: "s1" });
+const onWindows = (what) => assert.ok(system === "windows" && !wsl, `${what} is only for Windows without WSL`);
+/** Nothing runs here unless a test says what it gives. */
+export const exec = (command, args, options) => {
+  onWindows("a run");
+  // Before the first run, the reader asks whether scripts are allowed.
+  if (args.at(-1) === WHY && !runs.length) return Promise.resolve({ code: 0, stdout: `${check}\r\n`, stderr: "" });
+  return new Promise((done) => runs.push({ command, args, options, done }));
+};
+export const terminals = () => { onWindows("terminals()"); return [{ address: "t1", pid: 10, foreground: { pid: 12 } }]; };
+export const appHome = () => "C:\\Users\\me\\.config\\herdr-app";
+export const watchFolder = (path) => {
+  onWindows("watching");
+  let end;
+  const watch = Object.assign(new Promise((done) => { end = done; }), { path, changed: (...paths) => { watches.delete(watch); end(paths); }, cancel: () => { watches.delete(watch); end([]); } });
+  watches.add(watch);
+  return watch;
+};
+export const focused = () => ({ tab: tabInFront }), window = () => (noWindow ? null : { visible, platform: system }), settings = () => ({ zoom, wsl });
 export const panes = () => (claude ? [{ tab: "s1", app: "claude-code", terminal: "t1", title: "✳ Add export", focused: true }] : []);
 export const theme = () => new Proxy({}, { get: (_, color) => color });
 export const shared = (key) => saved[key];
@@ -66,7 +83,7 @@ class Panel {
       timer: { every: (_ms, job) => this.timers.push(job), after: (_ms, job) => this.later.push(job) } };
     this.view = new Subagents();
     this.view.init({}, this.cx);
-    if (claude) this.view.session.collector = { collect: async () => { this.collects++; return this.data; } };
+    if (claude && system === "macos") this.view.session.collector = { collect: async () => { this.collects++; return this.data; } };
     open.add(this);
   }
 
@@ -94,6 +111,19 @@ class Panel {
     for (const job of this.timers) job(this.cx);
     for (const job of this.jobs.splice(0)) await job(this.cx);
     return this;
+  }
+
+  /** Lets time pass without waiting for what is still going on, such as a run. */
+  async pass(ms) {
+    const start = () => { for (const job of this.jobs.splice(0)) job(this.cx); };
+    start(); // Those from init().
+    for (const end = now + ms; now < end;) {
+      now += 500;
+      for (const job of this.timers) job(this.cx);
+      start();
+      await new Promise((done) => setImmediate(done));
+    }
+    return this.draw();
   }
 
   click(id) {
@@ -125,6 +155,8 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
   });
   beforeEach(() => {
     [saved, zoom, claude, now, limitsFile, reads, visible, tabInFront] = [{}, 1, true, START, null, [], true, "s1"];
+    noWindow = false;
+    [system, wsl, runs, watches, check, userHome] = ["macos", undefined, [], new Set(), "failed", "/home/me"];
     open.clear();
   });
 
@@ -224,6 +256,15 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
     });
     assert.deepEqual(uncut(" · worktree"), [BRANCH, BRANCH], "in the box and in the details");
     assert.deepEqual(uncut(" · CTX 129k"), Array(4).fill("Opus 5.5 · high"));
+  });
+
+  test("a worktree whose branch isn't known any more", async () => {
+    const one = await panel();
+    Object.assign(one.data = session(), { agents: [{ ...agent("a1"), branch: null, worktree: true }, { ...agent("a2"), branch: null }] });
+    (await one.read()).draw();
+    const box = (id) => text(find(one.root, id));
+    assert.match(box("box-a1"), /CTX 129kworktree$/);
+    assert.doesNotMatch(box("box-a2"), /worktree|null/);
   });
 
   const MINUTE = 60e3, HOUR = 60 * MINUTE;
@@ -389,5 +430,180 @@ describe("the panel", { skip: !module.registerHooks && "needs Node 22.15 or newe
     assert.deepEqual(["settings", "down-agents", "switch-agents"].map(heard), [["button", "Panel settings"], ["button", "Move Agents down"], ["switch", "Agents: on"]]);
     one.click("switch-agents");
     assert.deepEqual(heard("switch-agents"), ["switch", "Agents: off"]);
+  });
+
+  // --- On Windows, where a run is PowerShell.
+
+  const UUID = "11111111-1111-4111-8111-111111111111", TRANSCRIPT = `./-p/${UUID}.jsonl`, AGENT = `./-p/${UUID}/subagents/agent-a1`;
+  const iso = (ms) => new Date(ms).toISOString();
+  const said = (path) => `F 9:${START / 1000}:1 ${path}\nT\t${path}\t${iso(START - 90e3)}\t${iso(START)}\t0\t\t\tclaude-a\thigh\t5\t0\nU\t${path}\tclaude-a\t7\t0\t0\t0\nB\t${path}\t0\tmain\n`;
+  const OUTPUT = `S\t${UUID}\t${START - 100e3}\tcli\tidle\n${said(TRANSCRIPT)}${said(`${AGENT}.jsonl`)}F 9:${START / 1000}:1 ${AGENT}.meta.json\nA\t${AGENT}.meta.json\tExplore\tLook around\t\t\t\t\t\n`;
+  const answer = (stdout, code = 0) => runs.at(-1).done({ code, stdout, stderr: "" });
+  const onWindows = async () => { system = "windows"; const one = await new Panel().draw().pass(500); return one; };
+
+  test("Windows: it runs the mod's script for this terminal, and watches Claude Code's two folders", async () => {
+    const one = await onWindows();
+    const [{ command, args, options }] = runs;
+    assert.match(command, /powershell\.exe$/);
+    assert.deepEqual(args.slice(args.indexOf("-File"), -2), ["-File", ".\\reader.ps1", "-Foreground", "12", "-Terminal", "10"]);
+    assert.equal(options.cwd, "C:\\Users\\me\\.config\\herdr-app/mods/subagents");
+    assert.deepEqual([...watches].map(({ path }) => path), ["/home/me/.claude/sessions", "/home/me/.claude/projects"]);
+    answer(OUTPUT);
+    await one.pass(500);
+    assert.ok(has(one, "Look around"));
+    await one.pass(10000);
+    assert.equal(runs.length, 1);
+    [...watches][1].changed(`\\\\?\\C:\\Users\\me\\.claude\\projects\\-p\\${UUID}.jsonl`);
+    await one.pass(1000);
+    assert.equal(runs.length, 2, "a change");
+  });
+
+  test("only on Windows, Plan limits says that the plugin's command needs Git", async () => {
+    assert.ok(!has(await panel(), "Git"));
+    for (wsl of [undefined, "Ubuntu"]) assert.ok(has(await onWindows(), "The command needs Git."));
+    limitsFile = reading();
+    assert.ok(!has(await onWindows(), "Git"), "once the plugin is there");
+  });
+
+  test("a panel that starts before its window waits for it to know the system", async () => {
+    for (const [name, reader] of [["windows", "WindowsReader"], ["macos", "MacReader"]]) {
+      [system, noWindow, runs] = [name, true, []];
+      const one = new Panel(); // Until there is a window, the stand-ins take any run as an error.
+      one.view.session.collector = null;
+      one.draw();
+      await one.pass(2000);
+      assert.ok(has(one, "Loading…"), name);
+      assert.deepEqual([one.view.session.collector, runs.length, watches.size], [null, 0, 0], name);
+      noWindow = false;
+      for (const job of one.timers) job(one.cx); // The next turn of its timer.
+      const { collector } = one.view.session;
+      assert.equal((collector.collector ?? collector).reader.constructor.name, reader);
+      assert.equal(one.jobs.length > 0, true, "and it reads at once");
+      one.view.close(one.cx);
+    }
+    [system, noWindow, claude] = ["macos", true, false];
+    assert.ok(has(await new Panel().draw().pass(500), "No Claude Code session in this tab."), "this needs no window");
+  });
+
+  test("Windows: a branch that was looked up apart shows soon, with no other run", async () => {
+    const one = await onWindows();
+    answer(OUTPUT.replace(`B\t${AGENT}.jsonl\t0\tmain`, `B\t${AGENT}.jsonl\t6\t`));
+    await one.pass(1000);
+    assert.equal(runs.length, 2);
+    assert.equal(runs[1].args.at(-2), "-Branch");
+    await one.pass(1000);
+    assert.ok(!has(one, "on-the-network"));
+    answer(`B\t${AGENT}.jsonl\t0\ton-the-network\n`);
+    await one.pass(1000);
+    assert.ok(has(one, "on-the-network") && has(one, "Look around"));
+    await one.pass(5000);
+    assert.equal(runs.length, 2);
+  });
+
+  test("Windows: times and quiet move on with nothing running, also with Plan limits off", async () => {
+    for (const on of [true, false]) {
+      [now, runs] = [START, []];
+      saved["subagents.sections"] = ["agents", "limits", "usage"].map((id) => ({ id, on: id !== "limits" || on }));
+      const one = await onWindows();
+      answer(OUTPUT);
+      await one.pass(1000);
+      const seen = [], status = () => { const now = text(one.root).match(/(Working|Quiet)( for)? \d+m/)?.[0]; if (now && now !== seen.at(-1)) seen.push(now); };
+      for (let i = 0; i < 14; i++) { await one.pass(30000); status(); } // No run gives an answer any more.
+      assert.deepEqual([seen.some((each) => /^Working 5m/.test(each)), seen.some((each) => /^Quiet/.test(each))], [true, true], seen.join(", "));
+      assert.ok(runs.every(({ command }) => /powershell/.test(command)) && runs.length > 1, "those that started had no answer");
+      one.view.close(one.cx);
+    }
+  });
+
+  test("Windows: with WSL nothing is run or watched, and the panel knows why", async () => {
+    wsl = "Ubuntu";
+    const one = await onWindows();
+    await one.pass(120000);
+    assert.deepEqual([runs.length, watches.size, one.view.view.agents.problem], [0, 0, "wsl"]);
+    assert.ok(has(one, "The subagents panel doesn't support WSL yet."));
+  });
+
+  test("Windows: with WSL, the plan limits and the settings still work", async () => {
+    [wsl, limitsFile] = ["Ubuntu", reading()];
+    const one = await onWindows();
+    await one.pass(3000);
+    assert.ok(reads.length && reads.every((path) => path === `/home/me/${FILE}`), "Herdr's home is the one in WSL");
+    assert.ok(has(one, "62% used"));
+    one.click("settings");
+    one.click("switch-agents");
+    assert.ok(!has(one, "WSL") && has(one, "62% used"));
+    assert.deepEqual([saved["subagents.sections"][0], runs.length], [{ id: "agents", on: false }, 0]);
+  });
+
+  test("Windows: what to do when a file is marked as downloaded, without showing who the person is", async () => {
+    [check, userHome] = ["marked", "C:\\Users\\me"];
+    const one = await onWindows(), folder = "%USERPROFILE%\\.config\\herdr-app\\mods\\subagents";
+    assert.deepEqual([one.view.session.problem, runs.length], ["marked", 0], "the script isn't even started");
+    const said = ["Windows blocked one of this panel's files because it was downloaded. To allow only that file:",
+      "1.Press Windows+R, paste this folder and press Enter:", folder, "Copy",
+      "2.Right-click the file reader or reader.ps1 (not reader-mac or reader-windows) and choose Properties.",
+      "3.At the bottom of the General tab, tick Unblock and choose OK.", "4.Close this panel and open it again."];
+    assert.ok(has(one, said.join("")), text(one.root));
+    one.click("copy-folder");
+    assert.deepEqual([one.copied, text(find(one.root, "copy-folder")), text(find(one.root, "copy-install"))], [[folder], "Copied", "Copy"]);
+    one.click("copy-install");
+    assert.deepEqual([text(find(one.root, "copy-folder")), text(find(one.root, "copy-install"))], ["Copy", "Copied"], "the clipboard has only one");
+    one.view.close(one.cx);
+    userHome = "D:\\elsewhere";
+    const other = await onWindows();
+    assert.ok(has(other, "Enter:C:\\Users\\me\\.config\\herdr-app\\mods\\subagentsCopy"), "Herdr's folder isn't in the person's");
+  });
+
+  test("Windows: why the script can't run reaches what is drawn", async () => {
+    const MESSAGES = { forbidden: "This PC doesn't allow PowerShell scripts, so the panel can't read Claude Code's files.", marked: "To allow only that file:", failed: "Can't read this session." };
+    for (const problem of ["forbidden", "marked", "failed"]) {
+      runs = [];
+      const one = await onWindows();
+      answer("", 1);
+      await one.pass(500);
+      answer(`${problem}\r\n`);
+      await one.pass(500);
+      assert.deepEqual([runs.length, one.view.view.agents.problem], [2, problem]);
+      assert.deepEqual(Object.keys(MESSAGES).filter((each) => has(one, MESSAGES[each])), [problem]);
+      assert.equal(Boolean(find(one.root, "copy-folder")), problem === "marked", "only that one has steps");
+      assert.ok(has(one, "Plan limits") && has(one, "Model usage"));
+      await one.pass(3000);
+      if (problem !== "failed") { // It asks again before it starts the script.
+        assert.equal(runs.at(-1).args.at(-1), WHY);
+        answer("failed\r\n");
+        await one.pass(500);
+      }
+      answer(OUTPUT);
+      await one.pass(2000);
+      assert.equal(one.view.session.problem, null);
+      assert.ok(has(one, "Look around"), "it works again");
+      one.view.close(one.cx);
+    }
+  });
+
+  test("Windows: hidden, in another tab, without Claude or closed, nothing is watched", async () => {
+    const one = await onWindows();
+    answer(OUTPUT);
+    await one.pass(2000);
+    for (const [why, hide, show] of [["hidden", () => { visible = false; }, () => { visible = true; }], ["another tab", () => { tabInFront = "s2"; }, () => { tabInFront = "s1"; }], ["no Claude", () => { claude = false; }, () => { claude = true; }]]) {
+      assert.equal(watches.size, 2);
+      hide();
+      runs = [];
+      await one.pass(120000);
+      assert.deepEqual([watches.size, runs.length], [0, 0], why);
+      show();
+      await one.pass(500);
+      assert.deepEqual([watches.size, runs.length], [2, 1], `${why}, and back`);
+      answer(OUTPUT);
+      await one.pass(2000);
+    }
+    [...watches][0].changed("C:\\Users\\me\\.claude\\sessions\\12.json");
+    await one.pass(1000);
+    const key = one.view.key;
+    one.view.close(one.cx);
+    assert.equal(watches.size, 0, "closed");
+    answer(OUTPUT.replace("Look around", "Too late"));
+    await new Promise((done) => setImmediate(done));
+    assert.deepEqual([one.view.key, one.dirty, one.view.session.data.agents[0].task], [key, false, "Look around"], "what its last run says is dropped");
   });
 });
