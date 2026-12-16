@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..283a67a
+index 0000000..6af9e58
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,601 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1727,11 +1727,11 @@ index 0000000..283a67a
 +      const q = this.input.value();
 +      if (q === this.query) return;
 +      this.query = q;
-+      const mine = ++this.seq;
-+      this.searching = true; // the autoload must not supersede the search that is about to start
-+      cx.timer.after(120, (cx) => { if (mine === this.seq) { this.searching = false; this.restart(cx); } });
++      const mine = ++this.typed; // its own counter: a load must not cancel the pending search
++      this.searching = true; // and the autoload waits for it
++      cx.timer.after(120, (cx) => { if (mine === this.typed) { this.searching = false; this.restart(cx); } });
 +    });
-+    this.query = "";
++    this.query = ""; this.typed = 0;
 +    this.editing = null; // id of the prompt in the editor; null while writing a new one
 +    // Grows with its text inside our own scroll area: the built-in scrollbar can't be kept visible.
 +    this.box = null;
@@ -1873,6 +1873,21 @@ index 0000000..283a67a
 +    if (!height) return;
 +    if (this.unmeasured || Math.abs(this.list.offset().y - this.drawnAt) > height / 2) cx.notify();
 +    if (this.unmeasured) return; // the content height is not final yet
++    if (this.anchor) {
++      // Every row has been re-measured at the new width: put the row that was on top back on top.
++      let top = 0;
++      for (const r of this.rows) {
++        const h = this.heights.get(this.hkey(r))?.h ?? 0;
++        if (r.id === this.anchor.id) {
++          this.lastY = Math.round(top + Math.min(this.anchor.delta, h));
++          this.jump(this.lastY, cx);
++          break;
++        }
++        top += h;
++      }
++      this.anchor = null;
++      return;
++    }
 +    if (this.grow != null) {
 +      // set by load() together with the new rows
 +      const added = Math.round(this.list.content_size().height - this.grow);
@@ -2179,26 +2194,47 @@ index 0000000..283a67a
 +    this.unmeasured = 0; this.drawnAt = y;
 +    const flush = () => { if (gap) out.push(div().w_full().flex_none().h(gap)); gap = 0; };
 +    rows.forEach((r, i) => {
-+      const key = `${r.id}:${r.ts}:${this.open.has(`${r.id}:${r.ts}`) ? 1 : 0}:${(r.body ?? this.big.get(r.id) ?? "").length}`;
-+      const h = this.heights.get(key);
-+      if (h == null) {
-+        if (fresh >= 30) { this.unmeasured++; return; }
-+        fresh++;
-+      } else if (top + h < y - 1.5 * vh || top > y + 2.5 * vh) {
-+        gap += h; top += h; return;
++      const key = this.hkey(r), m = this.heights.get(key);
++      const stale = !m || m.w !== this.width; // never measured, or measured at another width
++      const far = m && (top + m.h < y - 1.5 * vh || top > y + 2.5 * vh);
++      let draw = !far && m;
++      if (stale) {
++        if (fresh < 30) { fresh++; draw = true; }
++        else this.unmeasured++;
++        if (draw) this.unmeasured++;
 +      }
-+      top += h ?? 0;
++      if (!draw) { if (m) { gap += m.h; top += m.h; } return; }
++      top += m?.h ?? 0;
 +      flush();
 +      out.push(div().id(`measure-${key}`).w_full().flex_none()
 +        .on_size_change((size, cx) => {
-+          const first = !this.heights.has(key);
-+          this.heights.set(key, size.height / (settings().zoom || 1));
-+          if (first) cx.notify();
++          const zoom = settings().zoom || 1, w = Math.round(size.width / zoom);
++          if (w !== this.width) {
++            // The sidebar was resized: note what is on top before any height changes.
++            if (this.width && !this.anchor) this.anchor = this.topRow();
++            this.width = w;
++          }
++          this.heights.set(key, { h: size.height / zoom, w });
++          if (stale) cx.notify();
 +        })
 +        .child(this.row(r, t, (this.sort === "time" ? this.total - i : i) % 2 === 1)));
 +    });
 +    flush();
 +    return out;
++  }
++
++  hkey(r) {
++    return `${r.id}:${r.ts}:${this.open.has(`${r.id}:${r.ts}`) ? 1 : 0}:${(r.body ?? this.big.get(r.id) ?? "").length}`;
++  }
++
++  topRow() {
++    let top = 0;
++    for (const r of this.rows ?? []) {
++      const h = this.heights.get(this.hkey(r))?.h ?? 0;
++      if (top + h > this.lastY) return { id: r.id, delta: this.lastY - top };
++      top += h;
++    }
++    return null;
 +  }
 +
 +  render(_cx) {
@@ -2241,7 +2277,7 @@ index 0000000..283a67a
 +      .when(Boolean(this.error), (el) => el.child(div().px(12).py(4).text_size(12).text_color(t.ansi1).child(this.error)))
 +      .child(div().relative().w_full().flex_1().min_h(0)
 +        .child(v_flex().id("prompts-scroll").size_full().px(4).pb(14).overflow_y_scroll().track_scroll(this.list)
-+          .on_scroll_wheel((e, cx) => { if (e.delta.y > 0 && this.newer && this.list.offset().y <= 1) this.reveal(cx); })
++          .on_scroll_wheel((e, cx) => { cx.notify(); if (e.delta.y > 0 && this.newer && this.list.offset().y <= 1) this.reveal(cx); })
 +          .child(v_flex().w_full().flex_none()
 +            .children(this.windowed(rows, t)))
 +          .child(div().absolute().left(0).w(1).h(1).top(this.mark)))
