@@ -42,7 +42,7 @@ To move to a newer version:
 
 1. Save what works now: `python3 save-my-herdr-setup.py`, commit, push. Then make a full copy in a new folder, which also keeps the local git history: `B=~/herdr-app-before-update-$(date +%Y%m%d-%H%M%S); cp -Rp ~/.config/herdr-app "$B"; echo "$B"`
 2. Install the new Over9k from a git clone of it: `sh install.sh`
-3. Put your changes back on top of it, from the folder `~/.config/herdr-app/mods`: `git apply -p3 --reject <this-repo>/patches/*.patch`. A change that no longer fits is left in a `.rej` file next to its file: apply it by hand, then delete the `.rej`. Save refuses while a `.rej` is left, but it cannot tell whether you really applied it.
+3. Put your changes back on top of it, from the folder `~/.config/herdr-app/mods`: `for p in <this-repo>/patches/*.patch; do git apply -p3 --reject "$p"; done` (one patch at a time: given several at once, git stops at the first that conflicts). A change that no longer fits is left in a `.rej` file next to its file: apply it by hand, then delete the `.rej`. Save refuses while a `.rej` is left, but it cannot tell whether you really applied it.
 4. Put your layout and key bindings back from the copy made in step 1: `cp -p "$B/layouts/over9k.json" ~/.config/herdr-app/layouts/` and `cp -p "$B/keys.json" ~/.config/herdr-app/`. Copy back any `.git` you want from `$B/mods/`. Check that Herdr works.
 5. Run `python3 save-my-herdr-setup.py`. It tags the version you installed as the new pin and regenerates the patches against it.
 6. Review `git diff patches config`, commit, and push with the tag: `git push origin main --tags`. Never delete old pin tags.

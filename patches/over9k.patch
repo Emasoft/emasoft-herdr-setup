@@ -165,7 +165,7 @@ index fba3647..f562a57 100644
              continue
      windows_keep()
 diff --git a/over9k/mods/over9k/main.js b/over9k/mods/over9k/main.js
-index d367078..42b4ad4 100644
+index d367078..374c811 100644
 --- a/over9k/mods/over9k/main.js
 +++ b/over9k/mods/over9k/main.js
 @@ -12,13 +12,14 @@
@@ -296,7 +296,7 @@ index d367078..42b4ad4 100644
 +    this.parkedH = new Map(); // "local" or a machine -> the Parked view's height
 +    this.parkedOff = new Set(); // Parked views left undrawn, off screen
 +    this.parkedTop = new Map(); // "local" or a machine -> where its Parked starts in the list
-+    cx.timer.every(500, () => { if (RUNNING) { CUT.push(RUNNING); RUNNING = null; } for (const cut of CUT.splice(0)) exec("sh", ["-c", `echo "$(date +%T) cut render: $0" >> /tmp/o9-int.txt`, cut]).catch(() => {}); }); // DBG: cut-render detector
++    // (temporary debug logger removed)
 +    this.cursorY = 0;
 +    this.band = null;
 +    this.cardRound = 0;
@@ -341,7 +341,7 @@ index d367078..42b4ad4 100644
      // only when its answer could have changed (see `due`).
      cx.timer.every(250, (cx) => this.checkNew(cx));
 +    // DBG: one line every 2 s into /tmp/o9-dbg.txt (renders, ms, wheel events).
-+    cx.timer.every(10000, () => { const d = { ...DBG }; DBG.n = DBG.ms = DBG.max = DBG.slow = DBG.scrollN = DBG.wheel = DBG.cn = DBG.cms = DBG.sms = DBG.moves = 0; DBG.ph = {}; const cs = [...this.cards.values()]; exec("sh", ["-c", `echo "$(date +%T) per10s listRenders=${d.n} listMs=${d.ms} maxListMs=${d.max} cardRenders=${d.cn ?? 0} cardMs=${d.cms ?? 0} wheel=${d.wheel} bandMoves=${d.moves ?? 0} undrawn=${cs.filter((c) => c.off).length}/${cs.length} band=${this.band?.map(Math.round).join("..")} contentH=${Math.round(this.scroll.content_size().height)} countedH=${Math.round(this.cursorY)}" >> /tmp/o9-card.txt`]).catch(() => {}); });
++    // (temporary debug logger removed)
    }
  
    checkNew(cx) {
@@ -1656,16 +1656,37 @@ index d367078..42b4ad4 100644
        // On its own (no Over9k footer in this window): its help and options here.
        .when(!collapsed && !hasMod(layout(), "over9k-footer"), (el) => el.child(h_flex().id("over9k-options-row").h(32).flex_none().mx(8).mb(6).px(8).gap(9)
          .items_center().rounded(8).cursor_pointer().text_color(t.muted).border_t(1).border_color(t.border)
+diff --git a/over9k/mods/over9k/prompt-copy.svg b/over9k/mods/over9k/prompt-copy.svg
+new file mode 100644
+index 0000000..1acd91e
+--- /dev/null
++++ b/over9k/mods/over9k/prompt-copy.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M8 2h11a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z"/><path d="M3 6h1.5v14.5H17V22H5a2 2 0 0 1-2-2z"/></svg>
+diff --git a/over9k/mods/over9k/prompt-delete.svg b/over9k/mods/over9k/prompt-delete.svg
+new file mode 100644
+index 0000000..7f6c430
+--- /dev/null
++++ b/over9k/mods/over9k/prompt-delete.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6zM19 4h-3.5l-1-1h-5l-1 1H5v2h14z"/></svg>
+diff --git a/over9k/mods/over9k/prompt-edit.svg b/over9k/mods/over9k/prompt-edit.svg
+new file mode 100644
+index 0000000..d408a3c
+--- /dev/null
++++ b/over9k/mods/over9k/prompt-edit.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..0d2309c
+index 0000000..68831bb
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,349 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
-+import { View, div } from "gpui-kit";
++import { View, div, svg } from "gpui-kit";
 +import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle, Scrollbar } from "gpui-base";
 +import { appHome, theme, notify } from "herdr";
 +import { exec } from "./paths.js";
@@ -1698,19 +1719,13 @@ index 0000000..0d2309c
 +    this.query = "";
 +    this.editing = null; // id of the prompt in the editor; null while writing a new one
 +    // Grows with its text inside our own scroll area: the built-in scrollbar can't be kept visible.
-+    this.box = TextareaState.new({ placeholder: "Write the prompt… Its first line is its title." });
-+    this.box.set_auto_grow(12, 100000);
++    this.box = null;
 +    this.scroll = ScrollHandle.new();
-+    // The editor undoes by itself (cmd-z). cmd-r needs the texts an undo stepped back from.
-+    this.seen = [""]; this.redos = [];
-+    this.box.on("change", () => {
-+      const v = this.box.value(), n = this.seen.length;
-+      if (v === this.seen[n - 1]) return;
-+      if (n > 1 && v === this.seen[n - 2]) { this.redos.push(this.seen.pop()); return; }
-+      this.seen.push(v);
-+      if (this.seen.length > 500) this.seen.shift();
-+      this.redos = [];
-+      if (this.box.selected_range().end >= v.length) this.scroll.scroll_to_item(1); // typing at the end stays in view
++    this.list = ScrollHandle.new();
++    this.narrow = false; this.armed = null;
++    cx.timer.every(300, (cx) => {
++      const w = this.composing ? 0 : this.list.viewport_size().width;
++      if (w > 0 && (w < 340) !== this.narrow) { this.narrow = w < 340; cx.notify(); }
 +    });
 +    this.load(cx);
 +    this.sync(cx);
@@ -1766,10 +1781,29 @@ index 0000000..0d2309c
 +    });
 +  }
 +
-+  compose(id, text, cx) {
-+    this.editing = id;
++  // A new state for every opening, so cmd-z can never bring in another prompt's text.
++  newBox(text) {
++    this.box?.release();
++    const box = TextareaState.new({ placeholder: "Write the prompt… Its first line is its title.", value: text });
++    box.set_auto_grow(12, 100000);
++    // The textarea undoes by itself (cmd-z). cmd-r needs the text an undo stepped back from.
 +    this.seen = [text]; this.redos = [];
-+    this.box.set_value(text);
++    box.on("change", () => {
++      const v = box.value(), n = this.seen.length;
++      if (v === this.seen[n - 1]) return;
++      const back = this.seen.lastIndexOf(v);
++      if (back >= 0) { this.redos.push(this.seen[n - 1]); this.seen.length = back + 1; return; }
++      this.seen.push(v);
++      if (this.seen.length > 500) this.seen.shift();
++      this.redos = [];
++      if (box.selected_range().end >= v.length) this.scroll.scroll_to_item(1); // typing at the end stays in view
++    });
++    this.box = box;
++  }
++
++  compose(id, text, cx) {
++    this.newBox(text);
++    this.editing = id;
 +    this.composing = true;
 +    cx.notify();
 +    this.box.focus();
@@ -1815,17 +1849,20 @@ index 0000000..0d2309c
 +    cx.timer.after(30, () => {
 +      if (!this.composing || this.box.value() !== before) return;
 +      const sel = this.box.selected_range();
-+      const from = before.lastIndexOf("\n", sel.start - 1) + 1;
 +      if (!out && sel.start === sel.end) { this.box.replace("  "); return; }
-+      const block = before.slice(from, sel.end);
++      const from = sel.start === 0 ? 0 : before.lastIndexOf("\n", sel.start - 1) + 1;
++      const last = sel.end > sel.start && before[sel.end - 1] === "\n" ? sel.end - 1 : sel.end;
++      const to = before.indexOf("\n", last) < 0 ? before.length : before.indexOf("\n", last);
++      const block = before.slice(from, to);
 +      const next = out ? block.replace(/^( {1,2}|\t)/gm, "") : block.replace(/^/gm, "  ");
 +      if (next === block) return;
-+      this.box.set_selected_range({ start: from, end: sel.end });
++      this.box.set_selected_range({ start: from, end: to });
 +      this.box.replace(next);
 +    });
 +  }
 +
 +  cancel(cx) {
++    if (this.editing === null) this.draft = this.box.value();
 +    this.composing = false; this.editing = null;
 +    cx.notify();
 +  }
@@ -1842,6 +1879,7 @@ index 0000000..0d2309c
 +          if (!(await db("update", String(id), text)).updated) throw new Error("Nothing was left to save, or the prompt no longer exists.");
 +          if (this.open === id) this.open = null;
 +        }
++        if (id === null) this.draft = "";
 +        this.composing = false; this.editing = null;
 +        this.load(cx);
 +        cx.notify();
@@ -1892,6 +1930,47 @@ index 0000000..0d2309c
 +    cx.notify();
 +  }
 +
++  action(r, t, kind, label, fn) {
++    return h_flex().id(`${kind}-${r.id}`).h(20).flex_none().items_center().justify_center().gap(5).rounded(5).cursor_pointer()
++      .when(this.narrow, (el) => el.w(22))
++      .when(!this.narrow, (el) => el.w(74).px(5).justify_start())
++      .border_1().border_color(t.border).text_size(11).text_color(t.muted)
++      .hover((s) => s.bg(t.raised).text_color(t.foreground))
++      .when(kind === "delete" && this.armed === r.id, (el) => el.bg(t.ansi1).text_color("#ffffff"))
++      .on_click((_e, cx) => fn(cx))
++      .child(svg(`mods/over9k/prompt-${kind}.svg`).size(12).flex_none().text_color("#ffffff"))
++      .when(!this.narrow, (el) => el.child(label));
++  }
++
++  actions(r, t) {
++    const list = [
++      this.action(r, t, "copy", this.copied === r.id ? "copied" : "copy", (cx) => this.copy(r.id, cx)),
++      this.action(r, t, "edit", "edit", (cx) => this.edit(r.id, cx)),
++      this.action(r, t, "delete", this.armed === r.id ? "sure?" : "delete", (cx) => this.remove(r.id, cx)),
++    ];
++    return (this.narrow ? h_flex() : v_flex()).flex_none().gap(3).items_end().children(list);
++  }
++
++  // Two clicks: the first arms the button for 3 s, the second deletes.
++  remove(id, cx) {
++    if (this.armed !== id) {
++      this.armed = id;
++      cx.notify();
++      cx.timer.after(3000, (cx) => { if (this.armed === id) { this.armed = null; cx.notify(); } });
++      return;
++    }
++    this.armed = null;
++    cx.spawn(async (cx) => {
++      try {
++        await db("delete", String(id));
++        if (this.open === id) this.open = null;
++        this.load(cx);
++      } catch (e) {
++        this.fail(e, cx);
++      }
++    });
++  }
++
 +  row(r, t) {
 +    const d = new Date(r.ts), open = this.open === r.id;
 +    return v_flex().w_full().flex_none().px(8).py(7).gap(6).rounded(8).border_b(1).border_color(t.border)
@@ -1905,12 +1984,11 @@ index 0000000..0d2309c
 +          .hover((s) => s.bg(t.raised))
 +          .on_click((_e, cx) => this.star(r, cx))
 +          .child(r.fav ? "★" : "☆"))
-+        .child(v_flex().flex_none().items_end().text_size(10.5).text_color(t.ansi3)
-+          .child(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`)
-+          .child(`${pad(d.getHours())}:${pad(d.getMinutes())}`)))
-+      .child(h_flex().w_full().gap(6).justify_end()
-+        .child(this.button(`copy-${r.id}`, this.copied === r.id ? "✓ copied" : "⧉ copy", t, false, (cx) => this.copy(r.id, cx)))
-+        .child(this.button(`edit-${r.id}`, "edit", t, false, (cx) => this.edit(r.id, cx))))
++        .child(v_flex().flex_none().items_end().gap(3)
++          .child(v_flex().items_end().text_size(10.5).text_color(t.ansi3)
++            .child(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`)
++            .child(`${pad(d.getHours())}:${pad(d.getMinutes())}`))
++          .child(this.actions(r, t))))
 +      .when(open, (el) => el.child(div().w_full().text_size(12.5).text_color(t.muted).child(this.body || "…")));
 +  }
 +  render(_cx) {
@@ -1939,13 +2017,14 @@ index 0000000..0d2309c
 +        .child(this.button("prompts-all", "All", t, this.only === "all", (cx) => this.show("all", cx)))
 +        .child(this.button("prompts-fav", "★ Favourites", t, this.only === "fav", (cx) => this.show("fav", cx)))
 +        .child(div().flex_1())
-+        .child(this.button("prompts-add", "+", t, false, (cx) => this.compose(null, "", cx))))
++        .child(this.button("prompts-add", "+", t, false, (cx) => this.compose(null, this.draft ?? "", cx))))
 +      .child(h_flex().flex_none().px(8).py(6).gap(6).items_center()
 +        .child(this.button("prompts-by-time", "Time", t, this.sort === "time", (cx) => this.sortBy("time", cx)))
 +        .child(this.button("prompts-by-title", "Title", t, this.sort === "title", (cx) => this.sortBy("title", cx)))
 +        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim)
 +          .child(this.rows ? `${this.total} prompt${this.total === 1 ? "" : "s"}` : "Loading…")))
 +      .when(Boolean(this.error), (el) => el.child(div().px(12).py(4).text_size(12).text_color(t.ansi1).child(this.error)))
++      .child(div().id("prompts-width").w_full().h(1).flex_none().overflow_y_scroll().track_scroll(this.list).child(div().h(1)))
 +      .child(v_flex().id("prompts-scroll").flex_1().min_h(0).px(4).pb(14).overflow_y_scrollbar()
 +        .child(v_flex().w_full().flex_none()
 +          .children(rows.map((r) => this.row(r, t)))
@@ -1955,10 +2034,10 @@ index 0000000..0d2309c
 +}
 diff --git a/over9k/mods/over9k/prompts_db.py b/over9k/mods/over9k/prompts_db.py
 new file mode 100644
-index 0000000..dab049c
+index 0000000..6777dab
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts_db.py
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,246 @@
 +#!/usr/bin/env python3
 +"""Archive of the prompts the user typed into their agents, for the Prompts tab.
 +
@@ -2010,6 +2089,13 @@ index 0000000..dab049c
 +  INSERT INTO fts(rowid, body) VALUES (new.id, new.body);
 +END;
 +CREATE TABLE IF NOT EXISTS offsets(source TEXT PRIMARY KEY, inode INTEGER, pos INTEGER);
++CREATE TRIGGER IF NOT EXISTS prompts_ad AFTER DELETE ON prompts BEGIN
++  INSERT INTO fts(fts, rowid, body) VALUES ('delete', old.id, old.body);
++END;
++CREATE TABLE IF NOT EXISTS history(prompt_id INTEGER NOT NULL, replaced_at INTEGER NOT NULL, body TEXT NOT NULL);
++CREATE TRIGGER IF NOT EXISTS prompts_keep AFTER UPDATE OF body ON prompts BEGIN
++  INSERT INTO history VALUES (old.id, unixepoch() * 1000, old.body);
++END;
 +"""
 +
 +ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -2185,6 +2271,11 @@ index 0000000..dab049c
 +    elif cmd == "add" and len(argv) == 2:
 +        db = connect()
 +        out = {"added": insert(db, "custom", int(time.time() * 1000), argv[1], argv[1])}
++        db.commit()
++    elif cmd == "delete" and len(argv) == 2:
++        db = connect()
++        db.execute("INSERT INTO history SELECT id, unixepoch() * 1000, body FROM prompts WHERE id=?", (int(argv[1]),))
++        out = {"deleted": db.execute("DELETE FROM prompts WHERE id=?", (int(argv[1]),)).rowcount}
 +        db.commit()
 +    elif cmd == "update" and len(argv) == 3:
 +        out = {"updated": update(int(argv[1]), argv[2])}
