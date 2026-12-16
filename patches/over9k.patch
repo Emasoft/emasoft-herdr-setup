@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..ecc5512
+index 0000000..7668a76
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,401 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1721,7 +1721,9 @@ index 0000000..ecc5512
 +    // Grows with its text inside our own scroll area: the built-in scrollbar can't be kept visible.
 +    this.box = null;
 +    this.scroll = ScrollHandle.new();
-+    this.armed = null; this.tip = null;
++    this.armed = null; this.tip = null; this.discard = false;
++    this.caret = { top: 0, height: 1 }; this.caretAt = "";
++    cx.timer.every(120, (cx) => this.follow(cx));
 +    this.load(cx);
 +    this.sync(cx);
 +    cx.timer.every(3000, (cx) => this.sync(cx));
@@ -1791,17 +1793,45 @@ index 0000000..ecc5512
 +      this.seen.push(v);
 +      if (this.seen.length > 500) this.seen.shift();
 +      this.redos = [];
-+      if (box.selected_range().end >= v.length) this.scroll.scroll_to_item(1); // typing at the end stays in view
++      // (scrolling to the cursor is done by follow())
 +    });
 +    this.box = box;
 +  }
 +
 +  compose(id, text, cx) {
 +    this.newBox(text);
++    this.original = text;
 +    this.editing = id;
-+    this.composing = true;
++    this.composing = true; this.discard = false; this.tip = null;
++    this.caret = { top: 0, height: 1 }; this.caretAt = "";
 +    cx.notify();
 +    this.box.focus();
++  }
++
++  // The textarea is as tall as its text and our scroll area does the scrolling, so
++  // the cursor is kept in view here: estimate its line, put a marker there, reveal it.
++  follow(cx) {
++    if (!this.composing) return;
++    const sel = this.box.selected_range(), text = this.box.value();
++    const at = `${sel.start}:${sel.end}:${text.length}`;
++    if (at === this.caretAt) return;
++    const [start, end] = this.caretAt.split(":").map(Number);
++    const head = sel.end === end && sel.start !== start ? sel.start : sel.end;
++    const size = this.scroll.viewport_size();
++    if (!size.width) return;
++    this.caretAt = at;
++    const cols = Math.max(10, Math.floor((size.width - 26) / 7.8));
++    let before = 0, total = 0, pos = 0;
++    for (const line of text.split("\n")) {
++      if (head >= pos) before = total + Math.floor(Math.min(head - pos, line.length) / cols);
++      total += Math.max(1, Math.ceil(line.length / cols));
++      pos += line.length + 1;
++    }
++    const height = Math.max(0, this.scroll.content_size().height - 13);
++    const line = height / Math.max(total, 12);
++    this.caret = { top: Math.max(0, 6 + (before - 1) * line), height: line * 3 };
++    this.scroll.scroll_to_item(2);
++    cx.notify();
 +  }
 +
 +  edit(id, cx) {
@@ -1809,13 +1839,13 @@ index 0000000..ecc5512
 +      try {
 +        const r = await db("get", String(id));
 +        if (r.body == null) throw new Error("This prompt is no longer in the archive.");
++        if (this.composing) return; // an editor was opened while this was loading
 +        this.compose(id, r.body, cx);
 +      } catch (e) {
 +        this.fail(e, cx);
 +      }
 +    });
 +  }
-+
 +  copy(id, cx) {
 +    cx.spawn(async (cx) => {
 +      try {
@@ -1857,27 +1887,41 @@ index 0000000..ecc5512
 +  }
 +
 +  cancel(cx) {
-+    if (this.editing === null) this.draft = this.box.value();
-+    this.composing = false; this.editing = null;
++    if (this.saving) return;
++    const text = this.box.value();
++    if (this.editing === null) this.draft = text;
++    else if (text !== this.original && !this.discard) {
++      // unsaved changes: the first click only asks
++      this.discard = true;
++      cx.notify();
++      cx.timer.after(3000, (cx) => { this.discard = false; cx.notify(); });
++      return;
++    }
++    this.close(cx);
++  }
++
++  close(cx) {
++    this.composing = false; this.editing = null; this.discard = false; this.tip = null;
 +    cx.notify();
 +  }
 +
 +  save(cx) {
 +    const text = this.box.value(), id = this.editing;
-+    if (!text.trim() || this.saving) return;
++    if (this.saving) return;
++    if (!text.trim()) { notify({ title: "Prompt not saved", body: "The prompt is empty.", level: "error" }); return; }
++    if (id !== null && text === this.original) { this.close(cx); return; }
 +    this.saving = true;
 +    cx.spawn(async (cx) => {
 +      try {
 +        if (id === null) {
 +          if (!(await db("add", text)).added) throw new Error("Nothing was left to save once control characters were removed.");
++          this.draft = "";
 +        } else {
 +          if (!(await db("update", String(id), text)).updated) throw new Error("Nothing was left to save, or the prompt no longer exists.");
 +          if (this.open === id) this.open = null;
 +        }
-+        if (id === null) this.draft = "";
-+        this.composing = false; this.editing = null;
++        this.close(cx);
 +        this.load(cx);
-+        cx.notify();
 +      } catch (e) {
 +        notify({ title: "Prompt not saved", body: String(e?.message ?? e), level: "error" });
 +      } finally {
@@ -1885,7 +1929,6 @@ index 0000000..ecc5512
 +      }
 +    });
 +  }
-+
 +  button(id, label, t, on, fn) {
 +    return h_flex().id(id).h(24).px(9).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
 +      .border_1().border_color(t.border).text_size(12)
@@ -1927,26 +1970,27 @@ index 0000000..ecc5512
 +
 +  // `el` with `text` in a label to its left while the pointer is on it. Drawn here:
 +  // Herdr's own tooltips don't show in this sidebar.
-+  tipped(key, text, t, el) {
++  tipped(key, text, t, el, right = 27) {
 +    return div().relative().flex_none()
 +      .child(el.on_hover((on, cx) => {
 +        if (on) this.tip = key;
 +        else if (this.tip === key) this.tip = null;
 +        cx.notify();
 +      }))
-+      .when(this.tip === key, (w) => w.child(div().absolute().right(27).top(0).px(7).py(3).rounded(6)
++      .when(this.tip === key, (w) => w.child(div().absolute().right(right).top(0).px(7).py(3).rounded(6)
 +        .bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.foreground)
 +        .whitespace_nowrap().child(text)));
 +  }
 +
 +  action(r, t, kind, label, fn) {
 +    const key = `${kind}-${r.id}`;
++    const right = 27 + 25 * ["copy", "edit", "delete"].indexOf(kind);
 +    return this.tipped(key, label, t, h_flex().id(key).w(22).h(20).flex_none().items_center().justify_center().rounded(5).cursor_pointer()
 +      .border_1().border_color(t.border)
 +      .hover((s) => s.bg(t.raised))
 +      .when(kind === "delete" && this.armed === r.id, (e) => e.bg(t.ansi1))
 +      .on_click((_e, cx) => fn(cx))
-+      .child(svg(`mods/over9k/prompt-${kind}.svg`).size(12).flex_none().text_color("#ffffff")));
++      .child(svg(`mods/over9k/prompt-${kind}.svg`).size(12).flex_none().text_color("#ffffff")), right);
 +  }
 +
 +  actions(r, t) {
@@ -1967,6 +2011,7 @@ index 0000000..ecc5512
 +    cx.spawn(async (cx) => {
 +      try {
 +        await db("delete", String(id));
++        this.tip = null;
 +        if (this.open === id) this.open = null;
 +        this.load(cx);
 +      } catch (e) {
@@ -2000,6 +2045,8 @@ index 0000000..ecc5512
 +    const t = theme();
 +    if (this.composing) {
 +      return v_flex().size_full().min_h(0).px(10).py(8).gap(10)
++        // Backspace can land on an older text just like an undo does; it must not feed cmd-r.
++        .on_key_up((e) => { if (e.key === "backspace" || e.key === "delete") this.redos = []; })
 +        .on_key_down((e, cx) => {
 +          if (e.keystroke === "cmd-r") this.redo();
 +          else if (e.keystroke === "tab" || e.keystroke === "shift-tab") this.indent(e.keystroke === "shift-tab", cx);
@@ -2008,10 +2055,11 @@ index 0000000..ecc5512
 +        .child(div().relative().w_full().flex_1().min_h(0).rounded(8).border_1().border_color(t.border)
 +          .child(v_flex().id("prompt-edit").size_full().p(6).pr(16).overflow_y_scroll().track_scroll(this.scroll)
 +            .child(Textarea.new(this.box).w_full().flex_none().font_family(settings().font_family).text_size(13).text_color(t.foreground))
-+            .child(div().h(1).flex_none()))
++            .child(div().h(1).flex_none())
++            .child(div().absolute().left(0).w(1).top(this.caret.top).h(this.caret.height)))
 +          .child(Scrollbar.vertical("prompt-edit").mode("always").absolute().inset_0()))
 +        .child(h_flex().flex_none().gap(8).justify_end()
-+          .child(this.button("prompt-cancel", "cancel", t, false, (cx) => this.cancel(cx)))
++          .child(this.button("prompt-cancel", this.discard ? "discard changes?" : "cancel", t, false, (cx) => this.cancel(cx)))
 +          .child(this.button("prompt-save", "save", t, true, (cx) => this.save(cx))));
 +    }
 +    const rows = this.rows ?? [];
