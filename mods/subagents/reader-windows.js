@@ -99,9 +99,9 @@ export function describe({ listed, main, read, waiting, due, started, room }) {
   const seconds = ({ ms }) => ms / 1000;
   // What changes later can't have an older time than the newest one seen, or than that run. Those near it are told apart.
   const since = Math.max(0, Math.floor(Math.min(started, Math.max(...[...listed.values()].map(({ ms }) => ms))) / 1000) - MARGIN);
-  const unread = [], later = [];
+  const unread = [], later = [], missed = new Set();
   for (const [path, file] of listed) {
-    if (read.get(path) !== file.stamp) { if (seconds(file) < since) unread.push(file); } else if (seconds(file) >= since) later.push(file);
+    if (read.get(path) !== file.stamp) { missed.add(file.stamp); if (seconds(file) < since) unread.push(file); } else if (seconds(file) >= since) later.push(file);
   }
   const args = ["-Main", main.inode, "-Since", `${since}`];
   room -= args.join(" ").length;
@@ -116,7 +116,8 @@ export function describe({ listed, main, read, waiting, due, started, room }) {
   if (!add("-Again", unread.map(({ inode }) => inode))) return [];
   add("-Ask", due.slice(0, MOST_DUE).map((path) => listed.get(path)?.inode).filter(Boolean));
   add("-Wait", waiting.map(({ inode, size }) => `${inode}:${size}`));
-  add("-Same", later.sort((a, b) => b.size - a.size).map(({ stamp }) => stamp));
+  // Two files can have the same stamp. Then both are read again, as the script would skip both.
+  add("-Same", later.filter(({ stamp }) => !missed.has(stamp)).sort((a, b) => b.size - a.size).map(({ stamp }) => stamp));
   return args;
 }
 
@@ -182,7 +183,8 @@ export class WindowsReader {
     const [first] = [...(owed ?? [])].map((path) => this.last.listed.get(path)).filter(Boolean).sort((a, b) => b.size - a.size);
     // A failure here must not keep the agents from being read, so for a while it goes without the messages.
     const picks = Boolean(messages) && Math.abs(started - this.failedAt) >= ALONE_MS, again = picks && messages.due ? this.last.main : null;
-    if (first ?? again) args.push("-First", (first ?? again).inode);
+    const goesFirst = first ?? again;
+    if (goesFirst) args.push("-First", `${goesFirst.inode}:${goesFirst.size}`);
     const last = picks ? ["-Prompts"] : [];
     const used = [this.powershell, ...OPTIONS, ...ALLOW, "-File", ".\\reader.ps1", ...args, ...last].reduce((sum, arg) => sum + arg.length + 3, 100);
     const read = new Map([...known, ...this.metas].map(([path, { stamp }]) => [path, stamp]));
