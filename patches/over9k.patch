@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..a4d22ba
+index 0000000..c3f701d
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,499 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1793,6 +1793,7 @@ index 0000000..a4d22ba
 +        this.remember();
 +        cx.notify();
 +      } catch (e) {
++        if (before !== null) this.newer = true; // still held: the next scroll to the top tries again
 +        if (mine === this.seq) this.fail(e, cx);
 +      }
 +    });
