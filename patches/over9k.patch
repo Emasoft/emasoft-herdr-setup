@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..1d40345
+index 0000000..3ef9f72
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,520 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1726,7 +1726,8 @@ index 0000000..1d40345
 +      if (q === this.query) return;
 +      this.query = q;
 +      const mine = ++this.seq;
-+      cx.timer.after(120, (cx) => { if (mine === this.seq) this.restart(cx); });
++      this.searching = true; // the autoload must not supersede the search that is about to start
++      cx.timer.after(120, (cx) => { if (mine === this.seq) { this.searching = false; this.restart(cx); } });
 +    });
 +    this.query = "";
 +    this.editing = null; // id of the prompt in the editor; null while writing a new one
@@ -1783,8 +1784,8 @@ index 0000000..1d40345
 +        if (mine !== this.seq) return; // a newer search started meanwhile
 +        if (before !== null) {
 +          this.ceil = top; this.limit = limit;
-+          // By agent the new ones go in further down, at the top of their group: no offset to correct.
-+          if (r.total > before && this.sort === "time") {
++          // reveal() only runs in the time sort, where they go in above everything.
++          if (r.total > before) {
 +            // Measured now, not when the load started: an entry expanded meanwhile is not new rows.
 +            this.grow = this.list.content_size().height; this.growTicks = 0;
 +          }
@@ -1842,14 +1843,14 @@ index 0000000..1d40345
 +
 +  // A new search, sort or filter, or a prompt added with +: newest rows, from the top.
 +  restart(cx) {
-+    this.ceil = 0; this.limit = PAGE; this.restore = null; this.grow = null;
++    this.ceil = 0; this.limit = PAGE; this.restore = null; this.grow = null; this.searching = false;
 +    this.jump(0, cx);
 +    this.load(cx);
 +  }
 +
 +  // The held prompts go in above, and the offset grows by their height, so the entry on top stays put.
 +  reveal(cx) {
-+    if (this.sort === "title") return; // by title they would go in all over the list
++    if (this.sort !== "time") return; // by title or agent they would go in mid-list and move what is on screen
 +    this.newer = false;
 +    this.load(cx, this.total);
 +  }
@@ -1873,7 +1874,7 @@ index 0000000..1d40345
 +    }
 +    const y = Math.round(this.list.offset().y);
 +    // Lazy loading: the next page is fetched before the bottom comes into view.
-+    if (!this.loading && this.rows.length < this.total && !(Date.now() < this.retryAt)
++    if (!this.loading && !this.searching && this.rows.length < this.total && !(Date.now() < this.retryAt)
 +        && this.list.content_size().height - height - y < 2 * height) {
 +      this.limit = this.rows.length + PAGE;
 +      this.load(cx);
