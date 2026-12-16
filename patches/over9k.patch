@@ -1679,15 +1679,15 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..bcc2f76
+index 0000000..6f406e5
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,798 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
 +import { View, div, svg } from "gpui-kit";
-+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle, Scrollbar } from "gpui-base";
++import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 +import { appHome, theme, notify, settings } from "herdr";
 +import { exec } from "./paths.js";
 +
@@ -1709,6 +1709,8 @@ index 0000000..bcc2f76
 +    // ceil: newest prompt id the list shows. restore: scroll offset to go back to after a reload.
 +    this.ceil = 0; this.newer = false; this.restore = null; this.lastY = 0; this.mark = 0;
 +    this.list = ScrollHandle.new();
++    // views: lists left behind by a search, sort or filter change, to come back to where they were.
++    this.views = new Map(); this.shown = null; this.merge = null; this.reserved = false; this.target = null; this.drag = null;
 +    // heights: measured height of each row, so rows far from the viewport can be a blank spacer.
 +    this.heights = new Map(); this.unmeasured = 0; this.drawnAt = 0;
 +    try {
@@ -1716,7 +1718,7 @@ index 0000000..bcc2f76
 +      if (sort === "title" || sort === "agent") this.sort = sort;
 +      const s = JSON.parse(localStorage.getItem("prompts.state") || "null");
 +      if (s) {
-+        this.open = new Set((s.open || []).slice(-1));
++        this.open = new Set((s.open || []).filter((k) => typeof k === "string").slice(-1)); // older versions saved bare ids
 +        this.ceil = s.ceil || 0;
 +        this.limit = s.limit || PAGE;
 +        if (s.y > 0) this.restore = s.y;
@@ -1772,20 +1774,30 @@ index 0000000..bcc2f76
 +  // Nothing is committed until the answer is in: a failed or superseded load leaves them held.
 +  // `more`: fetch only the page after the rows already loaded.
 +  load(cx, before = null, more = false) {
-+    const mine = ++this.seq;
-+    this.loading = true;
++    const mine = ++this.seq, key = this.viewKey();
++    this.loading = true; this.merge = null;
 +    cx.spawn(async (cx) => {
 +      try {
 +        let limit = this.limit;
-+        const search = (ceil) => db("search", this.sort, String(limit), this.query, this.only, String(ceil));
++        // In chunks: a list scrolled far down is too big for one call to answer in time.
++        const search = async (ceil) => {
++          const r = await db("search", this.sort, String(Math.min(limit, 500)), this.query, this.only, String(ceil));
++          while (mine === this.seq && r.rows.length < limit && r.rows.length < r.total) {
++            const next = await db("search", this.sort, String(Math.min(500, limit - r.rows.length)), this.query, this.only, String(ceil || r.max), String(r.rows.length));
++            if (!next.rows.length) break;
++            r.rows = r.rows.concat(next.rows);
++          }
++          return r;
++        };
 +        let r;
 +        if (more) {
 +          const have = this.rows;
 +          r = await db("search", this.sort, String(PAGE), this.query, this.only, String(this.ceil), String(have.length));
-+          const seen = new Set(have.map((x) => x.id));
-+          r.rows = have.concat(r.rows.filter((x) => !seen.has(x.id)));
 +          if (mine !== this.seq) return;
-+          if (r.rows.length === have.length) r.total = have.length; // nothing left to fetch
++          // From this.rows as it is now: a prompt may have been deleted or edited meanwhile.
++          const seen = new Set(this.rows.map((x) => x.id));
++          r.rows = this.rows.concat(r.rows.filter((x) => !seen.has(x.id)));
++          if (r.rows.length === this.rows.length) r.total = r.rows.length; // nothing left to fetch
 +          this.limit = Math.max(PAGE, r.rows.length);
 +        } else r = await search(before === null ? this.ceil : 0);
 +        const top = r.max;
@@ -1805,7 +1817,7 @@ index 0000000..bcc2f76
 +        // Also lowered when the newest prompt was deleted: its id is given to the next one.
 +        if (!this.ceil || r.max < this.ceil) this.ceil = r.max;
 +        this.newer = r.max > this.ceil;
-+        this.rows = r.rows; this.total = r.total; this.error = null;
++        this.rows = r.rows; this.total = r.total; this.error = null; this.shown = key;
 +        this.remember();
 +        cx.notify();
 +      } catch (e) {
@@ -1842,8 +1854,13 @@ index 0000000..bcc2f76
 +  }
 +
 +  remember() {
-+    if (this.query || this.only !== "all" || this.restore !== null) return;
-+    try { localStorage.setItem("prompts.state", JSON.stringify({ open: [...this.open], ceil: this.ceil, limit: this.limit, y: this.lastY })); } catch {}
++    if (this.restore !== null) return;
++    try {
++      let s = { open: [...this.open], ceil: this.ceil, limit: this.limit, y: this.lastY };
++      // A reload comes back to All without a search: from any other view only what is expanded carries over.
++      if (this.query || this.only !== "all") s = { ...JSON.parse(localStorage.getItem("prompts.state") || "{}"), open: s.open };
++      localStorage.setItem("prompts.state", JSON.stringify(s));
++    } catch {}
 +  }
 +
 +  // Scroll so that the offset is `y`: a 1px marker is put where revealing it needs exactly that.
@@ -1851,51 +1868,135 @@ index 0000000..bcc2f76
 +    // Revealing scrolls as little as it can: below the viewport the marker lands on the bottom edge,
 +    // above it on the top edge. So it sits one viewport lower for a jump down, and at y for a jump up.
 +    this.mark = y > this.list.offset().y ? y + this.list.viewport_size().height - 1 : Math.max(0, y);
++    this.target = y; this.targetTicks = 0; // watch() takes the marker away once the jump has landed
 +    this.list.scroll_to_item(1);
 +    cx.timer.after(40, (cx) => cx.notify()); // draw the rows around where the jump landed
 +    cx.notify();
 +  }
 +
 +  // Our own scrollbar: the built-in one has a fixed width, and it is too thin.
-+  bar() {
-+    const vh = this.list.viewport_size().height, ch = this.list.content_size().height;
-+    if (!vh || ch <= vh + 1) return div();
-+    const th = Math.max(30, vh * vh / ch), top = (vh - th) * Math.min(1, this.list.offset().y / (ch - vh));
++  // `reserve`: empty room at the end of the content, which the bar leaves out.
++  bar(id, handle, reserve, always, go) {
++    const vh = handle.viewport_size().height, ch = Math.max(vh, handle.content_size().height - reserve);
++    if (!vh || (ch <= vh + 1 && !always)) return div();
++    // While dragging, the scale is the one the drag started with: a page loading must not move the thumb.
++    const held = this.drag?.id === id ? this.drag : null;
++    const range = held?.range ?? Math.max(1, ch - vh), th = held?.th ?? Math.min(vh, Math.max(30, vh * vh / ch));
++    const top = (vh - th) * Math.min(1, handle.offset().y / range);
 +    const zoom = settings().zoom || 1;
-+    const drag = (py, cx) => this.jump(Math.round(Math.min(1, Math.max(0, (py - this.grab) / (vh - th))) * (ch - vh)), cx);
-+    return div().id("prompts-bar").absolute().top(0).right(0).w(14).h(vh)
++    const drag = (py, cx) => {
++      const d = this.drag;
++      go(Math.round(Math.min(1, Math.max(0, (py - d.grab) / Math.max(1, vh - d.th))) * d.range), cx);
++    };
++    return div().id(`prompts-bar-${id}`).absolute().top(0).right(0).w(14).h(vh)
 +      .on_mouse_down("left", (e, cx) => {
 +        const py = (e.local_position?.y ?? 0) / zoom;
-+        this.grab = py >= top && py <= top + th ? py - top : th / 2;
++        this.drag = { id, range, th, grab: py >= top && py <= top + th ? py - top : th / 2 };
 +        drag(py, cx);
 +      })
 +      .on_window_mouse_move((e, cx) => {
-+        if (this.grab == null) return;
-+        if (e.pressed_button !== "left") { this.grab = null; return; }
++        if (this.drag?.id !== id) return;
++        if (e.pressed_button !== "left") { this.drag = null; return; }
 +        drag(e.local_position.y / zoom, cx);
 +      })
-+      .on_window_mouse_up("left", () => { this.grab = null; })
++      .on_window_mouse_up("left", () => { this.drag = null; })
 +      .child(div().absolute().left(1).w(12).top(top).h(th).rounded(6).bg("#ffffff33").hover((s) => s.bg("#ffffff55")));
 +  }
 +
-+  // A new search, sort or filter, or a prompt added with +: newest rows, from the top.
-+  restart(cx) {
-+    this.ceil = 0; this.limit = PAGE; this.restore = null; this.grow = null; this.searching = false;
++  viewKey() {
++    return `${this.sort}\n${this.only}\n${this.query}`;
++  }
++
++  // A new search, sort or filter, or a prompt added with + (`added`). A list that was on screen
++  // before comes back where it was left; one never seen, and the list after +, starts at the top.
++  restart(cx, added = false) {
++    if (added) this.views.clear();
++    else if (this.rows && this.shown && this.restore === null) {
++      this.views.delete(this.shown);
++      this.views.set(this.shown, { rows: this.rows, total: this.total, limit: this.limit, ceil: this.ceil, y: Math.round(this.list.offset().y) });
++      if (this.views.size > 8) this.views.delete(this.views.keys().next().value);
++    }
++    this.grow = null; this.anchor = null; this.merge = null; this.searching = false; this.restore = null; this.reserved = false;
++    this.shown = null;
++    const saved = added ? null : this.views.get(this.viewKey());
++    if (saved) {
++      ++this.seq; this.loading = false; // whatever was loading is for another list
++      this.shown = this.viewKey();
++      this.rows = saved.rows; this.total = saved.total; this.limit = saved.limit; this.ceil = saved.ceil;
++      this.newer = true; // prompts may have arrived meanwhile
++      this.lastY = saved.y; this.error = null;
++      this.jump(saved.y, cx);
++      return;
++    }
++    this.ceil = 0; this.limit = PAGE; this.lastY = 0;
 +    this.jump(0, cx);
 +    this.load(cx);
 +  }
 +
-+  // The held prompts go in above, and the offset grows by their height, so the entry on top stays put.
++  // Time sort: the held prompts go in above, and the offset grows by their height, so the entry on top stays put.
 +  reveal(cx) {
-+    if (this.sort !== "time") return; // by title or agent they would go in mid-list and move what is on screen
++    if (this.sort !== "time") return; // by title or agent they go in mid-list: see mergeNew()
 +    this.newer = false;
 +    this.load(cx, this.total);
++  }
++
++  // Title and agent sort: new prompts belong in the middle of the list, so they go in as they arrive.
++  mergeNew(cx) {
++    const mine = ++this.seq;
++    this.loading = true; this.newer = false;
++    cx.spawn(async (cx) => {
++      try {
++        const r = await db("newer", this.sort, this.query, this.only, String(this.ceil));
++        if (mine !== this.seq) return;
++        const rows = this.rows.slice(), added = [], have = new Set(rows.map((x) => x.id));
++        const whole = this.rows.length >= this.total;
++        for (const x of r.rows) { // in ascending rank, so each rank is already right when it is used
++          if (have.has(x.id) || !(x.rank < rows.length || (whole && x.rank === rows.length))) continue;
++          rows.splice(x.rank, 0, x);
++          added.push(x);
++        }
++        this.merge = { rows, added, total: r.total, ceil: r.max };
++        cx.notify();
++      } catch (e) {
++        if (mine !== this.seq) return;
++        this.loading = false; this.newer = true; this.retryAt = Date.now() + 3000;
++        this.fail(e, cx);
++      }
++    });
++  }
++
++  finishMerge(cx) {
++    const m = this.merge;
++    if (m.added.some((r) => this.heights.get(this.hkey(r))?.w !== this.width)) { cx.notify(); return; }
++    const y = Math.round(this.list.offset().y);
++    let id = null, delta = 0, top = 0;
++    for (const r of this.rows) {
++      const h = this.heights.get(this.hkey(r))?.h ?? 0;
++      if (top + h > y) { id = r.id; delta = y - top; break; }
++      top += h;
++    }
++    this.merge = null; this.loading = false;
++    this.rows = m.rows; this.total = m.total; this.ceil = m.ceil; this.limit = Math.max(PAGE, m.rows.length);
++    if (id !== null && m.added.length) {
++      top = 0;
++      for (const r of m.rows) {
++        if (r.id === id) { this.lastY = Math.round(top + delta); this.jump(this.lastY, cx); break; }
++        top += this.heights.get(this.hkey(r))?.h ?? 0;
++      }
++    }
++    this.remember();
++    cx.notify();
 +  }
 +
 +  watch(cx) {
 +    if (this.composing || !this.rows) return;
 +    const height = this.list.viewport_size().height;
 +    if (!height) return;
++    if (this.target != null && (Math.abs(this.list.offset().y - this.target) < 2 || ++this.targetTicks > 10)) {
++      // Left in place, a marker far down would count as content and hide later growth of the list.
++      this.target = null; this.mark = 0;
++      cx.notify();
++    }
 +    if (this.unmeasured || Math.round(this.list.offset().y) !== Math.round(this.drawnAt)) cx.notify(); // also moves the scrollbar thumb
 +    if (this.unmeasured) return; // the content height is not final yet
 +    if (this.anchor) {
@@ -1913,6 +2014,7 @@ index 0000000..bcc2f76
 +      this.anchor = null;
 +      return;
 +    }
++    if (this.merge) { this.finishMerge(cx); return; }
 +    if (this.grow != null) {
 +      // set by load() together with the new rows
 +      const added = Math.round(this.list.content_size().height - this.grow);
@@ -1926,10 +2028,11 @@ index 0000000..bcc2f76
 +      if (y > 0) { this.restore = null; this.jump(y, cx); }
 +      return;
 +    }
++    const idle = !this.loading && !this.searching && !(Date.now() < this.retryAt);
++    if (idle && this.newer && this.sort !== "time" && this.ceil) { this.mergeNew(cx); return; }
 +    const y = Math.round(this.list.offset().y);
 +    // Lazy loading: the next page is fetched before the bottom comes into view.
-+    if (!this.loading && !this.searching && this.rows.length < this.total && !(Date.now() < this.retryAt)
-+        && this.list.content_size().height - 3000 - height - y < 8 * height) {
++    if (idle && this.rows.length < this.total && this.list.content_size().height - 3000 - height - y < 8 * height) {
 +      this.load(cx, null, true);
 +    }
 +    if (y === this.lastY) return;
@@ -2078,12 +2181,20 @@ index 0000000..bcc2f76
 +          if (!(await db("add", text)).added) throw new Error("Nothing was left to save once control characters were removed.");
 +          this.draft = "";
 +          this.close(cx);
-+          this.restart(cx);
++          this.restart(cx, true);
 +        } else {
 +          if (!(await db("update", String(id), text)).updated) throw new Error("Nothing was left to save, or the prompt no longer exists.");
 +          this.big.delete(id);
 +          this.close(cx);
-+          this.load(cx);
++          // Patched in place: reloading every loaded row would be slow after a long scroll.
++          const got = await db("get", String(id));
++          const body = got.body ?? "", small = body.length <= 200000;
++          if (!small) this.big.set(id, body);
++          for (const key of this.heights.keys()) if (key.startsWith(`${id}:`)) this.heights.delete(key);
++          for (const v of [this, ...this.views.values()]) {
++            v.rows = v.rows?.map((x) => (x.id === id ? { ...x, title: got.title, body: small ? body : null } : x)) ?? v.rows;
++          }
++          cx.notify();
 +        }
 +      } catch (e) {
 +        notify({ title: "Prompt not saved", body: String(e?.message ?? e), level: "error" });
@@ -2110,12 +2221,17 @@ index 0000000..bcc2f76
 +
 +  star(r, cx) {
 +    const fav = !r.fav;
-+    r.fav = fav;
++    for (const v of [this, ...this.views.values()]) for (const x of v.rows ?? []) if (x.id === r.id) x.fav = fav;
++    for (const key of this.views.keys()) if (key.split("\n")[1] === "fav") this.views.delete(key);
 +    cx.notify();
 +    cx.spawn(async (cx) => {
 +      try {
 +        await db("fav", String(r.id), fav ? "1" : "0");
-+        if (this.only === "fav") this.load(cx);
++        if (this.only === "fav" && !fav) {
++          this.rows = this.rows.filter((x) => x.id !== r.id);
++          this.total = Math.max(this.rows.length, this.total - 1);
++          cx.notify();
++        }
 +      } catch (e) {
 +        r.fav = !fav;
 +        this.fail(e, cx);
@@ -2171,15 +2287,32 @@ index 0000000..bcc2f76
 +    this.armed = null;
 +    cx.spawn(async (cx) => {
 +      try {
-+        await db("delete", String(id));
++        const r = await db("delete", String(id));
 +        this.tip = null;
 +        for (const key of this.open) if (key.startsWith(`${id}:`)) this.open.delete(key);
 +        this.big.delete(id);
-+        this.load(cx);
++        this.drop(id);
++        // The newest id is given out again once it is deleted: the next prompt must count as new.
++        if (r.max < this.ceil) this.ceil = r.max;
++        this.remember();
++        cx.notify();
 +      } catch (e) {
 +        this.fail(e, cx);
 +      }
 +    });
++  }
++
++  // Takes a prompt out of the list on screen and out of the remembered ones, without a reload.
++  drop(id) {
++    for (const v of [this, ...this.views.values()]) {
++      const kept = v.rows?.filter((x) => x.id !== id);
++      if (!kept || kept.length === v.rows.length) continue;
++      v.total = Math.max(kept.length, v.total - (v.rows.length - kept.length));
++      v.rows = kept;
++      v.limit = Math.max(PAGE, kept.length);
++    }
++    // A merge waiting for its heights was built from the old rows: it is asked for again.
++    if (this.merge) { this.merge = null; this.loading = false; this.newer = true; }
 +  }
 +
 +  row(r, t, odd) {
@@ -2279,15 +2412,20 @@ index 0000000..bcc2f76
 +        .child(div().flex_none().text_size(12).text_color(t.ansi4).child(this.editing === null ? "New prompt" : "Edit prompt"))
 +        .child(div().relative().w_full().flex_1().min_h(0).rounded(8).border_1().border_color(t.border)
 +          .child(v_flex().id("prompt-edit").size_full().p(6).pr(16).overflow_y_scroll().track_scroll(this.scroll)
++            .on_scroll_wheel((_e, cx) => cx.notify())
 +            .child(Textarea.new(this.box).w_full().flex_none().font_family(settings().font_family).text_size(13).text_color(t.foreground))
 +            .child(div().h(1).flex_none())
 +            .child(div().absolute().left(0).w(1).top(this.caret.top).h(this.caret.height)))
-+          .child(Scrollbar.vertical("prompt-edit").mode("always").absolute().inset_0()))
++          .child(this.bar("edit", this.scroll, 0, true, (y, cx) => this.scrollEditor(y, cx))))
 +        .child(h_flex().flex_none().gap(8).justify_end()
 +          .child(this.button("prompt-cancel", this.discard ? "discard changes?" : "cancel", t, false, (cx) => this.cancel(cx)))
 +          .child(this.button("prompt-save", "save", t, true, (cx) => this.save(cx))));
 +    }
 +    const rows = this.rows ?? [];
++    // Room below the loaded rows, so a fast scroll keeps its momentum while the next page arrives.
++    // After the last page it stays until the viewport is clear of it: removing it sooner would clamp the offset.
++    if (rows.length < this.total) this.reserved = true;
++    else if (this.reserved && this.list.offset().y + this.list.viewport_size().height <= this.list.content_size().height - 3000) this.reserved = false;
 +    return v_flex().size_full().min_h(0)
 +      .child(h_flex().flex_none().mx(8).mt(8).h(30).px(8).items_center().rounded(8).border_1().border_color(t.border)
 +        .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground)))
@@ -2304,22 +2442,51 @@ index 0000000..bcc2f76
 +          .child(this.rows ? `${this.total} prompt${this.total === 1 ? "" : "s"}` : "Loading…")))
 +      .when(Boolean(this.error), (el) => el.child(div().px(12).py(4).text_size(12).text_color(t.ansi1).child(this.error)))
 +      .child(div().relative().w_full().flex_1().min_h(0)
-+        .child(v_flex().id("prompts-scroll").size_full().px(4).pb(14).overflow_y_scroll().track_scroll(this.list)
-+          .on_scroll_wheel((e, cx) => { cx.notify(); if (e.delta.y > 0 && this.newer && this.list.offset().y <= 1) this.reveal(cx); })
++        .when(Boolean(this.merge), (el) => el.child(this.measuring(t)))
++        .child(v_flex().id("prompts-scroll").size_full().pl(4).pr(16).pb(14).overflow_y_scroll().track_scroll(this.list)
++          .on_scroll_wheel((e, cx) => {
++            this.anchor = null; // the user is scrolling: a pending resize correction must not undo it
++            cx.notify();
++            if (e.delta.y > 0 && this.newer && this.list.offset().y <= 1) this.reveal(cx);
++          })
 +          .child(v_flex().w_full().flex_none()
 +            .children(this.windowed(rows, t))
-+            // Room below the loaded rows, so a fast scroll keeps its momentum while the next page arrives.
-+            .when(rows.length < this.total, (el) => el.child(div().w_full().flex_none().h(3000))))
++            .when(this.reserved, (el) => el.child(div().w_full().flex_none().h(3000))))
 +          .child(div().absolute().left(0).w(1).h(1).top(this.mark)))
-+        .child(this.bar()));
++        .child(this.bar("list", this.list, this.reserved ? 3000 : 0, false, (y, cx) => { this.anchor = null; this.jump(y, cx); })));
++  }
++
++  scrollEditor(y, cx) {
++    this.caret = { top: y > this.scroll.offset().y ? y + this.scroll.viewport_size().height - 1 : y, height: 1 };
++    this.scroll.scroll_to_item(2);
++    cx.notify();
++  }
++
++  // Prompts about to go into the middle of the list are laid out unseen first: with their
++  // heights known, they and the matching scroll offset land in the same frame.
++  measuring(t) {
++    const out = [];
++    for (const r of this.merge.added) {
++      const key = this.hkey(r);
++      if (this.heights.get(key)?.w === this.width || out.length >= 30) continue;
++      out.push(div().id(`premeasure-${key}`).w_full().flex_none()
++        .on_size_change((size, cx) => {
++          const zoom = settings().zoom || 1;
++          this.heights.set(key, { h: size.height / zoom, w: Math.round(size.width / zoom) });
++          cx.notify();
++        })
++        .child(this.row(r, t, false)));
++    }
++    return div().absolute().top(0).left(0).w_full().h(0).overflow_hidden()
++      .child(v_flex().w_full().flex_none().pl(4).pr(16).children(out));
 +  }
 +}
 diff --git a/over9k/mods/over9k/prompts_db.py b/over9k/mods/over9k/prompts_db.py
 new file mode 100644
-index 0000000..0980bb4
+index 0000000..79ded1e
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts_db.py
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,390 @@
 +#!/usr/bin/env python3
 +"""Archive of the prompts the user typed into their agents, for the Prompts tab.
 +
@@ -2417,7 +2584,30 @@ index 0000000..0980bb4
 +        except sqlite3.OperationalError as e:  # another call added it first
 +            if "duplicate column" not in str(e):
 +                raise
++    if not any(c[1] == "dup" for c in db.execute("PRAGMA table_info(prompts)")):
++        hide_bursts(db)
 +    return db
++
++
++# Claude Code has written one prompt to its history thousands of times within seconds.
++# A copy of the same text, from the same folder, this soon after the previous one is hidden, not deleted.
++BURST_MS = 5000
++
++
++def hide_bursts(db):
++    try:
++        db.execute("BEGIN IMMEDIATE")
++        if any(c[1] == "dup" for c in db.execute("PRAGMA table_info(prompts)")):
++            db.rollback()  # another call did it while this one waited for the lock
++            return
++        db.execute("ALTER TABLE prompts ADD COLUMN dup INTEGER NOT NULL DEFAULT 0")
++        db.execute("""UPDATE prompts SET dup = 1 WHERE fav = 0 AND id IN (
++            SELECT id FROM (SELECT id, ts - lag(ts) OVER (PARTITION BY source, sha, project ORDER BY ts, id) AS gap
++                            FROM prompts WHERE source != 'custom') WHERE gap <= ?)""", (BURST_MS,))
++        db.commit()
++    except BaseException:
++        db.rollback()
++        raise
 +
 +
 +def insert(db, source, ts, text, key, project=""):
@@ -2432,10 +2622,13 @@ index 0000000..0980bb4
 +    sha = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
 +    if db.execute("SELECT 1 FROM deleted WHERE source=? AND ts=? AND sha=?", (source, ts, sha)).fetchone():
 +        return 0  # the user deleted it: a re-read of the history must not bring it back
++    dup = source != "custom" and db.execute(
++        "SELECT 1 FROM prompts WHERE ts BETWEEN ? AND ? AND source=? AND sha=? AND project=? AND ts != ? LIMIT 1",
++        (ts - BURST_MS, ts, source, sha, project, ts)).fetchone() is not None
 +    cur = db.execute(
-+        "INSERT OR IGNORE INTO prompts(ts, source, sha, title, title_key, body, project) VALUES (?,?,?,?,?,?,?)",
-+        (ts, source, sha, title, title.casefold(), body, project))
-+    return cur.rowcount
++        "INSERT OR IGNORE INTO prompts(ts, source, sha, title, title_key, body, project, dup) VALUES (?,?,?,?,?,?,?,?)",
++        (ts, source, sha, title, title.casefold(), body, project, int(dup)))
++    return 0 if dup else cur.rowcount
 +
 +
 +def update(rowid, text):
@@ -2584,9 +2777,8 @@ index 0000000..0980bb4
 +        return {"added": added}
 +
 +
-+def search(sort, limit, query, favourites, ceil=0, offset=0):
-+    db = connect()
-+    long_terms, where, args = [], [], []
++def filters(query, favourites, ceil):
++    long_terms, where, args = [], ["dup = 0"], []
 +    if favourites:
 +        where.append("fav = 1")
 +    for phrase, word in re.findall(r'"([^"]+)"|([^\s"]+)', query):
@@ -2596,27 +2788,57 @@ index 0000000..0980bb4
 +        else:  # shorter than a trigram: the index can't answer it
 +            where.append("body LIKE ? ESCAPE '\\'")
 +            args.append("%" + re.sub(r"([\\%_])", r"\\\1", term) + "%")
-+    if ceil:  # rows newer than what the list shows stay out until the user scrolls up to them
++    if ceil:  # rows newer than what the list shows stay out until the list lets them in
 +        where.append("id <= ?")
 +        args.append(int(ceil))
 +    if long_terms:
 +        where.insert(0, "id IN (SELECT rowid FROM fts WHERE fts MATCH ?)")
 +        args.insert(0, " AND ".join(long_terms))
-+    cond = ("WHERE " + " AND ".join(where)) if where else ""
-+    total = db.execute(f"SELECT count(*) FROM prompts {cond}", args).fetchone()[0]
++    return "WHERE " + " AND ".join(where), args
++
++
++def order_of(sort):
 +    # By agent, the small groups come first and Claude last: the list loads more as it is scrolled
 +    # down, and only appending at the bottom leaves what is on screen where it is.
-+    order = {"title": "title_key, ts DESC",
-+             "agent": "CASE source WHEN 'custom' THEN 0 WHEN 'codex' THEN 1 ELSE 2 END, ts DESC, id DESC"}.get(sort, "ts DESC, id DESC")
-+    # The body comes along so that expanding a row needs no second call; huge ones are fetched on demand.
++    return {"title": "title_key, ts DESC, id DESC",
++            "agent": "CASE source WHEN 'custom' THEN 0 WHEN 'codex' THEN 1 ELSE 2 END, ts DESC, id DESC"}.get(sort, "ts DESC, id DESC")
++
++
++# The body comes along so that expanding a row needs no second call; huge ones are fetched on demand.
++COLUMNS = "id, ts, title, fav, source, project, CASE WHEN length(body) <= 200000 THEN body END AS body"
++
++
++def as_row(i, ts, title, fav, source, project, body):
++    return {"id": i, "ts": ts, "title": title, "fav": bool(fav), "source": source,
++            "project": os.path.basename(project.rstrip("/")), "body": body}
++
++
++def search(sort, limit, query, favourites, ceil=0, offset=0):
++    db = connect()
++    cond, args = filters(query, favourites, ceil)
++    total = db.execute(f"SELECT count(*) FROM prompts {cond}", args).fetchone()[0]
 +    rows = db.execute(
-+        f"SELECT id, ts, title, fav, source, project, CASE WHEN length(body) <= 200000 THEN body END FROM prompts {cond} ORDER BY {order} LIMIT ? OFFSET ?",
++        f"SELECT {COLUMNS} FROM prompts {cond} ORDER BY {order_of(sort)} LIMIT ? OFFSET ?",
 +        [*args, int(limit), int(offset)]).fetchall()
 +    top = db.execute("SELECT coalesce(max(id), 0) FROM prompts").fetchone()[0]
-+    return {"total": total, "max": top,
-+            "rows": [{"id": i, "ts": ts, "title": title, "fav": bool(fav), "source": source,
-+                      "project": os.path.basename(project.rstrip("/")), "body": body}
-+                     for i, ts, title, fav, source, project, body in rows]}
++    return {"total": total, "max": top, "rows": [as_row(*r) for r in rows]}
++
++
++def newer(sort, query, favourites, ceil):
++    """The prompts that arrived after id `ceil`, each with its place in the full ordering."""
++    db = connect()
++    top = db.execute("SELECT coalesce(max(id), 0) FROM prompts").fetchone()[0]
++    cond, args = filters(query, favourites, top)
++    total = db.execute(f"SELECT count(*) FROM prompts {cond}", args).fetchone()[0]
++    ranked = db.execute(
++        f"SELECT id, rank FROM (SELECT id, row_number() OVER (ORDER BY {order_of(sort)}) - 1 AS rank FROM prompts {cond}) WHERE id > ? ORDER BY rank",
++        [*args, int(ceil)]).fetchall()
++    rows = []
++    for i, rank in ranked:
++        row = as_row(*db.execute(f"SELECT {COLUMNS} FROM prompts WHERE id=?", (i,)).fetchone())
++        row["rank"] = rank
++        rows.append(row)
++    return {"total": total, "max": top, "rows": rows}
 +
 +
 +def main(argv):
@@ -2627,9 +2849,11 @@ index 0000000..0980bb4
 +        out = backfill()
 +    elif cmd == "search" and len(argv) in (5, 6, 7):
 +        out = search(argv[1], argv[2], argv[3], argv[4] == "fav", *map(int, argv[5:]))
++    elif cmd == "newer" and len(argv) == 5:
++        out = newer(argv[1], argv[2], argv[3] == "fav", int(argv[4]))
 +    elif cmd == "get" and len(argv) == 2:
-+        row = connect().execute("SELECT body FROM prompts WHERE id=?", (int(argv[1]),)).fetchone()
-+        out = {"body": row[0] if row else None}
++        row = connect().execute("SELECT body, title FROM prompts WHERE id=?", (int(argv[1]),)).fetchone()
++        out = {"body": row[0] if row else None, "title": row[1] if row else None}
 +    elif cmd == "fav" and len(argv) == 3:
 +        db = connect()
 +        db.execute("UPDATE prompts SET fav=? WHERE id=?", (int(argv[2] == "1"), int(argv[1])))
@@ -2644,6 +2868,7 @@ index 0000000..0980bb4
 +        db.execute("INSERT INTO history SELECT id, unixepoch() * 1000, body FROM prompts WHERE id=?", (int(argv[1]),))
 +        db.execute("INSERT OR IGNORE INTO deleted SELECT source, ts, sha FROM prompts WHERE id=?", (int(argv[1]),))
 +        out = {"deleted": db.execute("DELETE FROM prompts WHERE id=?", (int(argv[1]),)).rowcount}
++        out["max"] = db.execute("SELECT coalesce(max(id), 0) FROM prompts").fetchone()[0]
 +        db.commit()
 +    elif cmd == "update" and len(argv) == 3:
 +        out = {"updated": update(int(argv[1]), argv[2])}
