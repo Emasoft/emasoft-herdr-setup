@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..0e521cb
+index 0000000..1d40345
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,519 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1769,6 +1769,7 @@ index 0000000..0e521cb
 +  // Nothing is committed until the answer is in: a failed or superseded load leaves them held.
 +  load(cx, before = null) {
 +    const mine = ++this.seq;
++    this.loading = true;
 +    cx.spawn(async (cx) => {
 +      try {
 +        let limit = this.limit;
@@ -1782,7 +1783,8 @@ index 0000000..0e521cb
 +        if (mine !== this.seq) return; // a newer search started meanwhile
 +        if (before !== null) {
 +          this.ceil = top; this.limit = limit;
-+          if (r.total > before) {
++          // By agent the new ones go in further down, at the top of their group: no offset to correct.
++          if (r.total > before && this.sort === "time") {
 +            // Measured now, not when the load started: an entry expanded meanwhile is not new rows.
 +            this.grow = this.list.content_size().height; this.growTicks = 0;
 +          }
@@ -1794,8 +1796,11 @@ index 0000000..0e521cb
 +        this.remember();
 +        cx.notify();
 +      } catch (e) {
++        this.retryAt = Date.now() + 3000; // keeps the autoload from retrying on every tick
 +        if (before !== null) this.newer = true; // still held: the next scroll to the top tries again
 +        if (mine === this.seq) this.fail(e, cx);
++      } finally {
++        if (mine === this.seq) this.loading = false;
 +      }
 +    });
 +  }
@@ -1844,7 +1849,7 @@ index 0000000..0e521cb
 +
 +  // The held prompts go in above, and the offset grows by their height, so the entry on top stays put.
 +  reveal(cx) {
-+    if (this.sort !== "time") return; // by title they would go in all over the list
++    if (this.sort === "title") return; // by title they would go in all over the list
 +    this.newer = false;
 +    this.load(cx, this.total);
 +  }
@@ -1867,6 +1872,12 @@ index 0000000..0e521cb
 +      return;
 +    }
 +    const y = Math.round(this.list.offset().y);
++    // Lazy loading: the next page is fetched before the bottom comes into view.
++    if (!this.loading && this.rows.length < this.total && !(Date.now() < this.retryAt)
++        && this.list.content_size().height - height - y < 2 * height) {
++      this.limit = this.rows.length + PAGE;
++      this.load(cx);
++    }
 +    if (y === this.lastY) return;
 +    const up = y < this.lastY;
 +    this.lastY = y;
@@ -2186,19 +2197,17 @@ index 0000000..0e521cb
 +        .child(v_flex().id("prompts-scroll").size_full().px(4).pb(14).overflow_y_scroll().track_scroll(this.list)
 +          .on_scroll_wheel((e, cx) => { if (e.delta.y > 0 && this.newer && this.list.offset().y <= 1) this.reveal(cx); })
 +          .child(v_flex().w_full().flex_none()
-+            .children(rows.map((r, i) => this.row(r, t, (this.sort === "time" ? this.total - i : i) % 2 === 1)))
-+            .when(rows.length < this.total, (el) => el.child(h_flex().w_full().py(8).justify_center()
-+              .child(this.button("prompts-more", "Load more", t, false, (cx) => { this.limit += PAGE; this.load(cx); })))))
++            .children(rows.map((r, i) => this.row(r, t, (this.sort === "time" ? this.total - i : i) % 2 === 1))))
 +          .child(div().absolute().left(0).w(1).h(1).top(this.mark)))
 +        .child(Scrollbar.vertical("prompts-scroll").mode("always").absolute().inset_0()));
 +  }
 +}
 diff --git a/over9k/mods/over9k/prompts_db.py b/over9k/mods/over9k/prompts_db.py
 new file mode 100644
-index 0000000..b0b75c8
+index 0000000..bd90119
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts_db.py
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,332 @@
 +#!/usr/bin/env python3
 +"""Archive of the prompts the user typed into their agents, for the Prompts tab.
 +
@@ -2483,17 +2492,14 @@ index 0000000..b0b75c8
 +        args.insert(0, " AND ".join(long_terms))
 +    cond = ("WHERE " + " AND ".join(where)) if where else ""
 +    total = db.execute(f"SELECT count(*) FROM prompts {cond}", args).fetchone()[0]
++    # By agent, the small groups come first and Claude last: the list loads more as it is scrolled
++    # down, and only appending at the bottom leaves what is on screen where it is.
++    order = {"title": "title_key, ts DESC",
++             "agent": "CASE source WHEN 'custom' THEN 0 WHEN 'codex' THEN 1 ELSE 2 END, ts DESC, id DESC"}.get(sort, "ts DESC, id DESC")
 +    # The body comes along so that expanding a row needs no second call; huge ones are fetched on demand.
-+    cols = "id, ts, title, fav, source, project, CASE WHEN length(body) <= 200000 THEN body END AS text"
-+    if sort == "agent":
-+        # The newest `limit` of each agent: with one plain limit, Claude's rows would hide all the others.
-+        sql = (f"SELECT id, ts, title, fav, source, project, text FROM (SELECT {cols}, "
-+               f"row_number() OVER (PARTITION BY source ORDER BY ts DESC, id DESC) AS n FROM prompts {cond}) "
-+               "WHERE n <= ? ORDER BY source, ts DESC, id DESC")
-+    else:
-+        order = "title_key, ts DESC" if sort == "title" else "ts DESC, id DESC"
-+        sql = f"SELECT {cols} FROM prompts {cond} ORDER BY {order} LIMIT ?"
-+    rows = db.execute(sql, [*args, int(limit)]).fetchall()
++    rows = db.execute(
++        f"SELECT id, ts, title, fav, source, project, CASE WHEN length(body) <= 200000 THEN body END FROM prompts {cond} ORDER BY {order} LIMIT ?",
++        [*args, int(limit)]).fetchall()
 +    top = db.execute("SELECT coalesce(max(id), 0) FROM prompts").fetchone()[0]
 +    return {"total": total, "max": top,
 +            "rows": [{"id": i, "ts": ts, "title": title, "fav": bool(fav), "source": source,
