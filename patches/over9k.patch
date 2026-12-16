@@ -1658,15 +1658,15 @@ index d367078..42b4ad4 100644
          .items_center().rounded(8).cursor_pointer().text_color(t.muted).border_t(1).border_color(t.border)
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..ac1a493
+index 0000000..0d2309c
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,291 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
 +import { View, div } from "gpui-kit";
-+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
++import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle, Scrollbar } from "gpui-base";
 +import { appHome, theme, notify } from "herdr";
 +import { exec } from "./paths.js";
 +
@@ -1696,8 +1696,22 @@ index 0000000..ac1a493
 +      cx.timer.after(120, (cx) => { if (mine === this.seq) this.load(cx); });
 +    });
 +    this.query = "";
++    this.editing = null; // id of the prompt in the editor; null while writing a new one
++    // Grows with its text inside our own scroll area: the built-in scrollbar can't be kept visible.
 +    this.box = TextareaState.new({ placeholder: "Write the prompt… Its first line is its title." });
-+    this.box.set_auto_grow(8, 24);
++    this.box.set_auto_grow(12, 100000);
++    this.scroll = ScrollHandle.new();
++    // The editor undoes by itself (cmd-z). cmd-r needs the texts an undo stepped back from.
++    this.seen = [""]; this.redos = [];
++    this.box.on("change", () => {
++      const v = this.box.value(), n = this.seen.length;
++      if (v === this.seen[n - 1]) return;
++      if (n > 1 && v === this.seen[n - 2]) { this.redos.push(this.seen.pop()); return; }
++      this.seen.push(v);
++      if (this.seen.length > 500) this.seen.shift();
++      this.redos = [];
++      if (this.box.selected_range().end >= v.length) this.scroll.scroll_to_item(1); // typing at the end stays in view
++    });
 +    this.load(cx);
 +    this.sync(cx);
 +    cx.timer.every(3000, (cx) => this.sync(cx));
@@ -1752,15 +1766,83 @@ index 0000000..ac1a493
 +    });
 +  }
 +
++  compose(id, text, cx) {
++    this.editing = id;
++    this.seen = [text]; this.redos = [];
++    this.box.set_value(text);
++    this.composing = true;
++    cx.notify();
++    this.box.focus();
++  }
++
++  edit(id, cx) {
++    cx.spawn(async (cx) => {
++      try {
++        const r = await db("get", String(id));
++        if (r.body == null) throw new Error("This prompt is no longer in the archive.");
++        this.compose(id, r.body, cx);
++      } catch (e) {
++        this.fail(e, cx);
++      }
++    });
++  }
++
++  copy(id, cx) {
++    cx.spawn(async (cx) => {
++      try {
++        const r = await db("get", String(id));
++        if (r.body == null) throw new Error("This prompt is no longer in the archive.");
++        cx.write_to_clipboard(r.body);
++        this.copied = id;
++        cx.notify();
++        cx.timer.after(1200, (cx) => { if (this.copied === id) { this.copied = null; cx.notify(); } });
++      } catch (e) {
++        this.fail(e, cx);
++      }
++    });
++  }
++
++  redo() {
++    const text = this.redos.pop();
++    if (text === undefined) return;
++    this.seen.push(text);
++    this.box.set_value(text);
++  }
++
++  // Tab / shift-tab, only if the textarea didn't already act on the key itself.
++  indent(out, cx) {
++    const before = this.box.value();
++    cx.timer.after(30, () => {
++      if (!this.composing || this.box.value() !== before) return;
++      const sel = this.box.selected_range();
++      const from = before.lastIndexOf("\n", sel.start - 1) + 1;
++      if (!out && sel.start === sel.end) { this.box.replace("  "); return; }
++      const block = before.slice(from, sel.end);
++      const next = out ? block.replace(/^( {1,2}|\t)/gm, "") : block.replace(/^/gm, "  ");
++      if (next === block) return;
++      this.box.set_selected_range({ start: from, end: sel.end });
++      this.box.replace(next);
++    });
++  }
++
++  cancel(cx) {
++    this.composing = false; this.editing = null;
++    cx.notify();
++  }
++
 +  save(cx) {
-+    const text = this.box.value();
++    const text = this.box.value(), id = this.editing;
 +    if (!text.trim() || this.saving) return;
 +    this.saving = true;
 +    cx.spawn(async (cx) => {
 +      try {
-+        if (!(await db("add", text)).added) throw new Error("Nothing was left to save once control characters were removed.");
-+        this.box.set_value("");
-+        this.composing = false;
++        if (id === null) {
++          if (!(await db("add", text)).added) throw new Error("Nothing was left to save once control characters were removed.");
++        } else {
++          if (!(await db("update", String(id), text)).updated) throw new Error("Nothing was left to save, or the prompt no longer exists.");
++          if (this.open === id) this.open = null;
++        }
++        this.composing = false; this.editing = null;
 +        this.load(cx);
 +        cx.notify();
 +      } catch (e) {
@@ -1826,18 +1908,28 @@ index 0000000..ac1a493
 +        .child(v_flex().flex_none().items_end().text_size(10.5).text_color(t.ansi3)
 +          .child(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`)
 +          .child(`${pad(d.getHours())}:${pad(d.getMinutes())}`)))
++      .child(h_flex().w_full().gap(6).justify_end()
++        .child(this.button(`copy-${r.id}`, this.copied === r.id ? "✓ copied" : "⧉ copy", t, false, (cx) => this.copy(r.id, cx)))
++        .child(this.button(`edit-${r.id}`, "edit", t, false, (cx) => this.edit(r.id, cx))))
 +      .when(open, (el) => el.child(div().w_full().text_size(12.5).text_color(t.muted).child(this.body || "…")));
 +  }
 +  render(_cx) {
 +    const t = theme();
 +    if (this.composing) {
 +      return v_flex().size_full().min_h(0).px(10).py(8).gap(10)
-+        .child(div().text_size(12).text_color(t.ansi4).child("New prompt"))
-+        .child(div().w_full().p(6).rounded(8).border_1().border_color(t.border)
-+          .child(Textarea.new(this.box).w_full().text_size(13).text_color(t.foreground)))
-+        .child(h_flex().gap(8).justify_end()
-+          .child(this.button("prompt-cancel", "Cancel", t, false, (cx) => { this.composing = false; cx.notify(); }))
-+          .child(this.button("prompt-save", "Save prompt", t, true, (cx) => this.save(cx))));
++        .on_key_down((e, cx) => {
++          if (e.keystroke === "cmd-r") this.redo();
++          else if (e.keystroke === "tab" || e.keystroke === "shift-tab") this.indent(e.keystroke === "shift-tab", cx);
++        })
++        .child(div().flex_none().text_size(12).text_color(t.ansi4).child(this.editing === null ? "New prompt" : "Edit prompt"))
++        .child(div().relative().w_full().flex_1().min_h(0).rounded(8).border_1().border_color(t.border)
++          .child(v_flex().id("prompt-edit").size_full().p(6).pr(16).overflow_y_scroll().track_scroll(this.scroll)
++            .child(Textarea.new(this.box).w_full().flex_none().text_size(13).text_color(t.foreground))
++            .child(div().h(1).flex_none()))
++          .child(Scrollbar.vertical("prompt-edit").mode("always").absolute().inset_0()))
++        .child(h_flex().flex_none().gap(8).justify_end()
++          .child(this.button("prompt-cancel", "cancel", t, false, (cx) => this.cancel(cx)))
++          .child(this.button("prompt-save", "save", t, true, (cx) => this.save(cx))));
 +    }
 +    const rows = this.rows ?? [];
 +    return v_flex().size_full().min_h(0)
@@ -1847,7 +1939,7 @@ index 0000000..ac1a493
 +        .child(this.button("prompts-all", "All", t, this.only === "all", (cx) => this.show("all", cx)))
 +        .child(this.button("prompts-fav", "★ Favourites", t, this.only === "fav", (cx) => this.show("fav", cx)))
 +        .child(div().flex_1())
-+        .child(this.button("prompts-add", "+", t, false, (cx) => { this.composing = true; cx.notify(); this.box.focus(); })))
++        .child(this.button("prompts-add", "+", t, false, (cx) => this.compose(null, "", cx))))
 +      .child(h_flex().flex_none().px(8).py(6).gap(6).items_center()
 +        .child(this.button("prompts-by-time", "Time", t, this.sort === "time", (cx) => this.sortBy("time", cx)))
 +        .child(this.button("prompts-by-title", "Title", t, this.sort === "title", (cx) => this.sortBy("title", cx)))
@@ -1863,10 +1955,10 @@ index 0000000..ac1a493
 +}
 diff --git a/over9k/mods/over9k/prompts_db.py b/over9k/mods/over9k/prompts_db.py
 new file mode 100644
-index 0000000..2ba0324
+index 0000000..dab049c
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts_db.py
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,234 @@
 +#!/usr/bin/env python3
 +"""Archive of the prompts the user typed into their agents, for the Prompts tab.
 +
@@ -1875,6 +1967,7 @@ index 0000000..2ba0324
 +  prompts_db.py fav <id> <1|0>               mark or unmark a favourite
 +  prompts_db.py get <id>                     one prompt's body as JSON
 +  prompts_db.py add <body>                   store a prompt written by hand
++  prompts_db.py update <id> <body>           replace the text of a stored prompt
 +
 +Sources are the agents' own input histories (user input only, no replies):
 +Claude Code's ~/.claude/history.jsonl and Codex's ~/.codex/history.jsonl. They are
@@ -1910,6 +2003,10 @@ index 0000000..2ba0324
 +CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
 +  body, content='prompts', content_rowid='id', tokenize='trigram');
 +CREATE TRIGGER IF NOT EXISTS prompts_ai AFTER INSERT ON prompts BEGIN
++  INSERT INTO fts(rowid, body) VALUES (new.id, new.body);
++END;
++CREATE TRIGGER IF NOT EXISTS prompts_au AFTER UPDATE OF body ON prompts BEGIN
++  INSERT INTO fts(fts, rowid, body) VALUES ('delete', old.id, old.body);
 +  INSERT INTO fts(rowid, body) VALUES (new.id, new.body);
 +END;
 +CREATE TABLE IF NOT EXISTS offsets(source TEXT PRIMARY KEY, inode INTEGER, pos INTEGER);
@@ -1960,6 +2057,19 @@ index 0000000..2ba0324
 +    cur = db.execute(
 +        "INSERT OR IGNORE INTO prompts(ts, source, sha, title, title_key, body) VALUES (?,?,?,?,?,?)",
 +        (ts, source, sha, title, title.casefold(), body))
++    return cur.rowcount
++
++
++def update(rowid, text):
++    body = clean(text)
++    if not body:
++        return 0
++    db = connect()
++    title = title_of(body)
++    # sha stays: it identifies the history line, so sync won't re-add the original.
++    cur = db.execute("UPDATE prompts SET title=?, title_key=?, body=? WHERE id=?",
++                     (title, title.casefold(), body, rowid))
++    db.commit()
 +    return cur.rowcount
 +
 +
@@ -2076,6 +2186,8 @@ index 0000000..2ba0324
 +        db = connect()
 +        out = {"added": insert(db, "custom", int(time.time() * 1000), argv[1], argv[1])}
 +        db.commit()
++    elif cmd == "update" and len(argv) == 3:
++        out = {"updated": update(int(argv[1]), argv[2])}
 +    else:
 +        sys.exit(__doc__)
 +    print(json.dumps(out, ensure_ascii=False))
