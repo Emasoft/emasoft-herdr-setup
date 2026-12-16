@@ -1679,7 +1679,7 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..d72dbc5
+index 0000000..786a299
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
 @@ -0,0 +1,402 @@
@@ -2020,15 +2020,15 @@ index 0000000..d72dbc5
 +    });
 +  }
 +
-+  row(r, t) {
++  row(r, t, odd) {
 +    const d = new Date(r.ts), open = this.open === r.id;
 +    return v_flex().w_full().flex_none().px(8).py(7).gap(6).rounded(8).border_b(1).border_color(t.border)
-+      .when(open, (el) => el.bg(t.hover))
++      .when(odd, (el) => el.bg(t.hover)).when(open, (el) => el.bg(t.raised))
 +      .child(h_flex().w_full().gap(6).items_start()
 +        .child(div().id(`prompt-${r.id}`).flex_1().min_w(0).cursor_pointer()
 +          .on_click((_e, cx) => this.toggle(r.id, cx))
-+          .font_family(settings().font_family).text_size(13).text_color(open ? "#C9E7FF" : t.foreground)
-+          .child(open ? this.body || r.title : `${r.title} ▶︎`))
++          .font_family(settings().font_family).text_size(13).text_color(open ? t.foreground : "#C9E7FF")
++          .child(open ? this.body : `${r.title} ▶︎`))
 +        .child(this.tipped(`star-${r.id}`, r.fav ? "remove from favourites" : "add to favourites", t,
 +          h_flex().id(`star-${r.id}`).size(22).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
 +            .text_size(15).text_color(r.fav ? t.ansi3 : t.dim)
@@ -2080,7 +2080,7 @@ index 0000000..d72dbc5
 +      .when(Boolean(this.error), (el) => el.child(div().px(12).py(4).text_size(12).text_color(t.ansi1).child(this.error)))
 +      .child(v_flex().id("prompts-scroll").flex_1().min_h(0).px(4).pb(14).overflow_y_scrollbar()
 +        .child(v_flex().w_full().flex_none()
-+          .children(rows.map((r) => this.row(r, t)))
++          .children(rows.map((r, i) => this.row(r, t, i % 2 === 1)))
 +          .when(rows.length < this.total, (el) => el.child(h_flex().w_full().py(8).justify_center()
 +            .child(this.button("prompts-more", "Load more", t, false, (cx) => { this.limit += PAGE; this.load(cx); }))))));
 +  }
