@@ -1679,10 +1679,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..3ef9f72
+index 0000000..283a67a
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,565 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1709,6 +1709,8 @@ index 0000000..3ef9f72
 +    // ceil: newest prompt id the list shows. restore: scroll offset to go back to after a reload.
 +    this.ceil = 0; this.newer = false; this.restore = null; this.lastY = 0; this.mark = 0;
 +    this.list = ScrollHandle.new();
++    // heights: measured height of each row, so rows far from the viewport can be a blank spacer.
++    this.heights = new Map(); this.unmeasured = 0; this.drawnAt = 0;
 +    try {
 +      const sort = localStorage.getItem("prompts.sort");
 +      if (sort === "title" || sort === "agent") this.sort = sort;
@@ -1768,14 +1770,24 @@ index 0000000..3ef9f72
 +  // `before`: the number of prompts the list had, when held ones are being let in.
 +  // The limit grows by exactly those, so nothing is added or dropped at the bottom.
 +  // Nothing is committed until the answer is in: a failed or superseded load leaves them held.
-+  load(cx, before = null) {
++  // `more`: fetch only the page after the rows already loaded.
++  load(cx, before = null, more = false) {
 +    const mine = ++this.seq;
 +    this.loading = true;
 +    cx.spawn(async (cx) => {
 +      try {
 +        let limit = this.limit;
 +        const search = (ceil) => db("search", this.sort, String(limit), this.query, this.only, String(ceil));
-+        let r = await search(before === null ? this.ceil : 0);
++        let r;
++        if (more) {
++          const have = this.rows;
++          r = await db("search", this.sort, String(PAGE), this.query, this.only, String(this.ceil), String(have.length));
++          const seen = new Set(have.map((x) => x.id));
++          r.rows = have.concat(r.rows.filter((x) => !seen.has(x.id)));
++          if (mine !== this.seq) return;
++          if (r.rows.length === have.length) r.total = have.length; // nothing left to fetch
++          this.limit = Math.max(PAGE, r.rows.length);
++        } else r = await search(before === null ? this.ceil : 0);
 +        const top = r.max;
 +        if (before !== null && r.total > before) {
 +          limit += r.total - before;
@@ -1859,6 +1871,8 @@ index 0000000..3ef9f72
 +    if (this.composing || !this.rows) return;
 +    const height = this.list.viewport_size().height;
 +    if (!height) return;
++    if (this.unmeasured || Math.abs(this.list.offset().y - this.drawnAt) > height / 2) cx.notify();
++    if (this.unmeasured) return; // the content height is not final yet
 +    if (this.grow != null) {
 +      // set by load() together with the new rows
 +      const added = Math.round(this.list.content_size().height - this.grow);
@@ -1876,8 +1890,7 @@ index 0000000..3ef9f72
 +    // Lazy loading: the next page is fetched before the bottom comes into view.
 +    if (!this.loading && !this.searching && this.rows.length < this.total && !(Date.now() < this.retryAt)
 +        && this.list.content_size().height - height - y < 2 * height) {
-+      this.limit = this.rows.length + PAGE;
-+      this.load(cx);
++      this.load(cx, null, true);
 +    }
 +    if (y === this.lastY) return;
 +    const up = y < this.lastY;
@@ -2156,6 +2169,38 @@ index 0000000..3ef9f72
 +          .child(this.actions(r, t))))
 +      ;
 +  }
++
++  // Only the rows near the viewport are built; the others are spacers of their measured height.
++  // Unmeasured rows are drawn a batch at a time, so no single render is long enough to be interrupted.
++  windowed(rows, t) {
++    const vh = this.list.viewport_size().height || 800, y = this.list.offset().y;
++    const out = [];
++    let top = 0, gap = 0, fresh = 0;
++    this.unmeasured = 0; this.drawnAt = y;
++    const flush = () => { if (gap) out.push(div().w_full().flex_none().h(gap)); gap = 0; };
++    rows.forEach((r, i) => {
++      const key = `${r.id}:${r.ts}:${this.open.has(`${r.id}:${r.ts}`) ? 1 : 0}:${(r.body ?? this.big.get(r.id) ?? "").length}`;
++      const h = this.heights.get(key);
++      if (h == null) {
++        if (fresh >= 30) { this.unmeasured++; return; }
++        fresh++;
++      } else if (top + h < y - 1.5 * vh || top > y + 2.5 * vh) {
++        gap += h; top += h; return;
++      }
++      top += h ?? 0;
++      flush();
++      out.push(div().id(`measure-${key}`).w_full().flex_none()
++        .on_size_change((size, cx) => {
++          const first = !this.heights.has(key);
++          this.heights.set(key, size.height / (settings().zoom || 1));
++          if (first) cx.notify();
++        })
++        .child(this.row(r, t, (this.sort === "time" ? this.total - i : i) % 2 === 1)));
++    });
++    flush();
++    return out;
++  }
++
 +  render(_cx) {
 +    const t = theme();
 +    if (this.composing) {
@@ -2198,14 +2243,14 @@ index 0000000..3ef9f72
 +        .child(v_flex().id("prompts-scroll").size_full().px(4).pb(14).overflow_y_scroll().track_scroll(this.list)
 +          .on_scroll_wheel((e, cx) => { if (e.delta.y > 0 && this.newer && this.list.offset().y <= 1) this.reveal(cx); })
 +          .child(v_flex().w_full().flex_none()
-+            .children(rows.map((r, i) => this.row(r, t, (this.sort === "time" ? this.total - i : i) % 2 === 1))))
++            .children(this.windowed(rows, t)))
 +          .child(div().absolute().left(0).w(1).h(1).top(this.mark)))
 +        .child(Scrollbar.vertical("prompts-scroll").mode("always").absolute().inset_0()));
 +  }
 +}
 diff --git a/over9k/mods/over9k/prompts_db.py b/over9k/mods/over9k/prompts_db.py
 new file mode 100644
-index 0000000..bd90119
+index 0000000..0980bb4
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts_db.py
 @@ -0,0 +1,332 @@
@@ -2473,7 +2518,7 @@ index 0000000..bd90119
 +        return {"added": added}
 +
 +
-+def search(sort, limit, query, favourites, ceil=0):
++def search(sort, limit, query, favourites, ceil=0, offset=0):
 +    db = connect()
 +    long_terms, where, args = [], [], []
 +    if favourites:
@@ -2499,8 +2544,8 @@ index 0000000..bd90119
 +             "agent": "CASE source WHEN 'custom' THEN 0 WHEN 'codex' THEN 1 ELSE 2 END, ts DESC, id DESC"}.get(sort, "ts DESC, id DESC")
 +    # The body comes along so that expanding a row needs no second call; huge ones are fetched on demand.
 +    rows = db.execute(
-+        f"SELECT id, ts, title, fav, source, project, CASE WHEN length(body) <= 200000 THEN body END FROM prompts {cond} ORDER BY {order} LIMIT ?",
-+        [*args, int(limit)]).fetchall()
++        f"SELECT id, ts, title, fav, source, project, CASE WHEN length(body) <= 200000 THEN body END FROM prompts {cond} ORDER BY {order} LIMIT ? OFFSET ?",
++        [*args, int(limit), int(offset)]).fetchall()
 +    top = db.execute("SELECT coalesce(max(id), 0) FROM prompts").fetchone()[0]
 +    return {"total": total, "max": top,
 +            "rows": [{"id": i, "ts": ts, "title": title, "fav": bool(fav), "source": source,
@@ -2514,8 +2559,8 @@ index 0000000..bd90119
 +        out = sync()
 +    elif cmd == "backfill":
 +        out = backfill()
-+    elif cmd == "search" and len(argv) in (5, 6):
-+        out = search(argv[1], argv[2], argv[3], argv[4] == "fav", int(argv[5]) if len(argv) == 6 else 0)
++    elif cmd == "search" and len(argv) in (5, 6, 7):
++        out = search(argv[1], argv[2], argv[3], argv[4] == "fav", *map(int, argv[5:]))
 +    elif cmd == "get" and len(argv) == 2:
 +        row = connect().execute("SELECT body FROM prompts WHERE id=?", (int(argv[1]),)).fetchone()
 +        out = {"body": row[0] if row else None}
