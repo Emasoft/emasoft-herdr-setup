@@ -164,11 +164,245 @@ index fba3647..f562a57 100644
          except Exception:
              continue
      windows_keep()
+diff --git a/over9k/mods/over9k/closed-agents.js b/over9k/mods/over9k/closed-agents.js
+new file mode 100644
+index 0000000..5348c28
+--- /dev/null
++++ b/over9k/mods/over9k/closed-agents.js
+@@ -0,0 +1,228 @@
++// The Closed filter: agents that were open and are gone (pane or space closed, or a Claude session that ended
++// in the last 2 days, found from its transcript). The sidebar shows the rows of those projects (closedRows).
++// Opening one never starts the agent: the person does. A plain helper, fed by the sidebar every render.
++import { div, svg } from "gpui-kit";
++import { v_flex, h_flex } from "gpui-base";
++import { run, appHome } from "herdr";
++import { spaces, exec, home } from "./paths.js";
++
++const KEY = "closed.agents";
++const KEEP = 60; // closed agents remembered
++const DAYS = 14; // and for how long
++const MISSES = 3; // renders in a row an agent on another computer must be missing
++
++const slash = (s) => (s ?? "").replace(/\/+$/, "");
++// Saturation 0: each #rrggbb(aa) colour becomes the grey of the same brightness (anything else stays).
++const gray = (c) => {
++  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})?$/i.exec(c ?? "");
++  if (!m) return c;
++  const y = Math.round(0.299 * parseInt(m[1], 16) + 0.587 * parseInt(m[2], 16) + 0.114 * parseInt(m[3], 16)).toString(16).padStart(2, "0");
++  return `#${y}${y}${y}${m[4] ?? ""}`;
++};
++const grayTheme = (t) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, typeof v === "string" ? gray(v) : v]));
++const ago = (ms) => {
++  const m = Math.max(0, Math.round((Date.now() - ms) / 60000));
++  if (m < 1) return "just now";
++  if (m < 60) return `${m} min ago`;
++  if (m < 1440) return `${Math.round(m / 60)} h ago`;
++  return `${Math.round(m / 1440)} d ago`;
++};
++
++export class ClosedTracker {
++  constructor() {
++    this.t0 = Date.now();
++    this.renders = 0;
++    this.miss = {};
++    this.known = {}; // address -> what it was last seen as
++    this.closed = []; // newest first
++    try {
++      const saved = JSON.parse(localStorage.getItem(KEY) ?? "{}");
++      this.known = saved.known ?? {};
++      this.closed = Array.isArray(saved.closed) ? saved.closed : [];
++    } catch {}
++    this.found = [];
++    this.scanAt = 0;
++    this.scanning = false;
++  }
++
++  save() {
++    const cut = Date.now() - DAYS * 86400000;
++    this.closed = this.closed.filter((c) => c.closedAt > cut).slice(0, KEEP);
++    try { localStorage.setItem(KEY, JSON.stringify({ known: this.known, closed: this.closed })); } catch {}
++  }
++
++  // Called once per sidebar render with its frame ({sp, ps, terms}) and its test for an agent terminal.
++  // Returns true when the list changed.
++  update(frame, isAgent) {
++    this.scan();
++    const terms = frame.terms ?? [];
++    const live = new Set(terms.filter((k) => k.state === "live").map((k) => k.address));
++    if (!live.size) return false; // nothing listed: not a sign that everything closed
++    this.renders++;
++    let changed = false;
++    const liveCwds = new Set();
++    for (const k of terms) {
++      if (k.state !== "live" || !isAgent(k)) continue;
++      const pane = (frame.ps ?? []).find((p) => p.terminal === k.address);
++      const space = pane ? (frame.sp ?? []).find((s) => (s.tabs ?? []).some((tb) => tb.id === pane.tab)) : null;
++      const old = this.known[k.address] ?? {};
++      const cwd = pane?.cwd ?? k.cwd ?? old.cwd ?? space?.folder ?? "";
++      liveCwds.add(slash(cwd));
++      const next = {
++        agent: k.program?.agent ?? k.agent ?? old.agent ?? "agent",
++        name: k.name ?? pane?.name ?? pane?.title ?? old.name ?? "",
++        cwd,
++        space: space?.id ?? old.space ?? null,
++        spaceName: space?.name ?? old.spaceName ?? "",
++        folder: space?.folder ?? old.folder ?? cwd,
++        machine: space ? (space.machine ?? null) : (old.machine ?? null),
++        tab: (space?.tabs ?? []).find((tb) => tb.id === pane?.tab)?.name ?? old.tab ?? "",
++      };
++      if (JSON.stringify(next) !== JSON.stringify({ ...old, seen: undefined })) { this.known[k.address] = { ...next, seen: Date.now() }; changed = true; }
++      delete this.miss[k.address];
++    }
++    this.liveCwds = liveCwds; // folders with an agent running now
++    // Back again (same address): no longer closed.
++    const before = this.closed.length;
++    this.closed = this.closed.filter((c) => !live.has(c.address));
++    if (this.closed.length !== before) changed = true;
++    if (this.renders > 1) { // the first render is the baseline (a restart lists terminals late; one that was open then is "back again" below)
++      for (const [address, info] of Object.entries(this.known)) {
++        if (live.has(address)) continue;
++        this.miss[address] = (this.miss[address] ?? 0) + 1;
++        if (this.miss[address] < (info.machine ? MISSES : 1)) continue; // here: at once; on another computer a few renders (its list can lag or drop)
++        this.closed.unshift({ ...info, address, closedAt: Date.now() });
++        delete this.known[address];
++        delete this.miss[address];
++        changed = true;
++      }
++    }
++    if (changed) this.save();
++    return changed;
++  }
++
++  // Sessions found in the transcripts (ended in the last two days, not running now), as entries; plus what this
++  // run saw close, unless a transcript already names that folder after it. Dismissed ones stay hidden.
++  list() {
++    const found = this.found;
++    const seen = this.closed.filter((c) => !found.some((f) => slash(f.cwd) === slash(c.cwd) && f.closedAt >= c.closedAt - 600000));
++    // A folder with an agent running now is not closed; one entry per folder (the newest).
++    const per = new Map();
++    for (const c of [...found, ...seen].sort((a, b) => b.closedAt - a.closedAt)) {
++      const k = slash(c.cwd || c.folder || "");
++      if (!(this.liveCwds ?? new Set()).has(k) && !per.has(k)) per.set(k, c);
++    }
++    return [...per.values()];
++  }
++
++  // Reads the transcripts again (at most once a minute): recent-claude-sessions.py.
++  scan() {
++    if (this.scanning || Date.now() - this.scanAt < 60000) return;
++    this.scanning = true;
++    this.scanAt = Date.now();
++    exec("python3", ["-I", `${appHome()}/mods/over9k/recent-claude-sessions.py`, "48"]).then((r) => {
++      try {
++        this.found = JSON.parse(r.stdout).map((s) => ({ address: `session:${s.session}`, session: s.session, agent: "claude", cwd: s.cwd, folder: s.cwd, n: s.n ?? 1,
++          spaceName: s.cwd.split("/").filter(Boolean).pop() ?? s.cwd, name: s.name, machine: null, tab: "", space: null, closedAt: s.at }));
++        this.onChange?.();
++      } catch {}
++    }, () => {}).then(() => { this.scanning = false; });
++  }
++
++  // A terminal in the same project folder, not the agent: in its space if that is still open, else in a new one.
++  reopen(c) {
++    const there = spaces().find((s) => s.id === c.space)
++      ?? (slash(c.folder) ? spaces().find((s) => (s.machine ?? null) === (c.machine ?? null) && slash(s.folder) === slash(c.folder)) : null);
++    if (there) run("tab.new", { space: there.id, folder: c.cwd || c.folder, focus: true });
++    else run("space.new", { name: c.spaceName || undefined, folder: c.cwd || c.folder, machine: c.machine ?? "" });
++    // The terminal that replaces it is listed on its own: its ghost row goes.
++    if (this.closed.includes(c)) { this.closed = this.closed.filter((x) => x !== c); this.save(); }
++  }
++
++  // What the card of a space adds: one dimmed row per agent terminal that was closed in it (a tab closed), so the
++  // entry stays in All. Resume opens a terminal there (it does not start the agent) and the row goes.
++  ghostSig(spaceId) {
++    return this.ghosts(spaceId).map((c) => `${c.address}@${c.closedAt}`).join(",");
++  }
++
++  ghosts(spaceId) {
++    return this.closed.filter((c) => c.space === spaceId && !String(c.address).startsWith("session:"));
++  }
++
++  ghostRows(spaceId, t, owner, indent = 0) {
++    t = grayTheme(t);
++    return this.ghosts(spaceId).map((c) => h_flex().id(`ghost-${c.address}-${c.closedAt}`).w_full().flex_none().min_h(48).pl(8 + indent).pr(8).py(4).gap(8).items_center().rounded(8).opacity(0.6)
++      .child(v_flex().flex_1().min_w(0).gap(1)
++        .when(Boolean(c.tab), (el) => el.child(div().min_w(0).text_size(12.5).text_color(t.dim).child(c.tab)))
++        .child(div().min_w(0).text_size(18).font_family("Helvetica Neue").font_weight(700).text_color(gray("#E6EBF1")).child(slash(c.cwd || c.folder || "").split("/").pop() || c.spaceName || "?"))
++        .child(h_flex().gap(6).min_w(0).items_center()
++          .child(div().flex_none().text_size(12).text_color(t.dim).child("closed"))
++          .child(div().flex_none().text_size(13.5).font_weight(700).text_color(gray("#FFFFFF")).child(ago(c.closedAt)))
++          .child(div().flex_shrink(1).min_w(0).text_size(12).text_color(t.dim).child(c.agent))))
++      .child(h_flex().id(`ghost-open-${c.address}-${c.closedAt}`).h(26).flex_none().px(10).items_center().justify_center().rounded(6).cursor_pointer()
++        .border_1().border_color(t.border).bg(t.raised).text_color(t.foreground).text_size(12).tooltip("Open a terminal in this folder (it does not start the agent)")
++        .hover((s) => s.bg(t.hover))
++        .on_click((_e, cx) => { cx.stop_propagation(); this.reopen(c); cx.notify(); owner.wantBody(true); }).child("Resume")));
++  }
++
++  // Closed agents, newest first under Today / Yesterday / Earlier, one card per folder: its terminal (if one is
++  // still listed), the folder, what it was, when, and two buttons (open a terminal there; copy the resume command).
++  rows(t, owner, where = () => null) {
++    t = grayTheme(t); // closed agents are drawn without colour
++    const items = this.list();
++    if (!items.length) return [div().px(10).py(10).text_size(12).text_color(t.dim).child("No agent closed in the last 2 days.")];
++    const tilde = (p) => (home() && (p === home() || p.startsWith(`${home()}/`)) ? `~${p.slice(home().length)}` : p);
++    const day = (ms) => {
++      const d = new Date(ms).toDateString(), n = new Date();
++      return d === n.toDateString() ? "Today" : d === new Date(n.getTime() - 86400000).toDateString() ? "Yesterday" : "Earlier";
++    };
++    const button = (id, icon, tip, fn) => h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
++      .text_color(t.muted).tooltip(tip).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(fn)
++      .child(svg(icon).size(14).flex_none());
++    const out = [];
++    let last = null;
++    items.forEach((c, i) => {
++      const g = day(c.closedAt);
++      if (g !== last) {
++        last = g;
++        out.push(div().id(`closed-head-${g}`).px(10).pt(i ? 12 : 4).pb(4).text_size(11).font_weight(600).text_color(t.dim).child(g.toUpperCase()));
++      }
++      // Its terminal, when it is still listed in All (the agent ended, the shell stayed): same name above, same folder title.
++      const w = where(c);
++      const dir = c.cwd || c.folder || "";
++      const title = slash(dir).split("/").pop() || c.spaceName || "?";
++      const meta = [c.agent, c.tab && `tab ${c.tab}`, c.machine, c.n > 1 && `${c.n} sessions`].filter(Boolean).join(" · ");
++      const cmd = c.session ? `claude --resume ${c.session}` : null;
++      out.push(h_flex().id(`closed-${c.address}`).w_full().flex_none().px(10).py(8).gap(8).items_start()
++        .when(i % 2 === 1, (el) => el.bg("#ffffff0a")) // a slight lift in brightness
++        .child(v_flex().flex_1().min_w(0).gap(2)
++          .when(Boolean(w?.label), (el) => el.child(div().min_w(0).text_size(12.5).text_color(t.dim).child(w.label)))
++          .child(div().min_w(0).text_size(18).font_family("Helvetica Neue").font_weight(700).line_height("21px").text_color(gray("#E6EBF1")).child(title))
++          .child(div().min_w(0).text_size(11.5).text_color(t.dim).child(tilde(dir)))
++          .when(Boolean(c.name), (el) => el.child(div().min_w(0).text_size(12.5).text_color(t.muted).child(c.name)))
++          .child(h_flex().min_w(0).gap(6).items_center()
++            // The time is the second thing to read after the project: bold and bright.
++            .child(div().flex_none().text_size(12).text_color(t.dim).child("closed"))
++            .child(div().flex_none().text_size(13.5).font_weight(700).text_color(gray("#FFFFFF")).child(ago(c.closedAt)))
++            .when(Boolean(meta), (el) => el.child(div().min_w(0).text_size(12).text_color(t.dim).child(meta)))))
++        .child(h_flex().flex_none().gap(2).items_center()
++          .when(Boolean(cmd), (el) => el.child(this.copied === c.address
++            ? div().h(26).px(6).flex_none().items_center().text_size(12).text_color(t.foreground).child("Copied")
++            : button(`closed-copy-${c.address}`, "mods/over9k/prompt-copy.svg", `Copy "${cmd}" (paste it in a terminal to continue this session)`, (_e, cx) => {
++              cx.stop_propagation();
++              cx.spawn(async (cx) => {
++                cx.write_to_clipboard(cmd);
++                this.copied = c.address;
++                owner.wantBody(true);
++                cx.timer.after(1200, () => { if (this.copied === c.address) { this.copied = null; owner.wantBody(true); } });
++              });
++            })))
++          .child(h_flex().id(`closed-open-${c.address}`).h(26).flex_none().px(10).items_center().justify_center().rounded(6).cursor_pointer()
++            .border_1().border_color(t.border).bg(t.raised).text_color(t.foreground).text_size(12)
++            .tooltip(w ? "Go to its terminal (it is still open; the agent is not started)" : "Open a terminal in this folder (it does not start the agent)")
++            .hover((s) => s.bg(t.hover))
++            .on_click((_e, cx) => { cx.stop_propagation(); if (w) w.go(); else this.reopen(c); cx.notify(); owner.wantBody(true); }).child("Resume"))));
++    });
++    return out;
++  }
++}
 diff --git a/over9k/mods/over9k/main.js b/over9k/mods/over9k/main.js
-index d367078..bcffdea 100644
+index d367078..cdbeb27 100644
 --- a/over9k/mods/over9k/main.js
 +++ b/over9k/mods/over9k/main.js
-@@ -12,13 +12,14 @@
+@@ -12,13 +12,15 @@
  // files, unpushed/unpulled commits and open PRs, each one clickable.
  
  import { View, div, image, svg } from "gpui-kit";
@@ -182,10 +416,11 @@ index d367078..bcffdea 100644
  import { codexTitle, agentTask, isCodex, sentenceCase } from "./agent-name.js";
  import { toggleChat, chatPane, chatTerminal } from "./chat-mode.js";
 +import { PromptsView } from "./prompts-view.js";
++import { ClosedTracker } from "./closed-agents.js";
  
  // An agent seen in Chat view (over9k-chat): its row is the one selected while
  // the chat has the keyboard, and a click goes back to the chat, not its CLI.
-@@ -85,6 +86,57 @@ const title = (s) => (s.named || s.machine ? s.name : !s.folder || s.folder.repl
+@@ -85,6 +87,57 @@ const title = (s) => (s.named || s.machine ? s.name : !s.folder || s.folder.repl
  const rowHeight = ({ tree }) => (tree ? 28 : 30);
  const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
  const base = (path) => path.replace(/\/+$/, "").split("/").pop();
@@ -243,7 +478,7 @@ index d367078..bcffdea 100644
  // Changes made outside Herdr (an editor's save, a commit in another app): looked
  // for this often, in repos the list shows, while the window is in front.
  const FALLBACK = 60000;
-@@ -108,7 +160,7 @@ const LAST_COMMITS = `for d in "$@"; do t=$(git -C "$d" log -1 --format=%ct 2>/d
+@@ -108,7 +161,7 @@ const LAST_COMMITS = `for d in "$@"; do t=$(git -C "$d" log -1 --format=%ct 2>/d
  // CLAUDE.local.md, AGENTS.md, a .claude folder). Git alone elsewhere is usually
  // installed software. Hidden folders under home and node_modules aren't looked in.
  const MARKED = `{ for d in "$@"; do case "$d" in "~") d=$HOME ;; "~/"*) d="$HOME/\${d#"~/"}" ;; esac
@@ -252,7 +487,7 @@ index d367078..bcffdea 100644
    find "$HOME" -maxdepth 3 \\( -path "$HOME/.*" -o -name node_modules \\) -prune -o \\
      \\( -name CLAUDE.md -o -name CLAUDE.local.md -o -name AGENTS.md -o \\( -name .claude -type d \\) \\) -print 2>/dev/null
  } | sed 's#/[^/]*$##' | sort -u`;
-@@ -275,7 +327,7 @@ const APP_NAMES = { antigravity: "Antigravity" };
+@@ -275,7 +328,7 @@ const APP_NAMES = { antigravity: "Antigravity" };
  const appName = (a) => a?.program?.name || APP_NAMES[a?.app] || null;
  function agentName(a, tab, cwd) {
    if (tab && tab.name !== a.program?.name && !/^(\d+|t[0-9a-z]+)$/.test(tab.name)) return tab.name;
@@ -261,7 +496,7 @@ index d367078..bcffdea 100644
  }
  
  // What a stored color name looks like on an avatar (the same in every mod
-@@ -301,8 +353,51 @@ export function tone(t, status) {
+@@ -301,8 +354,53 @@ export function tone(t, status) {
    return t[status] ?? t.unknown;
  }
  
@@ -310,10 +545,12 @@ index d367078..bcffdea 100644
 +    this.bodyView = cx.new(Body, { o: this.oid });
 +    try { this.top = localStorage.getItem("sidebar.top") === "prompts" ? "prompts" : "sessions"; } catch { this.top = "sessions"; }
 +    this.promptsView = cx.new(PromptsView, {});
++    this.closedT = new ClosedTracker();
++    this.closedT.onChange = () => this.wantBody(true);
      this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
      this.checked = {}; // where() -> when it was last looked at
      this.unsure = new Set(); // where()s git couldn't answer for (a machine away)
-@@ -378,6 +473,7 @@ export default class Spaces extends View {
+@@ -378,10 +476,11 @@ export default class Spaces extends View {
      this.wasWorking = {};
      // Agents whose sub-agents are shown (folded by default).
      try { this.subsOpen = new Set(JSON.parse(localStorage.getItem("agents.subsOpen") ?? "[]")); } catch { this.subsOpen = new Set(); }
@@ -321,7 +558,12 @@ index d367078..bcffdea 100644
      // The filter at the top (filterBar): null shows everything, else only agents
      // in that state (FILTERS) and the spaces they're in.
      try { this.filter = localStorage.getItem("agents.filter") || null; } catch { this.filter = null; }
-@@ -401,6 +497,7 @@ export default class Spaces extends View {
+-    if (!FILTERS.some((f) => f.id === this.filter)) this.filter = null; // an older one (Needs you, Working…)
++    if (!FILTERS.some((f) => f.id === this.filter) && this.filter !== "closed") this.filter = null; // an older one (Needs you, Working…)
+     // Agents, by state (sections) or by space.
+     try { this.agentsBy = localStorage.getItem("agents.by") === "space" ? "space" : "state"; } catch { this.agentsBy = "state"; }
+     // A close of picked sub-rows already done before a reload isn't done again.
+@@ -401,6 +500,7 @@ export default class Spaces extends View {
          if (c === "close-tab") { const f = focused(); if (f?.tab) closeAsk({ tabs: [f.tab] }); }
          // Cmd+Tab for agents (over9k-switcher), most recent first.
          if (c === "switcher") { this.trackRecent(); openOverlay({ mod: "over9k-switcher", kind: "dialog", width: 460, height: Math.min(520, 12 + 35 * Math.max(1, agents().length)) }); }
@@ -329,7 +571,7 @@ index d367078..bcffdea 100644
          if (c === "close-pane") { const f = focused(); if (f?.pane) closeAsk({ panes: [f.pane] }); }
          // Chat mode (over9k-chat): the focused agent as a chat, or a chat back to its terminal.
          if (c === "chat") { const f = focused(); if (f?.pane) toggleChat(f.pane, agents().some((a) => a.address === f.terminal) ? f.terminal : null, cx); }
-@@ -410,6 +507,8 @@ export default class Spaces extends View {
+@@ -410,6 +510,8 @@ export default class Spaces extends View {
      cx.timer.after(5000, (cx) => this.refreshRemote(cx));
      cx.timer.every(REMOTE, (cx) => this.refreshRemote(cx));
      cx.timer.every(5000, (cx) => this.loadInfo(cx));
@@ -338,7 +580,7 @@ index d367078..bcffdea 100644
      // Looked for at start and when the folders change (loadInfo); again every
      // RESCAN only with over9k-options' "Keep sidebar up to date" on.
      cx.timer.every(RESCAN, cx => { if (this.frame?.options.keepUpToDate) this.scanProjects(cx); });
-@@ -417,9 +516,12 @@ export default class Spaces extends View {
+@@ -417,9 +519,12 @@ export default class Spaces extends View {
      // `git status` walks the whole tree, on another machine a process there:
      // only when its answer could have changed (see `due`).
      cx.timer.every(250, (cx) => this.checkNew(cx));
@@ -351,7 +593,7 @@ index d367078..bcffdea 100644
      const now = Date.now();
      const sp = spaces();
      for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
-@@ -624,7 +726,7 @@ export default class Spaces extends View {
+@@ -624,7 +729,7 @@ export default class Spaces extends View {
        const on = this.hoverLink?.visitor === address || this.hoverLink?.parent === address.split("|")[0];
        return lit(h_flex().id(`via-${address}`), on && { color: c })
          .h(26).flex_none().pl(4).pr(8).gap(8).items_center().rounded(8).hover((s) => s.bg(t.hover))
@@ -360,7 +602,7 @@ index d367078..bcffdea 100644
          .when(Boolean(click), (el) => el.on_click(click))
          .child(h_flex().flex_none().gap(4).items_center().child(div().w(16).flex_none()).child(icon))
          .child(h_flex().flex_1().min_w(0).gap(6).items_center()
-@@ -675,6 +777,46 @@ export default class Spaces extends View {
+@@ -675,6 +780,46 @@ export default class Spaces extends View {
  
    // Every 5 s, one at a time: a run that outlasts the next tick (a big
    // transcript to read) isn't joined by another; one stuck a minute is given up on.
@@ -407,7 +649,7 @@ index d367078..bcffdea 100644
    loadInfo(cx) {
      if (this.infoBusy && Date.now() - this.infoBusy < 60000) return;
      const run = this.infoBusy = Date.now();
-@@ -862,7 +1004,7 @@ export default class Spaces extends View {
+@@ -862,7 +1007,7 @@ export default class Spaces extends View {
        return h_flex().id(`server-${port}`).h(18).px(5).gap(4).flex_none().rounded(5).items_center().cursor_pointer()
          .border(1).border_color(armed ? t.ansi1 : t.border).text_size(10.5).text_color(armed ? t.ansi1 : t.dim)
          .hover((s) => s.bg(t.hover))
@@ -416,7 +658,7 @@ index d367078..bcffdea 100644
          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
          .on_click((_e, cx) => { cx.stop_propagation(); this.hoverServer = null; this.askStop(port, pid, m?.name ?? `port ${port}`, cx); })
          .when(Boolean(fam), (el) => el.child(svg(fam?.icon ?? "").size(10).text_color(fam?.color)))
-@@ -914,7 +1056,9 @@ export default class Spaces extends View {
+@@ -914,7 +1059,9 @@ export default class Spaces extends View {
    // click shows or hides them (subRows); hovered, in words.
    subsChip(a, p, t) {
      const id = `subs-${a.address}`;
@@ -427,7 +669,7 @@ index d367078..bcffdea 100644
      // White (the theme's text colour) on a faint wash of it.
      const fg = t.foreground, wash = (a) => (/^#[0-9a-f]{6}$/i.test(fg) ? fg + a : t.raised);
      const chip = () => h_flex().h(16).px(4).gap(3).items_center().rounded(4).text_size(10.5).text_color(fg);
-@@ -929,8 +1073,8 @@ export default class Spaces extends View {
+@@ -929,8 +1076,8 @@ export default class Spaces extends View {
        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
        .on_click((_e, cx) => {
          cx.stop_propagation();
@@ -438,7 +680,7 @@ index d367078..bcffdea 100644
          cx.notify();
        })
        // Brighter while its row is hovered (a click anywhere on the row folds it too).
-@@ -958,6 +1102,58 @@ export default class Spaces extends View {
+@@ -958,6 +1105,58 @@ export default class Spaces extends View {
      return els.length ? h_flex().flex_none().gap(5).items_center().children(els) : null;
    }
  
@@ -497,7 +739,7 @@ index d367078..bcffdea 100644
    agentDetails(info, t, a, p, opt, withChip = true) {
      const chip = withChip ? this.endChips(a, p, t) : null;
      return this.infoLine(info, t, a.address, agentTask(a, p.cwd), opt, chip);
-@@ -970,7 +1166,6 @@ export default class Spaces extends View {
+@@ -970,7 +1169,6 @@ export default class Spaces extends View {
      const parts = [
        // Listed by state (agentSections): where it is first: its folder, in its
        // space's colour, and the computer when it's another.
@@ -505,7 +747,7 @@ index d367078..bcffdea 100644
        this.tagWhere?.machine ? div().child(this.tagWhere.machine) : null,
        o.model && i.model ? div().child(i.model) : null,
        o.effort && i.effort ? h_flex().items_center().child(i.effort === "medium" ? "med" : i.effort)
-@@ -978,15 +1173,15 @@ export default class Spaces extends View {
+@@ -978,15 +1176,15 @@ export default class Spaces extends View {
        // Context always shows when on: 0% before the first reply.
        o.context ? div().text_color(color).child(`${pct}%`) : null,
        // How long since it last worked, while it isn't.
@@ -524,7 +766,7 @@ index d367078..bcffdea 100644
          // A second click clears it (#36): the first only arms it for 4 s, as a
          // stray click on the small label would otherwise end the conversation.
          .on_click((_e, cx) => {
-@@ -1000,7 +1195,10 @@ export default class Spaces extends View {
+@@ -1000,7 +1198,10 @@ export default class Spaces extends View {
            this.freshStart(terminal, i.transcript, name, cx);
          })
          .child(this.expArmed === terminal ? "click again to clear + recap" : this.hoverExp === terminal ? "clear + recap" : "exp.")))
@@ -536,7 +778,7 @@ index d367078..bcffdea 100644
    }
  
    // With the cache gone the next message pays for the whole conversation again,
-@@ -1054,13 +1252,21 @@ export default class Spaces extends View {
+@@ -1054,13 +1255,21 @@ export default class Spaces extends View {
      for (const s of sp) for (const tab of s.tabs ?? []) spaceOfTab.set(tab.id, s);
      const local = sp.filter((s) => !s.machine);
      const trim = (d) => d.replace(/\/+$/, "");
@@ -562,7 +804,7 @@ index d367078..bcffdea 100644
      const groups = new Map();
      this.wantTops = new Set();
      for (const p of ps) {
-@@ -1068,8 +1274,10 @@ export default class Spaces extends View {
+@@ -1068,8 +1277,10 @@ export default class Spaces extends View {
        if (!mine) continue;
        let key = mine.id;
        if (!mine.machine && p.cwd) {
@@ -575,7 +817,7 @@ index d367078..bcffdea 100644
          // Further in than its place: maybe in a worktree there (<repo>/.claude/worktrees/<name>).
          if (best && cwd !== best.dir && !this.tops.has(cwd)) this.wantTops.add(cwd);
          const top = this.tops.get(cwd);
-@@ -1137,6 +1345,21 @@ export default class Spaces extends View {
+@@ -1137,6 +1348,21 @@ export default class Spaces extends View {
        // Two lines (name, then details): expanded, or listed by state (agentSections:
        // its folder leads the second line, then the details).
        const opt = this.frame.options, two = Boolean(this.tagWhere) || (info && opt.layout === "expanded");
@@ -597,7 +839,7 @@ index d367078..bcffdea 100644
        const prog = (a ?? p).program;
        // Picked itself, or going with a picked space (its own) or folder row.
        const picked = this.sel.has(`p:${p.pane}`) || this.sel.has(`s:${space.id}`) || (key.startsWith("d:") && this.sel.has(key));
-@@ -1145,7 +1368,7 @@ export default class Spaces extends View {
+@@ -1145,7 +1371,7 @@ export default class Spaces extends View {
        // Its two lines sit close (tight line heights), with room above and below.
        // SSH'd elsewhere: lit while its row there is hovered, and hovering it lights that one (sshRows).
        const sshed = this.sshedTo(p.terminal, "self");
@@ -606,7 +848,7 @@ index d367078..bcffdea 100644
          .when(space.active && focusedHere(p) && !picked, (el) => el.bg(t.hover))
          .when(picked, (el) => el.bg(t.accent + "38"))
          .hover((s) => s.bg(t.hover))
-@@ -1155,7 +1378,7 @@ export default class Spaces extends View {
+@@ -1155,7 +1381,7 @@ export default class Spaces extends View {
            // it started working elsewhere (each in its link's colour).
            if (on) this.hoverLink = { color: sshed ? this.linkColor(p.terminal) : null, visitor: sshed ? p.terminal : null, parent: p.terminal };
            else if (this.hoverLink?.parent === p.terminal) this.hoverLink = null;
@@ -615,7 +857,7 @@ index d367078..bcffdea 100644
          })
          .on_click((e, cx) => {
            if (multi(e)) return this.pick(`p:${p.pane}`, cx, e);
-@@ -1164,8 +1387,7 @@ export default class Spaces extends View {
+@@ -1164,8 +1390,7 @@ export default class Spaces extends View {
            this.anchor = `p:${p.pane}`;
            // An agent with things under it: a click shows or hides them too (as its chip does).
            if (a && this.subCount(a) > 0) {
@@ -625,7 +867,7 @@ index d367078..bcffdea 100644
              cx.notify();
            }
            if (!space.active) run("space.select", { id: space.id });
-@@ -1188,20 +1410,25 @@ export default class Spaces extends View {
+@@ -1188,20 +1413,25 @@ export default class Spaces extends View {
              ? svg(prog.icon).size(14).flex_none().text_color(t.foreground)
              : image(prog.icon).w(14).h(14).flex_none(), info?.family, t.chrome))))
          .child(v_flex().flex_1().min_w(0)
@@ -659,7 +901,7 @@ index d367078..bcffdea 100644
      });
    }
  
-@@ -1361,26 +1588,78 @@ export default class Spaces extends View {
+@@ -1361,26 +1591,78 @@ export default class Spaces extends View {
      const m = w.machine ?? null, folder = (w.folder ?? "").replace(/\/+$/, "");
      if (!folder) return [];
      const at = (addr) => (addr.includes("/") ? addr.split("/")[0] : null);
@@ -755,7 +997,7 @@ index d367078..bcffdea 100644
      });
    }
  
-@@ -1440,7 +1719,15 @@ export default class Spaces extends View {
+@@ -1440,7 +1722,15 @@ export default class Spaces extends View {
    // an agent started) the most specific folder on its computer holding its own:
    // an open space's, or a pinned project's that has none (Not open: { id, folder,
    // machine, project }, its row then lifted into the list, lifted()).
@@ -771,7 +1013,7 @@ index d367078..bcffdea 100644
      const p = this.frame.ps.find((x) => x.terminal === address);
      if (p) {
        // One listed under a worktree's row (assign) counts as there.
-@@ -1452,14 +1739,16 @@ export default class Spaces extends View {
+@@ -1452,14 +1742,16 @@ export default class Spaces extends View {
      const m = address.includes("/") ? address.split("/")[0] : null, at = (k?.cwd ?? "").replace(/\/+$/, "");
      if (!at) return null;
      const cwd = m ? at : this.worksIn(address, at);
@@ -791,7 +1033,7 @@ index d367078..bcffdea 100644
    }
  
    // Pinned projects with no open space, here (closedProjects) or on computer `m`
-@@ -1529,6 +1818,7 @@ export default class Spaces extends View {
+@@ -1529,6 +1821,7 @@ export default class Spaces extends View {
    // is the space's (a worktree's rows go in further). `rails`: where lines of
    // the agents above go on down past these rows (to their next item).
    subRows(a, p, t, indent, nest = 0, rails = []) {
@@ -799,7 +1041,7 @@ index d367078..bcffdea 100644
      const kids = (this.frame.terms ?? []).filter((k) => k.parent === a.address && k.state === "live");
      const inner = this.liveSubs(a);
      const bg = this.bgTasks(a);
-@@ -1553,13 +1843,13 @@ export default class Spaces extends View {
+@@ -1553,13 +1846,13 @@ export default class Spaces extends View {
        this.vis.push(key);
        this.subPicks.set(key, pick);
        return rails.reduce((el, x) => el.child(div().absolute().left(x - 0.75).top(0).bottom(0).w(1.5).bg(t.input)), h_flex().id(id).relative())
@@ -815,7 +1057,7 @@ index d367078..bcffdea 100644
          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); if (this.sel.has(key) && this.sel.size > 1) this.rightClick(key, () => {}); });
      };
      const now = Date.now() / 1000;
-@@ -1569,11 +1859,27 @@ export default class Spaces extends View {
+@@ -1569,11 +1862,27 @@ export default class Spaces extends View {
      const ctx = (pct) => { pct = Math.round(pct ?? 0); return div().text_color(pct >= 80 ? t.ansi1 : pct >= 50 ? t.ansi3 : t.ansi2).child(`${pct}%`); };
      this.kidSeen ??= {}; // when a started terminal was first seen (if Herdr gives no created_ms)
      // Its name, then what goes beside it (details, → space).
@@ -845,7 +1087,7 @@ index d367078..bcffdea 100644
      // A small button shown while the row is hovered.
      // Its press is marked so the row under it doesn't also open (subClick).
      const btn = (id, icon, fn) => h_flex().id(id).flex_none().w(12).h(12).justify_center().items_center().rounded(4).cursor_pointer()
-@@ -1591,7 +1897,7 @@ export default class Spaces extends View {
+@@ -1591,7 +1900,7 @@ export default class Spaces extends View {
      // worktree's), with what each one is on it, small, the line broken around it:
      // BOT (an agent), SUB (a subagent), CPU (a process) or CLOCK (a scheduled
      // prompt or wakeup), as on the count chip. The last one's line ends at it.
@@ -854,7 +1096,7 @@ index d367078..bcffdea 100644
        .child(div().w(1.5).h(icon === SUB ? 5 : 6).flex_none().bg(t.input))
        .child(svg(icon).size(icon === SUB ? 12 : 9).flex_none().my(1).text_color(t.dim))
        .child(div().w(1.5).flex_1().when(!last, (el) => el.bg(t.input)));
-@@ -1621,6 +1927,8 @@ export default class Spaces extends View {
+@@ -1621,6 +1930,8 @@ export default class Spaces extends View {
        const codex = ka && isCodex(ka) ? codexTitle(ka.title) : null;
        const raw = ka && (codex ? (codex.model ? codex : null) : isPi(ka) ? this.piInfo[ka.address] : this.info[ka.address]);
        const info = raw && this.withModel(raw, ka);
@@ -863,7 +1105,7 @@ index d367078..bcffdea 100644
        // Herdr's start time when it gives one, else when first seen here.
        const ran = ranFor(now - (k.created_ms ? k.created_ms / 1000 : (this.kidSeen[k.address] ??= now)));
        const id = `kid-${k.address}`, key = `k:${k.address}`;
-@@ -1628,14 +1936,17 @@ export default class Spaces extends View {
+@@ -1628,14 +1939,17 @@ export default class Spaces extends View {
        const hover = where || sshed ? (h) => { if (h) this.hoverLink = { color: c, visitor: k.address }; else if (this.hoverLink?.visitor === k.address) this.hoverLink = null; } : null;
        return lit(row(id, key, { kind: "terminal", terminal: k.address }, hover), (this.hoverLink?.source === k.address || (c && this.hoverLink?.parent === a.address)) && { color: c })
          .on_mouse_down("left", (e, cx) => this.subClick(e, cx, key, () => this.showSub(k.address, false, name, e)))
@@ -886,7 +1128,7 @@ index d367078..bcffdea 100644
      };
  
      // A Claude subagent: what it's doing, "waiting" once it's been quiet a minute
-@@ -1643,19 +1954,21 @@ export default class Spaces extends View {
+@@ -1643,19 +1957,21 @@ export default class Spaces extends View {
      // A click: its live transcript (viewSubagent).
      const subRow = (x, last) => {
        const id = `sub-${a.address}-${x.id}`, key = `x:${a.address}|sub|${x.id}`;
@@ -912,7 +1154,7 @@ index d367078..bcffdea 100644
      };
  
      // A Codex agent's own subagent (codex.sh): its nickname and task, its role and
-@@ -1665,9 +1978,10 @@ export default class Spaces extends View {
+@@ -1665,9 +1981,10 @@ export default class Spaces extends View {
        return row(id, key, { kind: "ask", agent: a.address, text: `subagent "${x.desc}": close it` })
          .on_mouse_down("left", (e, cx) => this.subClick(e, cx, key, () => toAgent(e)))
          .child(status(id, () => ask(`Close your subagent "${x.desc}", then tell me in one line.`), spinner()))
@@ -925,7 +1167,7 @@ index d367078..bcffdea 100644
      };
  
      // A Claude Code session's background shell, monitor, scheduled prompt or
-@@ -1684,6 +1998,7 @@ export default class Spaces extends View {
+@@ -1684,6 +2001,7 @@ export default class Spaces extends View {
        const stop = x.kind === "cshell" ? () => exec("kill", [x.id]).catch(() => null) : () => ask(`Stop your ${order}, then tell me in one line.`);
        // Beside its name: a scheduled prompt's schedule, a wakeup's time to go, a
        // command's kind and how long it has run.
@@ -933,7 +1175,7 @@ index d367078..bcffdea 100644
        const what = x.kind === "cron" ? facts(short(x.schedule ?? "").replace(/^./, (ch) => ch.toLowerCase()))
          : x.kind === "wakeup" ? facts("wakeup", span(Math.max(0, +x.schedule - now)))
          : facts(x.kind === "cshell" ? "command" : x.kind, x.start && ranFor(now - x.start));
-@@ -1696,15 +2011,64 @@ export default class Spaces extends View {
+@@ -1696,15 +2014,64 @@ export default class Spaces extends View {
              `For ${pname}`, "", x.kind === "wakeup" ? `Why: ${x.desc}` : x.desc], cx, x.desc, e)
            : toAgent(e)))
          .child(status(id, stop, null))
@@ -1001,7 +1243,7 @@ index d367078..bcffdea 100644
        // An agent it started: what that one started under it, one step in (its line
        // under that agent's icon), this line going on past them unless it was the
        // last. Always shown: the top agent's chip folds the lot and counts it all.
-@@ -1934,24 +2298,24 @@ export default class Spaces extends View {
+@@ -1934,24 +2301,24 @@ export default class Spaces extends View {
    // leave out a Pin that would do nothing).
    dropHome() {
      const pinned = shared("projects.pinned") ?? [];
@@ -1030,7 +1272,7 @@ index d367078..bcffdea 100644
    }
  
    // "Keep sidebar up to date" (over9k-options): what a scan found that's new
-@@ -2036,23 +2400,23 @@ export default class Spaces extends View {
+@@ -2036,23 +2403,23 @@ export default class Spaces extends View {
        // On the rail: its avatar (a project's in its colour), then its agents.
        if (collapsed) return [this.avatar(`loose-${name}`, name, t, { color: projects ? MARK[hue(name)] : null, tip: tilde(dir) })
          .on_mouse_down("right", () => this.folderMenu(dir)), ...this.railAgents(key, t)];
@@ -1059,7 +1301,7 @@ index d367078..bcffdea 100644
            .when(Boolean(g?.web) && this.frame.options.github, (el) => el.child(this.ghLink(g, t)))
            .when(Boolean(g), (el) => el.children(this.counts(g, t, (cx) => this.showChanges({ name, folder: dir }, cx))))
            .child(h_flex().w(FOLD).flex_none().items_center().justify_center()
-@@ -2087,25 +2451,24 @@ export default class Spaces extends View {
+@@ -2087,25 +2454,24 @@ export default class Spaces extends View {
      if (r.w.machine || !r.g || r.g.linked) return [];
      const on = Boolean(this.filter);
      return [...this.busyWorktrees()].filter(([d, main]) => main === r.w.id && (!on || this.spaceMatches(`d:${d}`))).map(([d]) => d)
@@ -1091,7 +1333,7 @@ index d367078..bcffdea 100644
            // Its own files and commits; the repo's pull requests, issues and stars are on the space's row.
            .when(Boolean(g), (el) => el.children(this.counts({ ...g, slug: null }, t, (cx) => this.showChanges({ name, folder: dir }, cx))))
            .child(h_flex().w(FOLD).flex_none().items_center().justify_center()
-@@ -2171,10 +2534,10 @@ export default class Spaces extends View {
+@@ -2171,10 +2537,10 @@ export default class Spaces extends View {
    // (on hover) opens the + menu, where what's picked opens it.
    // On another computer (m): no git counts or menu (both are this computer's);
    // opening makes its space there.
@@ -1104,7 +1346,7 @@ index d367078..bcffdea 100644
      // On the rail: an outlined avatar; a click opens it, with a terminal.
      if (collapsed) return this.avatar(`project-${m ?? ""}-${name}`, name, t, { parked: true, tip: m ? `${name} \u00b7 ${m} \u00b7 parked` : `${name} \u00b7 parked` })
        .on_click(() => {
-@@ -2182,11 +2545,11 @@ export default class Spaces extends View {
+@@ -2182,11 +2548,11 @@ export default class Spaces extends View {
          return there ? run("space.select", { id: there.id }) : run("space.new", { name, folder: dir, machine: m ?? "" });
        })
        .on_mouse_down("right", () => (m ? this.folderMenu(dir, m) : this.folderMenu(dir)));
@@ -1118,7 +1360,7 @@ index d367078..bcffdea 100644
        .on_click((e, cx) => {
          if (multi(e) && !m) return this.pick(key, cx, e);
          // Twice: open it, with a terminal, as the + menu's Terminal does.
-@@ -2198,18 +2561,20 @@ export default class Spaces extends View {
+@@ -2198,18 +2564,20 @@ export default class Spaces extends View {
          }
          this.sel = new Set([key]);
          this.anchor = key;
@@ -1140,7 +1382,7 @@ index d367078..bcffdea 100644
    }
  
    // One look at a time, each place once however often it was asked for meanwhile.
-@@ -2334,6 +2699,27 @@ export default class Spaces extends View {
+@@ -2334,6 +2702,27 @@ export default class Spaces extends View {
      return (this.frame.groups.get(id) ?? []).some(({ p }) => this.passes(this.frame.byPane.get(p.pane)));
    }
  
@@ -1168,7 +1410,15 @@ index d367078..bcffdea 100644
    // The filter at the top: All, or only agents (with how many). A click picks
    // one; picking it again goes back to All. With Agents, at the end: by Space
    // or by State (sections).
-@@ -2391,31 +2777,231 @@ export default class Spaces extends View {
+@@ -2366,6 +2755,7 @@ export default class Spaces extends View {
+     return h_flex().flex_none().h(30).px(8).gap(2).items_center().text_size(11.5)
+       .child(chip(null, "All", 0, null))
+       .children(FILTERS.map((f) => chip(f.id, f.label, ag.filter((a) => f.has(a.status)).length, t[f.color])))
++      .child(chip("closed", "Closed", this.closedT.list().length, null))
+       .when(this.filter === "agents", (el) => el.child(div().flex_1()).child(h_flex().flex_none().gap(1).p(1).rounded(5).border_1().border_color(t.border).text_size(11)
+         .child(by("space", "Space")).child(by("state", "Status"))));
+   }
+@@ -2391,49 +2781,262 @@ export default class Spaces extends View {
      const off = (m) => Boolean(m) && !this.machines.some((x) => x.name === m && x.state === "connected");
      const at = new Map(); // pane -> where it's drawn from: its space (or ~'s folder) and what it's called
      for (const r of rows) for (const { p } of this.frame.groups.get(r.w.id) ?? [])
@@ -1226,6 +1476,8 @@ index d367078..bcffdea 100644
 +  drawBody(r, t, on) {
 +    const folded = this.agentsFolded.has(r.w.id);
 +    return [this.row(r, t), ...(folded && !on ? [] : this.termRows(r.w.id, t, r.tree ? TREE : 0)),
++      // Agent terminals closed in it (a tab closed) stay listed, dimmed, with Resume (closed-agents.js).
++      ...(folded || on ? [] : this.closedT.ghostRows(r.w.id, t, this, r.tree ? TREE : 0)),
 +      // Another computer's space: this computer's agents connected and working in it.
 +      ...(r.w.machine && r.w.folder && !on ? this.sshRows(r.w.machine, t, r.w.folder.replace(/\/+$/, "")) : []),
 +      // Sub-agents started elsewhere that are working in this space.
@@ -1251,7 +1503,7 @@ index d367078..bcffdea 100644
 +      // Sub-sessions can be listed in a space other than their parent's (visitorRows), so they count too.
 +      this.frame.kidSig ??= JSON.stringify((this.frame.terms ?? []).filter((k) => k.parent && k.state === "live").map((k) => [k.address, k.parent, k.cwd]));
 +      return this.frame.kidSig + JSON.stringify([on, r.w, mine.map((x) => [x.p, this.frame.byPane.get(x.p.pane), this.kidsOf(x.p.terminal)])])
-+        + this.memo(this.git[where(r.w)]) + mine.map((x) => { const k = x.p.terminal; return this.memo(this.info[k]) + this.memo(this.subs?.[k]) + this.memo(this.tasks?.[k]); }).join("|");
++        + this.memo(this.git[where(r.w)]) + this.closedT.ghostSig(r.w.id) + mine.map((x) => { const k = x.p.terminal; return this.memo(this.info[k]) + this.memo(this.subs?.[k]) + this.memo(this.tasks?.[k]); }).join("|");
 +    });
 +  }
 +
@@ -1408,10 +1660,31 @@ index d367078..bcffdea 100644
 +    if (sig !== this.uiSig) { this.uiSig = sig; this.later((cx) => this.refreshCards(cx)); }
 +  }
 +
++  // The Closed filter: one card per agent that closed lately (not spaces), newest first (closed-agents.js).
++  closedRows(rows, t, collapsed) {
++    // A closed agent whose terminal is still in the list (a shell left in its folder): its name and a way to it.
++    const where = (c) => {
++      const dir = (c.cwd || c.folder || "").replace(/\/+$/, "");
++      if (!dir || c.machine) return null;
++      const p = this.frame.ps.find((x) => x.terminal && !this.frame.byPane.get(x.pane) && (x.cwd ?? "").replace(/\/+$/, "") === dir);
++      if (!p) return null;
++      const space = this.frame.sp.find((s) => (s.tabs ?? []).some((tb) => tb.id === p.tab));
++      const tab = space?.tabs.find((tb) => tb.id === p.tab);
++      if (!space || !tab) return null;
++      return { label: this.termName(p, tab, ""), go: () => { if (!space.active) run("space.select", { id: space.id }); goPane(p); } };
++    };
++    return this.closedT.rows(t, this, where);
++  }
++
    grouped(t, collapsed) {
      // This computer's rows: ~, then spaces in folders that aren't projects (white),
      // then projects, each group in Herdr's order.
-@@ -2427,13 +3013,7 @@ export default class Spaces extends View {
+     const listed = new Set(this.projects);
+     const rank = (r) => r.w.machine ? 0 : (r.w.folder ?? "").replace(/\/+$/, "") === homeDir() ? 0 : r.tree || listed.has((r.w.folder ?? "").replace(/\/+$/, "")) ? 2 : 1;
+     const rows = this.drawn = this.ordered().map((r, n) => ({ r, n })).sort((a, b) => (a.r.w.machine ? 0 : rank(a.r)) - (b.r.w.machine ? 0 : rank(b.r)) || a.n - b.n).map((x) => x.r);
++    if (this.filter === "closed") return this.closedRows(rows, t, collapsed);
+     if (this.filter === "agents" && this.agentsBy === "state" && !collapsed) return this.agentSections(t, rows);
+     // A worktree folds away with its main space (under).
      const on = Boolean(this.filter);
      // With a filter on, a space also stays for an agent in one of its worktrees.
      const inWorktree = (r) => on && [...this.busyWorktrees()].some(([d, main]) => main === r.w.id && this.spaceMatches(`d:${d}`));
@@ -1426,7 +1699,7 @@ index d367078..bcffdea 100644
      const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name)])].sort();
      const loading = m => {
        const layout = this.frame.ms.find(k => k.name === m)?.layout;
-@@ -2513,30 +3093,32 @@ export default class Spaces extends View {
+@@ -2513,30 +3116,32 @@ export default class Spaces extends View {
    // it (dirty, sync, prs, issues, stars).
    counts(g, t, show) {
      const out = [], o = this.frame.options;
@@ -1475,7 +1748,7 @@ index d367078..bcffdea 100644
    }
  
    // A number you can click: `text` says what the click does while the pointer is on it.
-@@ -2548,6 +3130,24 @@ export default class Spaces extends View {
+@@ -2548,6 +3153,24 @@ export default class Spaces extends View {
        .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); });
    }
  
@@ -1500,7 +1773,7 @@ index d367078..bcffdea 100644
    // A repo you can push to: your own, or your team's off its main branch (a shared
    // repo's main takes PRs).
    canPush(g) {
-@@ -2667,13 +3267,14 @@ export default class Spaces extends View {
+@@ -2667,13 +3290,14 @@ export default class Spaces extends View {
      return el.on_hover((on, cx) => {
        if (on) this.tip = { repo: g.repo, text };
        else if (this.tip?.text === text) this.tip = null;
@@ -1516,7 +1789,7 @@ index d367078..bcffdea 100644
      const all = agents(), now = all.find((a) => a.focused)?.address;
      const live = new Set(all.map((a) => a.address));
      const next = [...(now ? [now] : []), ...this.recent.filter((x) => x !== now && live.has(x))];
-@@ -2692,7 +3293,7 @@ export default class Spaces extends View {
+@@ -2692,7 +3316,7 @@ export default class Spaces extends View {
        .relative()
        .id(`space-${w.id}`)
        .px(8)
@@ -1525,7 +1798,7 @@ index d367078..bcffdea 100644
        .flex_none()
        .justify_center()
        .rounded(8)
-@@ -2727,14 +3328,14 @@ export default class Spaces extends View {
+@@ -2727,14 +3351,14 @@ export default class Spaces extends View {
          this.over = null;
          if (from !== null && over === i && from !== i) run("space.move", { id: spaces()[from].id, index: i + 1 });
          else if (from === i && multi(_e)) this.pick(`s:${w.id}`, cx, _e);
@@ -1542,7 +1815,7 @@ index d367078..bcffdea 100644
        })
        .child(
          h_flex()
-@@ -2743,13 +3344,13 @@ export default class Spaces extends View {
+@@ -2743,13 +3367,13 @@ export default class Spaces extends View {
            .when(Boolean(tree), el => el.pl(16).child(svg("mods/workspace-chrome/branch.svg").size(13).text_color(t.dim)))
            // The name gives way first on a narrow sidebar, then the path: the counts,
            // fold arrow, pin and + keep their room.
@@ -1558,7 +1831,7 @@ index d367078..bcffdea 100644
        );
    }
  
-@@ -2834,16 +3435,10 @@ export default class Spaces extends View {
+@@ -2834,16 +3458,10 @@ export default class Spaces extends View {
        .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(10).opacity(this.hoverSpace === w.id ? 1 : 0));
    }
  
@@ -1578,7 +1851,7 @@ index d367078..bcffdea 100644
      localStorage.setItem("agents.folded", JSON.stringify([...this.agentsFolded]));
    }
  
-@@ -2869,20 +3464,68 @@ export default class Spaces extends View {
+@@ -2869,20 +3487,68 @@ export default class Spaces extends View {
  
    // Projects with no space, under one header, folded until opened.
    // On another computer (m): its listed projects with no space open.
@@ -1649,7 +1922,7 @@ index d367078..bcffdea 100644
        .child(label);
      const head = h_flex().id(`projects-closed-${m ?? "local"}`).h(26).flex_none().mt(6).px(collapsed ? 2 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
        .rounded(8).hover((s) => s.bg(t.hover))
-@@ -2894,15 +3537,15 @@ export default class Spaces extends View {
+@@ -2894,15 +3560,15 @@ export default class Spaces extends View {
            this.closedOpen = !this.closedOpen;
            localStorage.setItem("projects.closedOpen", String(this.closedOpen));
          }
@@ -1669,7 +1942,7 @@ index d367078..bcffdea 100644
    }
  
    // When a parked project was last worked on (ms; 0: not known): when it was last
-@@ -3002,7 +3645,50 @@ export default class Spaces extends View {
+@@ -3002,7 +3668,50 @@ export default class Spaces extends View {
      });
    }
  
@@ -1720,7 +1993,7 @@ index d367078..bcffdea 100644
      const t = theme();
      const collapsed = narrow();
      const sp = spaces();
-@@ -3012,7 +3698,8 @@ export default class Spaces extends View {
+@@ -3012,7 +3721,8 @@ export default class Spaces extends View {
      const kept = Object.fromEntries(Object.entries(colors).filter(([id]) => ids.has(id)));
      let changed = Object.keys(kept).length !== Object.keys(colors).length;
      // Only listed projects get a color; any other folder's space stays white.
@@ -1730,7 +2003,7 @@ index d367078..bcffdea 100644
      for (const p of sp) {
        const want = !p.machine && listedNow.has((p.folder ?? "").replace(/\/+$/, "")) ? hue(project(p)) : p.machine ? hue(project(p)) : null;
        if (kept[p.id] === want || (!want && !kept[p.id])) continue;
-@@ -3020,23 +3707,30 @@ export default class Spaces extends View {
+@@ -3020,23 +3730,30 @@ export default class Spaces extends View {
        else delete kept[p.id];
        changed = true;
      }
@@ -1766,18 +2039,21 @@ index d367078..bcffdea 100644
      this.visible = this.vis;
      // Agents in the order the list shows them (agent.next / prev follow it).
      const keys = [...(this.drawn ?? []).map((r) => r.w.id), ...this.loose.map((d) => `d:${d}`)];
-@@ -3046,7 +3740,10 @@ export default class Spaces extends View {
+@@ -3046,7 +3763,12 @@ export default class Spaces extends View {
      // Picks of rows that are gone are dropped.
      const alive = new Set([...sp.map((s) => `s:${s.id}`), ...ps.map((p) => `p:${p.pane}`), ...this.loose.map((d) => `d:${d}`), ...this.projects.map((d) => `c:${d}`), ...this.subPicks.keys()]);
      for (const k of this.sel) if (!alive.has(k)) this.sel.delete(k);
+-    const none = this.filter && !this.frame.ag.some((a) => this.passes(a));
 +    P("tail");
 +    this.checkUi();
-     const none = this.filter && !this.frame.ag.some((a) => this.passes(a));
++    const none = this.filter && this.filter !== "closed" && !this.frame.ag.some((a) => this.passes(a));
++    // A closure (or a change in what is known) redraws once more, so a closed tab shows its row in All at once.
++    if (this.closedT.update(this.frame, (k) => Boolean(k.program?.agent || isAgentProgram(k.agent)))) this.wantBody(true);
 +    const prompts = !collapsed && this.top === "prompts" && Boolean(this.promptsView);
      return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
        // Folded on macOS: the header hides its sidebar button there (the window's
        // buttons fill the rail), so the rail gets one, back to the width it had.
-@@ -3055,11 +3752,13 @@ export default class Spaces extends View {
+@@ -3055,11 +3777,13 @@ export default class Spaces extends View {
            .hover((s) => s.bg(t.hover).text_color(t.foreground))
            .on_click(() => { setShared("sidebar.collapsed", false); run("layout.resize", { id: "sidebar", px: shared("sidebar.width") ?? 268 }); })
            .child(svg("mods/workspace-chrome/sidebar.svg").size(15)))))
@@ -3151,3 +3427,95 @@ index 0000000..c1ec5a2
 +    print(json.dumps(out, ensure_ascii=False))
 +if __name__ == "__main__":
 +    main(sys.argv[1:])
+diff --git a/over9k/mods/over9k/recent-claude-sessions.py b/over9k/mods/over9k/recent-claude-sessions.py
+new file mode 100755
+index 0000000..b59fbc6
+--- /dev/null
++++ b/over9k/mods/over9k/recent-claude-sessions.py
+@@ -0,0 +1,86 @@
++#!/usr/bin/env python3
++"""Claude Code sessions that ended recently: a transcript changed within N hours (default 48) whose
++session is not running now. Read from ~/.claude/projects/*/<session>.jsonl (the tail of each: its last
++cwd, custom title and entrypoint) and ~/.claude/sessions/<pid>.json (the running ones). Prints JSON."""
++import glob, json, os, re, sys, time
++
++HOME = os.path.expanduser("~")
++hours = float(sys.argv[1]) if len(sys.argv) > 1 else 48
++TAIL = 262144
++
++
++def alive(pid):
++    try:
++        os.kill(int(pid), 0)
++        return True
++    except PermissionError:
++        return True
++    except Exception:
++        return False
++
++
++running = set()
++running_cwds = set()
++for f in glob.glob(f"{HOME}/.claude/sessions/*.json"):
++    try:
++        d = json.load(open(f))
++        if alive(d.get("pid")):
++            running.add(d.get("sessionId"))
++            if d.get("cwd"):
++                running_cwds.add(d["cwd"].rstrip("/"))
++    except Exception:
++        pass
++
++
++def last(rx, text):
++    got = re.findall(rx, text)
++    if not got:
++        return None
++    try:
++        return json.loads(f"\"{got[-1]}\"")
++    except Exception:
++        return got[-1]
++
++
++out = []
++cut = time.time() - hours * 3600
++for f in glob.glob(f"{HOME}/.claude/projects/*/*.jsonl"):
++    try:
++        st = os.stat(f)
++        sid = os.path.basename(f)[:-6]
++        if st.st_mtime < cut or st.st_size < 2048 or sid in running:  # a few lines is not a session worth resuming
++            continue
++        with open(f, "rb") as fh:
++            fh.seek(max(0, st.st_size - TAIL))
++            tail = fh.read().decode("utf-8", "ignore")
++            if "\"cwd\"" not in tail:
++                fh.seek(0)
++                tail = fh.read(TAIL).decode("utf-8", "ignore")
++        cwd = last(r"\"cwd\":\"((?:[^\"\\]|\\.)*)\"", tail)
++        if not cwd or last(r"\"entrypoint\":\"(\w+)\"", tail) not in (None, "cli"):
++            continue
++        # Not a project: scratch dirs, Claude Desktop workspaces, folders that are gone; and a folder with a live agent is not closed.
++        if cwd.rstrip("/") in running_cwds or not os.path.isdir(cwd) or cwd.startswith(("/tmp", "/private/tmp", "/private/var", "/var/folders")) or "/Library/Application Support/" in cwd:
++            continue
++        name = last(r"\"customTitle\":\"((?:[^\"\\]|\\.)*)\"", tail) or last(r"\"slug\":\"([^\"]*)\"", tail) or ""
++        if re.search(r"-of-[0-9a-f]{8}-", name) or name == os.path.basename(cwd.rstrip("/")):
++            name = ""  # a random slug, or just the folder name again
++        out.append({
++            "session": sid,
++            "cwd": cwd,
++            "at": int(st.st_mtime * 1000),
++            "name": name,
++        })
++    except Exception:
++        continue
++out.sort(key=lambda x: -x["at"])
++# One entry per folder (its newest session; "n" counts the others).
++per = {}
++for s in out:
++    k = s["cwd"].rstrip("/")
++    if k in per:
++        per[k]["n"] += 1
++    else:
++        s["n"] = 1
++        per[k] = s
++print(json.dumps(list(per.values())[:60]))
