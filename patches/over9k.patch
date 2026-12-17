@@ -1818,10 +1818,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..d688b53
+index 0000000..684db33
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,802 @@
+@@ -0,0 +1,866 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1832,6 +1832,43 @@ index 0000000..d688b53
 +
 +const PAGE = 60;
 +const pad = (n) => String(n).padStart(2, "0");
++
++const widthOf = (ch) => (ch === "︎" ? 0 : ch === "▶" || ch.codePointAt(0) >= 0x2e80 ? 2 : 1);
++
++// The longest start of `chars` that fits in `cols` monospace columns, as a count of characters.
++function fitting(chars, cols) {
++  let n = 0;
++  for (let x = 0; n < chars.length && (x += widthOf(chars[n])) <= cols; ) n++;
++  return n;
++}
++
++// A collapsed prompt as at most three lines of `cols` columns, the ▶︎ included. Lines break after
++// a space where there is one; text that does not fit ends in ...▶︎
++function clipTitle(title, cols) {
++  cols = Math.max(8, cols);
++  let rest = Array.from(title.slice(0, cols * 8).replace(/\t/g, "    "));
++  const lines = [];
++  while (rest.length && lines.length < 3) {
++    let n = fitting(rest, cols);
++    if (n < rest.length && rest[n] !== " ") {
++      const space = rest.lastIndexOf(" ", n - 1);
++      if (space > 0 && rest.slice(0, space).some((c) => c !== " ")) n = space + 1;
++    }
++    n = Math.max(n, 1);
++    if (lines.length === 2 && (n < rest.length || title.length > cols * 8)) break;
++    lines.push(rest.slice(0, n).join("").trimEnd());
++    rest = rest.slice(n);
++    while (rest[0] === " ") rest.shift();
++  }
++  const last = lines.length - 1;
++  if (!rest.length && title.length <= cols * 8) {
++    if (last >= 0 && fitting(Array.from(`${lines[last]} ▶︎`), cols) === Array.from(`${lines[last]} ▶︎`).length) { lines[last] += " ▶︎"; return lines; }
++    if (lines.length < 3) return [...lines, "▶︎"];
++    rest = Array.from(lines.pop());
++  }
++  lines.push(rest.slice(0, fitting(rest, cols - 5)).join("").trimEnd() + "...▶︎");
++  return lines;
++}
 +
 +async function db(...args) {
 +  const r = await exec("python3", [`${appHome()}/mods/over9k/prompts_db.py`, ...args]);
@@ -2471,7 +2508,11 @@ index 0000000..d688b53
 +        .child(div().id(`prompt-${r.id}`).flex_1().min_w(0).cursor_pointer()
 +          .on_click((_e, cx) => this.toggle(r.id, cx))
 +          .font_family(settings().font_family).text_size(13).text_color(open ? t.foreground : "#C9E7FF")
-+          .child(open ? (r.body ?? this.big.get(r.id) ?? "…") : `${r.title} ▶︎`))
++          .on_size_change((size, cx) => {
++            const w = size.width / (settings().zoom || 1);
++            if (w > 0 && Math.abs(w - (this.textW ?? 0)) > 0.5) { this.holdTop(); this.textW = w; cx.notify(); }
++          })
++          .map((el) => open ? el.child(r.body ?? this.big.get(r.id) ?? "…") : el.child(this.collapsed(r.title))))
 +        .child(this.tipped(`star-${r.id}`, r.fav ? "remove from favourites" : "add to favourites", t,
 +          h_flex().id(`star-${r.id}`).size(22).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
 +            .text_size(15).text_color(r.fav ? t.ansi3 : t.dim)
@@ -2524,6 +2565,20 @@ index 0000000..d688b53
 +    });
 +    flush();
 +    return out;
++  }
++
++  // Three rows exactly, broken here and never by the text engine, which wraps earlier than the width says.
++  collapsed(title) {
++    const h = this.lineH || 21;
++    return v_flex().w_full().h(3 * h).overflow_hidden()
++      .children(clipTitle(title, Math.floor((this.textW || 250) / (this.charW || 7.8)))
++        .map((line) => div().w_full().h(h).flex_none().overflow_hidden().whitespace_nowrap().child(line || " ")));
++  }
++
++  // Rows are about to change height on their own: what is on top must stay there.
++  holdTop() {
++    if (!this.anchor) this.anchor = this.topRow();
++    this.unmeasured = 1;
 +  }
 +
 +  hkey(r) {
@@ -2585,6 +2640,15 @@ index 0000000..d688b53
 +          .child(this.rows ? `${this.total} prompt${this.total === 1 ? "" : "s"}` : "Loading…")))
 +      .when(Boolean(this.error), (el) => el.child(div().px(12).py(4).text_size(12).text_color(t.ansi1).child(this.error)))
 +      .child(div().relative().w_full().flex_1().min_h(0)
++        // The width of one character of the monospace font, to cut collapsed titles at three rows.
++        .child(div().absolute().top(0).left(0).w(0).h(0).overflow_hidden()
++          .child(h_flex().w(2000).child(div().flex_none().whitespace_nowrap().font_family(settings().font_family).text_size(13)
++            .on_size_change((size, cx) => {
++              const zoom = settings().zoom || 1, w = size.width / zoom / 50;
++              this.lineH = size.height / zoom;
++              if (w > 0 && Math.abs(w - (this.charW ?? 0)) > 0.01) { this.holdTop(); this.charW = w; cx.notify(); }
++            })
++            .child("0".repeat(50)))))
 +        .when(Boolean(this.merge), (el) => el.child(this.measuring(t)))
 +        .child(v_flex().id("prompts-scroll").size_full().pl(4).pr(16).pb(14).overflow_y_scroll().track_scroll(this.list)
 +          .on_scroll_wheel((e, cx) => {
