@@ -1818,10 +1818,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..42ed875
+index 0000000..d8d8efc
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,867 @@
+@@ -0,0 +1,874 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -1833,7 +1833,8 @@ index 0000000..42ed875
 +const PAGE = 60;
 +const pad = (n) => String(n).padStart(2, "0");
 +
-+const widthOf = (ch) => (ch === "︎" ? 0 : ch === "▶" || ch.codePointAt(0) >= 0x2e80 ? 2 : 1);
++// Emoji draw two columns wide; the joiners and selectors between their parts draw nothing.
++const widthOf = (ch) => (/[‍︎️]/.test(ch) ? 0 : /\p{Extended_Pictographic}/u.test(ch) || ch.codePointAt(0) >= 0x2e80 ? 2 : 1);
 +
 +// The longest start of `chars` that fits in `cols` monospace columns, as a count of characters.
 +function fitting(chars, cols) {
@@ -2573,7 +2574,13 @@ index 0000000..42ed875
 +    const h = this.lineH || 21;
 +    return v_flex().w_full().h(3 * h).overflow_hidden()
 +      .children(clipTitle(title, Math.floor((this.textW || 250) / (this.charW || 7.8)))
-+        .map((line) => div().w_full().h(h).flex_none().overflow_hidden().whitespace_nowrap().child(line || " ")));
++        .map((line) => {
++          // The end marker is its own element: text drawn wider than counted is clipped, the marker never.
++          const mark = line.match(/(\.\.\.| )?▶︎$/)?.[0] ?? "", text = line.slice(0, line.length - mark.length);
++          return h_flex().w_full().h(h).flex_none().overflow_hidden()
++            .child(div().flex_shrink(1).min_w(0).overflow_hidden().whitespace_nowrap().child(text || (mark ? "" : " ")))
++            .when(Boolean(mark), (el) => el.child(div().flex_none().whitespace_nowrap().text_color("#9AA0A8").child(mark)));
++        }));
 +  }
 +
 +  // Rows are about to change height on their own: what is on top must stay there.
