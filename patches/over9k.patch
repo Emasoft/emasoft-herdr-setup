@@ -1818,10 +1818,10 @@ index 0000000..d408a3c
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75z"/></svg>
 diff --git a/over9k/mods/over9k/prompts-view.js b/over9k/mods/over9k/prompts-view.js
 new file mode 100644
-index 0000000..684db33
+index 0000000..42ed875
 --- /dev/null
 +++ b/over9k/mods/over9k/prompts-view.js
-@@ -0,0 +1,866 @@
+@@ -0,0 +1,867 @@
 +// The Prompts tab: every prompt the user typed into an agent, searchable (prompts_db.py).
 +// A retained child of the sidebar, created once: it keeps the archive synced whether
 +// or not the tab is the one shown, and its redraws don't rebuild the tree.
@@ -2512,7 +2512,8 @@ index 0000000..684db33
 +            const w = size.width / (settings().zoom || 1);
 +            if (w > 0 && Math.abs(w - (this.textW ?? 0)) > 0.5) { this.holdTop(); this.textW = w; cx.notify(); }
 +          })
-+          .map((el) => open ? el.child(r.body ?? this.big.get(r.id) ?? "…") : el.child(this.collapsed(r.title))))
++          // Open, a text of one or two lines still takes three: otherwise the row changes height on select.
++          .map((el) => open ? el.min_h(3 * (this.lineH || 21)).child(r.body ?? this.big.get(r.id) ?? "…") : el.child(this.collapsed(r.title))))
 +        .child(this.tipped(`star-${r.id}`, r.fav ? "remove from favourites" : "add to favourites", t,
 +          h_flex().id(`star-${r.id}`).size(22).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
 +            .text_size(15).text_color(r.fav ? t.ansi3 : t.dim)
