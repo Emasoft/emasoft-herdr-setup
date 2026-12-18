@@ -1,0 +1,15 @@
+{
+  "sources": {
+    "bc-herdr-subagents": {
+      "url": "https://github.com/nemesis312/bc-herdr-subagents.git",
+      "commit": "b33f532ab588aa1110be20609540780142512e85",
+      "license": "MIT"
+    }
+  },
+  "mods": {
+    "subagents": { "source": "bc-herdr-subagents", "path": "mods/subagents" }
+  },
+  "claude_plugins": [
+    { "name": "bc-plan-limits", "source": "bc-herdr-subagents", "marketplace": "bc-herdr-subagents" }
+  ]
+}

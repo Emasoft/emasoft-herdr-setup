@@ -2,28 +2,30 @@
 """Install, restore or update the Herdr setup saved in this repository.
 
 Installs what is missing (Herdr, git, jq, node, a suitable python3), installs the
-pinned Over9k stored in vendor/ (never the latest), then applies the saved patches, mods, keys,
-themes and avatars on top. Safe to run again.
+pinned Over9k stored in vendor/ (never the latest) and the other people's mods pinned in
+third-party.json (from their tag in this repo, never from upstream), then applies the saved
+patches, our own mods, layouts, keys, themes and avatars on top, and installs the pinned
+Claude Code plugins the mods need. Safe to run again.
 
   python3 restore-my-herdr-setup.py [--home <herdr-home>] [--yes] [--no-claude]
 
   --home       Herdr's home (default: $HERDR_APP_HOME, else ~/.config/herdr-app)
   --yes        don't ask before installing things
-  --no-claude  leave Claude Code's settings alone (otherwise Over9k's installer
-               offers its to-do rule, command and hook, and --yes accepts them)
+  --no-claude  leave Claude Code alone: no plugins, and Over9k's installer does not
+               offer its to-do rule, command and hook (otherwise --yes accepts them)
 """
 import argparse
-# (no import io needed)
 import json
 import os
 import shutil
 import subprocess
 import sys
-# (no import tarfile needed)
 import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+import third_party as TP
 
 REPO = Path(__file__).resolve().parent
 USER_HOME = Path.home()
@@ -125,6 +127,27 @@ def prerequisites(yes):
             print("Continuing without Herdr: the mods will be ready when you install it (https://herdr.dev).")
 
 
+def build_third_party(work):
+    """Other people's mods (third-party.json) at their pinned commit, our patches applied, in `work`.
+
+    Same shape as build_patched: {name: (folder, files the patch removed)}. Fails before anything is installed."""
+    wanted = TP.load()
+    built = {}
+    for name, spec in sorted(wanted.get("mods", {}).items()):
+        tag = TP.ensure_pin(spec["source"], wanted["sources"][spec["source"]])
+        root = Path(work) / "third-party" / name
+        TP.unpack(tag, root, spec["path"])
+        stock = root / spec["path"]
+        before = [f.relative_to(stock) for f in stock.rglob("*") if f.is_file()]
+        patch = TP.PATCHES / f"{name}.patch"
+        if patch.is_file():
+            env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(root.resolve().parent)}
+            if subprocess.run(["git", "apply", str(patch)], cwd=root, env=env, check=False).returncode != 0:  # ubs:ignore argv list, no shell
+                sys.exit(f"{patch.name} does not apply to the pinned {spec['source']}. Nothing was installed.")
+        built[name] = (stock, [rel for rel in before if not (stock / rel).exists()])
+    return built
+
+
 def build_patched(work):
     """Patched copies of the changed Over9k mods, in `work`. Fails before anything is installed."""
     patched = {}
@@ -147,8 +170,10 @@ def backup(home):
         return
     dest = home / "backups" / time.strftime("setup-%Y%m%d-%H%M%S")
     dest.mkdir(parents=True, exist_ok=True)
+    pinned = TP.load().get("mods", {})
     for folder in (home / "mods").iterdir():
-        if folder.is_dir() and (folder.name.startswith("over9k") or (REPO / "mods" / folder.name).is_dir()):
+        ours = folder.name.startswith("over9k") or (REPO / "mods" / folder.name).is_dir() or folder.name in pinned
+        if folder.is_dir() and ours:
             shutil.copytree(folder, dest / "mods" / folder.name, symlinks=True, dirs_exist_ok=True)
     for name in ("keys.json", "settings.json"):
         if (home / name).is_file():
@@ -222,6 +247,50 @@ def apply_saved(home, patched):
     (DATA / "over9k/source.json").unlink(missing_ok=True)
 
 
+def install_claude_plugins(yes, no_claude):
+    """Claude Code plugins the mods need (third-party.json), from their pinned commit.
+
+    The pinned source is unpacked to a folder this script owns and installed as a local
+    marketplace, so Claude Code never pulls a newer version from upstream."""
+    wanted = TP.load()
+    plugins = wanted.get("claude_plugins", [])
+    if not plugins:
+        return
+    if no_claude or not shutil.which("claude"):
+        why = "--no-claude was given" if no_claude else "Claude Code (claude) is not installed"
+        print(f"Skipping the Claude Code plugins the mods need ({why}). Run this again later without --no-claude"
+              " to install them from their pinned commit: " + ", ".join(f"{p['name']}@{p['marketplace']}" for p in plugins))
+        return
+    listed = subprocess.run(["claude", "plugin", "list"], capture_output=True, text=True, check=False).stdout  # ubs:ignore argv list, no shell
+    for p in plugins:
+        ident = f"{p['name']}@{p['marketplace']}"
+        if ident in listed:
+            print(f"Claude Code plugin {ident}: already installed.")
+            continue
+        tag = TP.ensure_pin(p["source"], wanted["sources"][p["source"]])
+        market = DATA / "emasoft-herdr-setup/marketplaces" / tag
+        if not (market / ".claude-plugin/marketplace.json").is_file():
+            TP.unpack(tag, market)
+        if not ask(f"Install the Claude Code plugin {ident} (pinned {tag})?", yes):
+            print(f"Skipped {ident}.")
+            continue
+        run("claude", "plugin", "install", p["name"], "--marketplace", market, "-y")
+
+
+def check_herdr_version():
+    """Herdr installs its latest release and updates itself, so it cannot be pinned: say when it differs."""
+    saved = next((line.split(":", 1)[1].strip() for line in (REPO / "DEPENDENCIES.md").read_text().splitlines()
+                  if line.startswith("- Herdr:")), "")
+    try:
+        now = subprocess.run(["herdr-app", "--version"], capture_output=True, text=True, timeout=10,
+                             check=False).stdout.strip()  # ubs:ignore argv list, no shell
+    except (OSError, subprocess.TimeoutExpired):
+        now = ""
+    if saved and now and now != saved:
+        print(f"Note: the setup was saved with {saved}, this computer has {now}. "
+              "Herdr's built-in mods follow its version; if a custom mod misbehaves, this is the first thing to check.")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--home", type=Path, default=Path(os.environ.get("HERDR_APP_HOME", USER_HOME / ".config/herdr-app")))
@@ -236,11 +305,14 @@ def main():
     args.no_claude = args.no_claude or (not args.yes and not sys.stdin.isatty())
     with tempfile.TemporaryDirectory() as work:
         patched = build_patched(work)
+        patched.update(build_third_party(work))  # also before anything is installed
         backup(args.home)
         (args.home / "mods").mkdir(parents=True, exist_ok=True)
         install_over9k(up, args.home, args.yes, args.no_claude)
         print("Applying your patches, mods and settings...")
         apply_saved(args.home, patched)
+    install_claude_plugins(args.yes, args.no_claude)
+    check_herdr_version()
     print("\nDone. Open or restart Herdr, then pick Settings > Layout > Over9k.")
 
 

@@ -17,12 +17,15 @@ import sys
 import tempfile
 from pathlib import Path
 
+import third_party as TP
+
 REPO = Path(__file__).resolve().parent
 USER_HOME = Path.home()
 SCANNER = Path(os.environ.get("SECRETS_SHIELD_CORE", USER_HOME / "Code/secrets-shield-core"))
 
-# Not part of a mod: Herdr's generated typings, caches, local git files.
-SKIP_DIRS = {".git", "__pycache__", ".ruff_cache", ".janitor", "node_modules"}
+# Not part of a mod: Herdr's generated typings, caches, local git files, and the
+# per-machine notes an agent keeps in .claude/ (task cards, local memory: personal).
+SKIP_DIRS = {".git", "__pycache__", ".ruff_cache", ".janitor", "node_modules", ".claude", ".trashcan"}
 SKIP_FILES = {".gitignore", ".DS_Store", "gpui-kit.d.ts", "herdr.d.ts", "jsconfig.json"}
 SKIP_SUFFIXES = (".pyc", ".error", ".log")
 
@@ -112,6 +115,43 @@ def copy_mod(src, dst):
         shutil.copy2(src / rel, dst / rel)
 
 
+def overlay(scanned, installed, target):
+    """Make the pinned upstream copy in `target` match the installed mod, taking file contents from
+    the scanned (redacted) copy.
+
+    A file the person never changed (installed bytes == pinned bytes) keeps upstream's copy: it is
+    public already, and taking the scanned one would turn a scanner false positive in upstream code
+    (a .NET PublicKeyToken, say) into a patch that breaks that code on restore."""
+    unchanged = set()
+    for rel in list(mod_files(target)):
+        mine = installed / rel
+        if mine.is_file() and mine.read_bytes() == (target / rel).read_bytes():
+            unchanged.add(rel)
+        else:
+            (target / rel).unlink()
+    for rel in mod_files(scanned):
+        if rel not in unchanged:
+            (target / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(scanned / rel, target / rel)
+
+
+def third_party_patch(name, spec, sources, scanned, installed, tmp):
+    """Diff of the installed (scanned) third-party mod against its pinned upstream copy.
+
+    The mod is stored as a patch, never whole: restore rebuilds it from the pin tag."""
+    tag = TP.ensure_pin(spec["source"], sources[spec["source"]], fetch_upstream=True)
+    work = tmp / f"third-party-{name}"
+    TP.unpack(tag, work, spec["path"])
+    run("git", "init", "-q", work)
+    run("git", "-C", work, "add", "-f", "--", spec["path"])
+    run("git", "-C", work, "-c", "user.name=pin", "-c", "user.email=pin@localhost", "-c", "core.hooksPath=/dev/null",
+        "commit", "-q", "-m", "pinned")
+    target = work / spec["path"]
+    overlay(scanned, installed, target)
+    run("git", "-C", work, "add", "-A", "-f", "--", spec["path"])
+    return run("git", "-C", work, "diff", "--cached", "--binary", "--", spec["path"], capture_output=True).stdout
+
+
 def builtin_is_modified(folder, installed_at):
     return any((folder / rel).stat().st_mtime > installed_at for rel in mod_files(folder))
 
@@ -179,6 +219,10 @@ def main():
     url, commit = upstream()
     installed = home / "installed.json"
     builtin = set(json.loads(installed.read_text())) if installed.is_file() else set()
+    tp = TP.load()
+    tp_mods = tp.get("mods", {})
+    for name in sorted(set(tp_mods) - {p.name for p in mods.iterdir() if p.is_dir()}):
+        print(f"Note: {name} is pinned in third-party.json but not installed; restore will install it unchanged.")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -192,7 +236,9 @@ def main():
         origin = {}
         for folder in sorted(p for p in mods.iterdir() if p.is_dir()):
             name = folder.name
-            if (up_mods / name).is_dir():
+            if name in tp_mods:  # someone else's mod, pinned in third-party.json
+                origin[name] = f"{tp_mods[name]['source']} (pinned)"
+            elif (up_mods / name).is_dir():
                 origin[name] = "Over9k"
             elif name in builtin:
                 if not builtin_is_modified(folder, installed.stat().st_mtime):
@@ -219,19 +265,24 @@ def main():
                 shutil.copy2(avatar, snap / "assets/avatars" / avatar.name)
         redact(snap)
 
-        # 2. Over9k mods are stored as patches against the pinned upstream, the rest whole.
+        # 2. Over9k and third-party mods are stored as patches against their pinned upstream, the rest whole.
         out = tmp / "out"
         (out / "patches").mkdir(parents=True)
         (out / "mods").mkdir()
         for folder in sorted((snap / "mods").iterdir()):
             name = folder.name
+            if name in tp_mods:
+                diff = third_party_patch(name, tp_mods[name], tp["sources"], folder, mods / name, tmp)
+                if diff:
+                    (out / "patches/third-party").mkdir(exist_ok=True)
+                    (out / "patches/third-party" / f"{name}.patch").write_bytes(diff)
+                    origin[name] += " + patch"
+                continue
             if origin[name] != "Over9k":
                 shutil.copytree(folder, out / "mods" / name)
                 continue
             target = up_mods / name
-            for rel in list(mod_files(target)):
-                (target / rel).unlink()
-            copy_mod(folder, target)
+            overlay(folder, mods / name, target)
             where = f"over9k/mods/{name}"
             run("git", "-C", up, "add", "-A", "--", where)
             diff = run("git", "-C", up, "diff", "--cached", "--binary", "--", where, capture_output=True).stdout
@@ -274,8 +325,14 @@ def main():
         f"- git: {version_of('git', '--version')}",
         f"- jq: {version_of('jq', '--version')}",
         f"- python3: {version_of('python3', '--version')} (needs SQLite with FTS5 trigram)",
-        f"- node: {version_of('node', '--version')} (Over9k's simulator and web preview)",
+        f"- node: {version_of('node', '--version')} (Over9k's simulator and web preview, Guardian's secret redaction)",
         f"- C compiler: {version_of('cc', '--version')} (Over9k's chat view)",
+        "", "## Pinned third-party sources", "",
+        "Restore takes each from its tag in this repo, never from upstream (see third-party.json).", "",
+    ] + [f"- {name}: {src['url'].removesuffix('.git')} at `{src['commit']}` ({src.get('license', 'license not recorded')})"
+         for name, src in sorted(tp.get("sources", {}).items())] + [
+        "", "## Claude Code plugins", "",
+    ] + [f"- `{p['name']}@{p['marketplace']}` from the pinned {p['source']}" for p in tp.get("claude_plugins", [])] + [
         "", "## Installed mods", "", "| Mod | Source |", "|---|---|",
     ] + [f"| `{name}` | {where} |" for name, where in sorted(origin.items())]
     (REPO / "DEPENDENCIES.md").write_text("\n".join(lines) + "\n")
