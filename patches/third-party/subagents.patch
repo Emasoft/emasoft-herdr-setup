@@ -1,0 +1,106 @@
+diff --git a/mods/subagents/LICENSE b/mods/subagents/LICENSE
+new file mode 100644
+index 0000000..bcff402
+--- /dev/null
++++ b/mods/subagents/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Lesther Ruiz
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/mods/subagents/main.js b/mods/subagents/main.js
+index db6de8b..5b33469 100644
+--- a/mods/subagents/main.js
++++ b/mods/subagents/main.js
+@@ -2,7 +2,7 @@
+ // only opens or closes that pane.
+ import { View, div } from "gpui-kit";
+ import { h_flex, v_flex } from "gpui-base";
+-import { appHome, checking, closeOverlay, exec, focused, home, panes, props, readTextFile, run, setShared, settings, shared, terminals, theme, watchFolder, window } from "herdr";
++import { appHome, checking, closeOverlay, exec, focused, home, layout, panes, props, readTextFile, run, setShared, settings, shared, terminals, theme, watchFolder, window } from "herdr";
+ import { usageBars } from "./bars.js";
+ import { chart, details } from "./chart.js";
+ import { Collector } from "./collect.js";
+@@ -51,9 +51,22 @@ function modFolder() {
+ }
+ const modelOf = (id) => (id ? modelLabel(id) : { name: "Model not known yet", family: null });
+ 
++/** Whether a following block is on screen: nothing above it hidden, and every stack above it showing its branch.
++ *  Reads the live layout, where `active` follows layout.select. Unreadable counts as shown, so it never stalls. */
++function shownInLayout() {
++  const visit = (node) => {
++    if (!node || node.hidden) return false;
++    if (node.content?.mod === "subagents" && node.content?.props?.follow) return true;
++    const children = node.children ?? [];
++    if (node.type === "stack") return visit(children.find((each) => each.id === (node.active ?? children[0]?.id)));
++    return children.some(visit);
++  };
++  try { return visit(layout()); } catch { return true; }
++}
++
+ export default class Subagents extends View {
+   init(_props, cx) {
+-    const { tab, overlay } = props() ?? {}; // init's own argument doesn't carry them.
++    const { tab, overlay, follow } = props() ?? {}; // init's own argument doesn't carry them.
+     this.overlay = overlay;
+     if (overlay) {
+       for (const [command, args] of toggleSteps(focused(), panes())) run(command, args);
+@@ -61,6 +74,7 @@ export default class Subagents extends View {
+       return;
+     }
+     this.tab = tab;
++    this.follow = Boolean(follow); // A layout block: show the focused tab, not a fixed one.
+     this.sessions = new Sessions(newCollector);
+     // Only followed on Windows, for the sessions read there.
+     this.watch = new Watch({ watch: watchFolder, folders: { sessions: `${home()}/.claude/sessions`, projects: `${home()}/.claude/projects` },
+@@ -80,7 +94,7 @@ export default class Subagents extends View {
+   refresh(cx) {
+     // Also while it's hidden, as another panel may have turned them off, and then no text may stay here.
+     if (this.sessions.showMessages(isOn("messages"))) this.update(cx);
+-    const all = panes(), tab = findTab(this.tab, all);
++    const all = panes(), tab = this.currentTab(all);
+     this.sessions.prune(all); // Also what was typed there.
+     if (this.terminal && !this.sessions.all.has(this.terminal)) {
+       this.terminal = undefined;
+@@ -112,9 +126,23 @@ export default class Subagents extends View {
+     });
+   }
+ 
++  /** The tab whose Claude is shown. Following, the focused tab; while focus has no tab here (the keyboard on this
++   *  view, a dialog), the last one, so the view does not go blank or jump. */
++  currentTab(all) {
++    if (this.follow) {
++      const now = focused()?.tab;
++      if (now && all.some((each) => each.tab === now)) this.tab = now;
++    }
++    return findTab(this.tab, all);
++  }
++
+   isHidden() {
++    if (window()?.visible === false) return true;
++    // A layout block that follows the focused tab is hidden when a stack above it shows another child
++    // (the Terminal tab, or the full preview): then it reads nothing (local patch, 2026-12-18).
++    if (this.follow) return !shownInLayout();
+     const tab = findTab(this.tab, panes());
+-    return window()?.visible === false || Boolean(tab && focused()?.tab !== tab);
++    return Boolean(tab && focused()?.tab !== tab);
+   }
+ 
+   /** Whether to read a session now: every 2 seconds, or on Windows when something changed. */

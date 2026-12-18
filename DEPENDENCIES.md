@@ -7,8 +7,18 @@ Written by `save-my-herdr-setup.py`. Versions are the ones on the computer the s
 - git: git version 2.56.1
 - jq: jq-1.8.2
 - python3: Python 3.15.2 (needs SQLite with FTS5 trigram)
-- node: v26.13.1 (Over9k's simulator and web preview)
+- node: v26.13.1 (Over9k's simulator and web preview, Guardian's secret redaction)
 - C compiler: Apple clang version 21.0.0 (clang-2100.5.3.3) (Over9k's chat view)
+
+## Pinned third-party sources
+
+Restore takes each from its tag in this repo, never from upstream (see third-party.json).
+
+- bc-herdr-subagents: https://github.com/nemesis312/bc-herdr-subagents at `b33f532ab588aa1110be20609540780142512e85` (MIT)
+
+## Claude Code plugins
+
+- `bc-plan-limits@bc-herdr-subagents` from the pinned bc-herdr-subagents
 
 ## Installed mods
 
@@ -45,6 +55,7 @@ Written by `save-my-herdr-setup.py`. Versions are the ones on the computer the s
 | `over9k-tabs` | Over9k |
 | `over9k-todos` | Over9k |
 | `over9k-usage` | Over9k + patch |
+| `over9k-viewtabs` | custom (in mods/) |
 | `pane` | Herdr built-in |
 | `peek` | Herdr built-in |
 | `picker` | Herdr built-in |
@@ -53,6 +64,7 @@ Written by `save-my-herdr-setup.py`. Versions are the ones on the computer the s
 | `sheet-side` | Herdr built-in |
 | `sheet-tabs` | Herdr built-in |
 | `spaces` | Herdr built-in |
+| `subagents` | bc-herdr-subagents (pinned) + patch |
 | `tabs` | Herdr built-in |
 | `terminals-bar` | Herdr built-in |
 | `terminals-pane` | Herdr built-in |
