@@ -1,6 +1,6 @@
 # emasoft-herdr-setup
 
-My [Herdr](https://herdr.dev) setup: [Over9k](https://github.com/herunan/herdr-over9k) plus my changes to it, with a script to save it and a script to restore it.
+My [Herdr](https://herdr.dev) setup: [Over9k](https://github.com/herunan/herdr-over9k), [bc-herdr-subagents](https://github.com/nemesis312/bc-herdr-subagents) and my own mods, plus my changes to them, with a script to save it and a script to restore it.
 
 ## Restore or update Herdr from this repo
 
@@ -12,12 +12,17 @@ python3 emasoft-herdr-setup/restore-my-herdr-setup.py
 On a new Mac, if macOS asks to install the command line developer tools for `python3`, accept and run it again. The script then:
 
 1. installs what is missing, asking first: Homebrew, `git`, `jq`, `node`, a `python3` with FTS5, and Herdr itself
-2. saves a copy of your current mods and keys in `<herdr-home>/backups/`
-3. installs the **pinned** copy of Over9k stored in this repo (tag `pinned-over9k-<commit>`) with its own installer (never the latest version)
-4. applies the patches in `patches/`, the mods in `mods/`, layouts, `settings.json` and key bindings (themes and avatars are added only where no file with that name exists)
-5. turns off Over9k's Update button, which would install stock Over9k over the patches
+2. builds every patched mod in a temporary folder first, so a patch that no longer applies stops it before anything is installed
+3. saves a copy of your current mods and keys in `<herdr-home>/backups/`
+4. installs the **pinned** copy of Over9k stored in this repo (tag `pinned-over9k-<commit>`) with its own installer (never the latest version)
+5. installs the other people's mods listed in `third-party.json` at their **pinned** commit (tag `pinned-<source>-<commit>` in this repo, never downloaded from their project), with the patches in `patches/third-party/`
+6. applies the patches in `patches/`, the mods in `mods/`, layouts, `settings.json` and key bindings (themes and avatars are added only where no file with that name exists)
+7. installs the Claude Code plugins the mods need (listed in `third-party.json`), from the same pinned commit, as a local marketplace in `~/.local/share/emasoft-herdr-setup/marketplaces/`
+8. turns off Over9k's Update button, which would install stock Over9k over the patches
 
-It is safe to run again, and it keeps `.git` and `.gitignore` in your mod folders. Over9k's installer also offers to set up Claude Code (a to-do rule, command and hook); `--yes` accepts that, `--no-claude` skips it.
+It is safe to run again, and it keeps `.git` and `.gitignore` in your mod folders. Over9k's installer also offers to set up Claude Code (a to-do rule, command and hook); `--yes` accepts that, `--no-claude` skips it and the Claude Code plugins.
+
+Herdr itself cannot be pinned: its installer always installs the latest release, and the app updates itself. Its built-in mods come with it. The restore says so when your Herdr version differs from the one in `DEPENDENCIES.md`.
 
 To update later: `git -C emasoft-herdr-setup pull`, then run the restore script again.
 
@@ -25,12 +30,12 @@ To update later: `git -C emasoft-herdr-setup pull`, then run the restore script 
 
 ```sh
 python3 save-my-herdr-setup.py
-git status        # review, then commit and push
+git status        # review, then commit and push (with --tags after a new pin)
 ```
 
-It stores changed Over9k mods as patches, stores whole any mod that comes from neither Over9k nor Herdr, copies key bindings and themes, and rewrites `DEPENDENCIES.md` with the installed mods and tool versions.
+It stores changed Over9k mods and changed third-party mods as patches against their pinned copy, stores whole any mod that comes from none of them nor Herdr, copies layouts, key bindings and themes, and rewrites `DEPENDENCIES.md` with the installed mods, the pins and tool versions. It never commits or pushes.
 
-Before anything is written here, the files are scanned with [secrets-shield-core](https://github.com/Emasoft/secrets-shield-core) and any secret is redacted. If the scanner is not available, nothing is saved. This needs `bun` and a clone of that repo in `~/Code/secrets-shield-core` (or `SECRETS_SHIELD_CORE=<path>`).
+Before anything is written here, the files are scanned with [secrets-shield-core](https://github.com/Emasoft/secrets-shield-core) and any secret is redacted. If the scanner is not available, nothing is saved. This needs `bun` and a clone of that repo in `~/Code/secrets-shield-core` (or `SECRETS_SHIELD_CORE=<path>`). A file you never changed keeps its upstream copy, so a scanner false positive in someone else's code never becomes a patch. The save also stops if your username or home folder appears anywhere, and it skips per-machine folders inside mods (`.git`, `.claude`, caches).
 
 ## Pinned versions
 
@@ -50,15 +55,20 @@ To move to a newer version:
 
 To go back to an older pin: check out the older commit of this repo and run `python3 restore-my-herdr-setup.py`.
 
+To move a third-party mod or plugin (`third-party.json`) to a newer commit: put the new full 40-character commit in its source, then install that version of the mod in `~/.config/herdr-app/mods/<name>` and re-apply your change on top of it (the old patch is in `patches/third-party/<name>.patch`). Run `python3 save-my-herdr-setup.py`: it fetches that exact commit once, tags it `pinned-<source>-<commit>`, and regenerates the patch. Commit and push with `--tags`. A Claude Code plugin from that source follows the same pin on the next restore.
+
 Herdr itself and the mods built into it come with the Herdr app and are not stored here. `DEPENDENCIES.md` records the Herdr version this was saved with.
 
 ## What is different from stock Over9k
 
 - **Prompts tab** above the sidebar tree: a searchable SQLite archive of the prompts you typed into Claude Code and Codex, with sorting, favourites and your own saved prompts. The archive is built locally from your history files and is never stored in this repo.
+- **Guardian tab**: a macOS monitor of system anomalies (process kills and crashes, Claude Code session starts, restarts and ends, gateways and proxies, MCP servers, persistence, disk images, swap), with an Events list and evidence folders. Its state lives in `~/.local/state/herdr-guardian/`, never here.
 - **Agent rows** with project folder, avatar, model, effort, tokens, cache state, context use and permissions.
 - **OpenRouter credits** in the usage area, shown when `OPENROUTER_API_KEY` is set in your login shell.
+- **Terminal | Subagents view tabs** under the agent tabs of the central pane (mod `over9k-viewtabs`): Subagents shows [bc-herdr-subagents](https://github.com/nemesis312/bc-herdr-subagents) for the focused agent, a tree of its subagents with their usage, and follows the agent you select. Its plan-limit bars come from the `bc-plan-limits` Claude Code plugin.
+- **keeper** mod: records which session runs where, so they can be offered again after a reboot.
 - Rendering changes so a long list of agents stays responsive.
 
 ## License
 
-MIT for the patches and scripts. Over9k is MIT, by its authors (see `LICENSE.over9k`), and is downloaded from its own repository.
+MIT for the patches and scripts. Over9k is MIT, by its authors (see `LICENSE.over9k`); bc-herdr-subagents is MIT, by Lesther Ruiz (its LICENSE is installed with the mod). Both are stored here as pinned tags of their own commits.

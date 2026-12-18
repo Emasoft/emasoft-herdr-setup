@@ -5,8 +5,10 @@ This repo saves and restores a Herdr setup: Over9k (someone else's mods) plus ou
 ## Rule: other people's mods are pinned
 
 - The pinned copy of Over9k is the git tag `pinned-over9k-<commit>` of this repo; `upstream.env` records the commit. The scripts unpack it into `vendor/over9k/` (gitignored).
-- Restoring installs **only** the pinned copy. Never download or install the latest Over9k, and never make `restore-my-herdr-setup.py` fetch it. A newer version may be incompatible with our patches.
+- Every other third-party mod or Claude Code plugin is declared in `third-party.json` (source URL + full commit). Its pinned copy is the tag `pinned-<source>-<commit12>` of this repo, made by the save script; our changes to it are `patches/third-party/<mod>.patch`. Shared code: `third_party.py`.
+- Restoring installs **only** the pinned copies. Never download or install the latest Over9k or third-party source, and never make `restore-my-herdr-setup.py` fetch from upstream: it only reads tags from this repo or its origin. Only `save-my-herdr-setup.py` may fetch upstream, and only the exact commit in `third-party.json`.
 - Never edit `vendor/over9k/` or `patches/` by hand. `save-my-herdr-setup.py` writes both.
+- Herdr itself cannot be pinned (its installer takes the latest release and the app updates itself).
 
 ## How to update a pinned mod to a newer version
 
