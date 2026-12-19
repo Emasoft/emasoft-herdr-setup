@@ -169,25 +169,30 @@ def not_installed(mods, tp_mods):
 
 
 def herdr_pin():
-    """The installed Herdr and herdr-core versions, with the release's checksums, for restore to install.
+    """The installed Herdr (with the release's checksums) and herdr-core versions, for restore to install.
 
-    None when the release server has no such version (a development build) or cannot be reached."""
+    When the release server has no such version (a development build) or cannot be reached, the pin
+    already saved is kept: an older known version beats whatever is latest. None when there is none."""
     app, core = (version_of(*cmd).split()[-1] for cmd in (("herdr-app", "--version"), ("herdr-core", "--version")))
+    old = None
     try:
-        old = json.loads((REPO / "config/herdr.json").read_text())
-        if (old["app"]["version"], old["core"]) == (app, core):
-            return old
+        saved = json.loads((REPO / "config/herdr.json").read_text())
+        if (saved["app"]["version"], saved["core"]) == (app, core):
+            return saved
+        old = saved
     except (OSError, ValueError, KeyError):
         pass
+    fallback = (f"Restore will install the Herdr saved before: {old['app']['version']} / core {old['core']}." if old
+                else "Restore will install the latest Herdr.")
     try:
         manifest = json.loads(TP.download(f"{HERDR_RELEASES}/app/{app}/manifest.json"))
         core_manifest = json.loads(TP.download(f"{HERDR_RELEASES}/core/{core}/manifest.json"))
     except (OSError, ValueError, subprocess.CalledProcessError) as err:
-        print(f"Warning: Herdr {app} / core {core} is not pinned ({err}). Restore will install the latest Herdr.")
-        return None
+        print(f"Warning: Herdr {app} / core {core} is not pinned ({err}). {fallback}")
+        return old
     if manifest.get("version") != app or core_manifest.get("version") != core:
-        print(f"Warning: the release server does not describe Herdr {app} / core {core}. Restore will install the latest Herdr.")
-        return None
+        print(f"Warning: the release server does not describe Herdr {app} / core {core}. {fallback}")
+        return old
     return {"core": core, "app": {"version": app, "targets": manifest["targets"]}}
 
 
