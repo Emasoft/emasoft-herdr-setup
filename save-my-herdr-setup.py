@@ -2,10 +2,12 @@
 """Save this computer's Herdr setup into this repository.
 
 Copies what differs from a stock install, scans it for secrets and redacts them,
-then rewrites patches/, mods/, config/, assets/ and DEPENDENCIES.md. It never
-commits or pushes: review with `git diff`, then do that yourself.
+then rewrites patches/, mods/, config/, assets/, claude-skills/ and DEPENDENCIES.md.
+It never commits or pushes: review with `git diff`, then do that yourself.
 
-  python3 save-my-herdr-setup.py [--home <herdr-home>]
+  python3 save-my-herdr-setup.py [--home <herdr-home>] [--drop <name>]
+
+  --drop  a mod or skill you removed on purpose: stop keeping it here (repeatable)
 """
 import argparse
 import getpass
@@ -28,6 +30,11 @@ SCANNER = Path(os.environ.get("SECRETS_SHIELD_CORE", USER_HOME / "Code/secrets-s
 SKIP_DIRS = {".git", "__pycache__", ".ruff_cache", ".janitor", "node_modules", ".claude", ".trashcan"}
 SKIP_FILES = {".gitignore", ".DS_Store", "gpui-kit.d.ts", "herdr.d.ts", "jsconfig.json"}
 SKIP_SUFFIXES = (".pyc", ".error", ".log")
+
+# Claude Code skills the mods tell agents to use. They live outside Herdr's home.
+CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", USER_HOME / ".claude"))
+CLAUDE_SKILLS = ("guardian-evidence",)
+HERDR_RELEASES = "https://releases.herdr.dev"
 
 
 def upstream():
@@ -152,6 +159,38 @@ def third_party_patch(name, spec, sources, scanned, installed, tmp):
     return run("git", "-C", work, "diff", "--cached", "--binary", "--", spec["path"], capture_output=True).stdout
 
 
+def not_installed(mods, tp_mods):
+    """What this repo holds that is not on this computer. Saving would silently delete it here."""
+    saved = {p.stem for p in (REPO / "patches").glob("*.patch")} | set(tp_mods)
+    if (REPO / "mods").is_dir():
+        saved |= {p.name for p in (REPO / "mods").iterdir() if p.is_dir()}
+    gone = {name for name in saved if not (mods / name).is_dir()}
+    return gone | {name for name in CLAUDE_SKILLS if not (CLAUDE_DIR / "skills" / name / "SKILL.md").is_file()}
+
+
+def herdr_pin():
+    """The installed Herdr and herdr-core versions, with the release's checksums, for restore to install.
+
+    None when the release server has no such version (a development build) or cannot be reached."""
+    app, core = (version_of(*cmd).split()[-1] for cmd in (("herdr-app", "--version"), ("herdr-core", "--version")))
+    try:
+        old = json.loads((REPO / "config/herdr.json").read_text())
+        if (old["app"]["version"], old["core"]) == (app, core):
+            return old
+    except (OSError, ValueError, KeyError):
+        pass
+    try:
+        manifest = json.loads(TP.download(f"{HERDR_RELEASES}/app/{app}/manifest.json"))
+        core_manifest = json.loads(TP.download(f"{HERDR_RELEASES}/core/{core}/manifest.json"))
+    except (OSError, ValueError, subprocess.CalledProcessError) as err:
+        print(f"Warning: Herdr {app} / core {core} is not pinned ({err}). Restore will install the latest Herdr.")
+        return None
+    if manifest.get("version") != app or core_manifest.get("version") != core:
+        print(f"Warning: the release server does not describe Herdr {app} / core {core}. Restore will install the latest Herdr.")
+        return None
+    return {"core": core, "app": {"version": app, "targets": manifest["targets"]}}
+
+
 def builtin_is_modified(folder, installed_at):
     return any((folder / rel).stat().st_mtime > installed_at for rel in mod_files(folder))
 
@@ -211,7 +250,9 @@ def version_of(*cmd):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--home", type=Path, default=Path(os.environ.get("HERDR_APP_HOME", USER_HOME / ".config/herdr-app")))
-    home = ap.parse_args().home
+    ap.add_argument("--drop", action="append", default=[], metavar="NAME")
+    args = ap.parse_args()
+    home = args.home
     mods = home / "mods"
     if not mods.is_dir():
         sys.exit(f"No Herdr mods folder at {mods}")
@@ -221,8 +262,16 @@ def main():
     builtin = set(json.loads(installed.read_text())) if installed.is_file() else set()
     tp = TP.load()
     tp_mods = tp.get("mods", {})
-    for name in sorted(set(tp_mods) - {p.name for p in mods.iterdir() if p.is_dir()}):
-        print(f"Note: {name} is pinned in third-party.json but not installed; restore will install it unchanged.")
+    gone = not_installed(mods, tp_mods)
+    declared = sorted(gone & set(args.drop) & set(tp_mods))
+    if declared:
+        sys.exit(f"Nothing saved: remove {', '.join(declared)} from third-party.json first, or restore will install it again.")
+    if gone - set(args.drop):
+        names = sorted(gone - set(args.drop))
+        sys.exit("Nothing saved: this repo has changes for these, but they are not installed here, so saving would lose them: "
+                 + ", ".join(names) + "\nRun restore-my-herdr-setup.py to get them back, or, if you removed them on purpose, add "
+                 + " ".join(f"--drop {n}" for n in names))
+    skills = [name for name in CLAUDE_SKILLS if name not in gone]
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -259,6 +308,12 @@ def main():
                 shutil.copy2(layout, snap / "config/layouts" / layout.name)
         if (home / "settings.json").is_file():
             shutil.copy2(home / "settings.json", snap / "config/settings.json")
+        pin = herdr_pin()
+        if pin:
+            (snap / "config/herdr.json").write_text(json.dumps(pin, indent=2) + "\n")
+        (snap / "claude-skills").mkdir()
+        for name in skills:
+            copy_mod(CLAUDE_DIR / "skills" / name, snap / "claude-skills" / name)
         (snap / "assets/avatars").mkdir(parents=True)
         for avatar in sorted((USER_HOME / "agent_avatars").glob("robots_*_thumb.png")):
             if avatar.name in {"robots_38_thumb.png", "robots_49_thumb.png", "robots_54_thumb.png"}:
@@ -302,7 +357,8 @@ def main():
 
         # 3. Only now, with everything built and clean, replace what is in the repo.
         for name, src in (("patches", out / "patches"), ("mods", out / "mods"),
-                          ("config", snap / "config"), ("assets", snap / "assets")):
+                          ("config", snap / "config"), ("assets", snap / "assets"),
+                          ("claude-skills", snap / "claude-skills")):
             shutil.rmtree(REPO / name, ignore_errors=True)
             if any(src.iterdir()):
                 shutil.copytree(src, REPO / name)
@@ -322,6 +378,7 @@ def main():
         "Written by `save-my-herdr-setup.py`. Versions are the ones on the computer the setup was saved from.", "",
         f"- Over9k: {url.removesuffix('.git')} at `{commit}`",
         f"- Herdr: {version_of('herdr-app', '--version')}",
+        f"- herdr-core: {version_of('herdr-core', '--version')}",
         f"- git: {version_of('git', '--version')}",
         f"- jq: {version_of('jq', '--version')}",
         f"- python3: {version_of('python3', '--version')} (needs SQLite with FTS5 trigram)",
@@ -333,6 +390,8 @@ def main():
          for name, src in sorted(tp.get("sources", {}).items())] + [
         "", "## Claude Code plugins", "",
     ] + [f"- `{p['name']}@{p['marketplace']}` from the pinned {p['source']}" for p in tp.get("claude_plugins", [])] + [
+        "", "## Claude Code skills", "",
+    ] + [f"- `{name}` (in claude-skills/)" for name in skills] + [
         "", "## Installed mods", "", "| Mod | Source |", "|---|---|",
     ] + [f"| `{name}` | {where} |" for name, where in sorted(origin.items())]
     (REPO / "DEPENDENCIES.md").write_text("\n".join(lines) + "\n")

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Install, restore or update the Herdr setup saved in this repository.
 
-Installs what is missing (Herdr, git, jq, node, a suitable python3), installs the
+Installs what is missing (Herdr at the saved version, git, jq, node, a suitable python3), installs the
 pinned Over9k stored in vendor/ (never the latest) and the other people's mods pinned in
 third-party.json (from their tag in this repo, never from upstream), then applies the saved
-patches, our own mods, layouts, keys, themes and avatars on top, and installs the pinned
-Claude Code plugins the mods need. Safe to run again.
+patches, our own mods, layouts, keys, themes and avatars on top, and installs the Claude Code
+skills and pinned plugins the mods need. Safe to run again.
 
   python3 restore-my-herdr-setup.py [--home <herdr-home>] [--yes] [--no-claude]
 
   --home       Herdr's home (default: $HERDR_APP_HOME, else ~/.config/herdr-app)
   --yes        don't ask before installing things
-  --no-claude  leave Claude Code alone: no plugins, and Over9k's installer does not
+  --no-claude  leave Claude Code alone: no skills or plugins, and Over9k's installer does not
                offer its to-do rule, command and hook (otherwise --yes accepts them)
 """
 import argparse
@@ -22,7 +22,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
 
 import third_party as TP
@@ -33,6 +32,7 @@ DATA = Path(os.environ.get("XDG_DATA_HOME", USER_HOME / ".local/share"))
 # Files in an installed mod folder that belong to the person, not to the mod. Over9k's
 # installer deletes whatever upstream doesn't have, which would take these with it.
 KEEP = (".git", ".gitignore")
+HERDR_RELEASES = "https://releases.herdr.dev"
 
 
 def ensure_vendor():
@@ -74,12 +74,31 @@ def ask(question, yes):
     return input(f"{question} [Y/n] ").strip().lower() not in ("n", "no")
 
 
-def run_remote_script(url, shell):
+def run_remote_script(url, shell, **env):
     with tempfile.NamedTemporaryFile(suffix=".sh") as f:
-        with urllib.request.urlopen(url, timeout=60) as r:
-            f.write(r.read())
+        f.write(TP.download(url))
         f.flush()
-        run(shell, f.name)
+        run(shell, f.name, env={**os.environ, **env})
+
+
+def install_herdr():
+    """Herdr's own installers, held to the versions in config/herdr.json (the latest when there is no pin).
+
+    The core goes first: its installer takes HC_VERSION, and the app's installer leaves an existing core
+    alone. The app's installer only reads a "latest" manifest, so it gets a local one naming the saved
+    version with the checksums recorded when it was saved; the download still comes from Herdr."""
+    saved = REPO / "config/herdr.json"
+    if not saved.is_file():
+        run_remote_script(f"{HERDR_RELEASES}/app/install.sh", "/bin/sh")
+        return
+    pin = json.loads(saved.read_text())
+    if not shutil.which("herdr-core") and not (USER_HOME / ".local/bin/herdr-core").exists():
+        run_remote_script(f"{HERDR_RELEASES}/core/install.sh", "/bin/sh", HC_VERSION=pin["core"])
+    with tempfile.TemporaryDirectory() as mirror:
+        manifest = Path(mirror) / "app/latest.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps(pin["app"]))
+        run_remote_script(f"{HERDR_RELEASES}/app/install.sh", "/bin/sh", HERDR_RELEASES_URL=Path(mirror).as_uri())
 
 
 def missing_packages():
@@ -119,10 +138,11 @@ def prerequisites(yes):
         print("Note: no C compiler, which Over9k's chat view uses. On a Mac: xcode-select --install")
 
     has_herdr = (shutil.which("herdr-app") or Path("/Applications/Herdr.app").exists()
+                 or (USER_HOME / "Applications/Herdr.app").exists()
                  or (USER_HOME / ".local/bin/herdr-app").exists())
     if not has_herdr:
         if ask("Herdr is not installed. Install it now from herdr.dev?", yes):
-            run_remote_script("https://releases.herdr.dev/app/install.sh", "/bin/sh")
+            install_herdr()
         else:
             print("Continuing without Herdr: the mods will be ready when you install it (https://herdr.dev).")
 
@@ -247,7 +267,30 @@ def apply_saved(home, patched):
     (DATA / "over9k/source.json").unlink(missing_ok=True)
 
 
-def install_claude_plugins(yes, no_claude):
+def install_claude_skills(home, skip):
+    """Claude Code skills the mods tell agents to use. A different copy already there is kept in Herdr's backups."""
+    saved = REPO / "claude-skills"
+    if not saved.is_dir():
+        return
+    target = Path(os.environ.get("CLAUDE_CONFIG_DIR", USER_HOME / ".claude")) / "skills"
+    for skill in sorted(p for p in saved.iterdir() if p.is_dir()):
+        if skip:
+            print(f"Skipping the Claude Code skill {skill.name} ({skip}).")
+            continue
+        dest = target / skill.name
+        same = all((dest / f.relative_to(skill)).is_file() and (dest / f.relative_to(skill)).read_bytes() == f.read_bytes()
+                   for f in skill.rglob("*") if f.is_file())
+        if same:
+            continue
+        if dest.is_dir():
+            kept = home / "backups" / time.strftime(f"skill-{skill.name}-%Y%m%d-%H%M%S")
+            shutil.copytree(dest, kept)
+            print(f"Your current {skill.name} skill is saved in {kept}")
+        shutil.copytree(skill, dest, dirs_exist_ok=True)
+        print(f"Claude Code skill {skill.name}: installed.")
+
+
+def install_claude_plugins(yes, skip):
     """Claude Code plugins the mods need (third-party.json), from their pinned commit.
 
     The pinned source is unpacked to a folder this script owns and installed as a local
@@ -256,12 +299,16 @@ def install_claude_plugins(yes, no_claude):
     plugins = wanted.get("claude_plugins", [])
     if not plugins:
         return
-    if no_claude or not shutil.which("claude"):
-        why = "--no-claude was given" if no_claude else "Claude Code (claude) is not installed"
-        print(f"Skipping the Claude Code plugins the mods need ({why}). Run this again later without --no-claude"
-              " to install them from their pinned commit: " + ", ".join(f"{p['name']}@{p['marketplace']}" for p in plugins))
+    names = ", ".join(f"{p['name']}@{p['marketplace']}" for p in plugins)
+    skip = skip or ("" if shutil.which("claude") else "Claude Code (claude) is not installed")
+    if skip:
+        print(f"Skipping the Claude Code plugins the mods need: {names} ({skip}). Run this again to install them.")
         return
-    listed = subprocess.run(["claude", "plugin", "list"], capture_output=True, text=True, check=False).stdout  # ubs:ignore argv list, no shell
+    try:
+        listed = subprocess.run(["claude", "plugin", "list"], capture_output=True, text=True, timeout=120, check=False).stdout  # ubs:ignore argv list, no shell
+    except subprocess.TimeoutExpired:
+        print(f"Skipping the Claude Code plugins the mods need: {names} (`claude plugin list` did not answer). Run this again.")
+        return
     for p in plugins:
         ident = f"{p['name']}@{p['marketplace']}"
         if ident in listed:
@@ -274,11 +321,14 @@ def install_claude_plugins(yes, no_claude):
         if not ask(f"Install the Claude Code plugin {ident} (pinned {tag})?", yes):
             print(f"Skipped {ident}.")
             continue
-        run("claude", "plugin", "install", p["name"], "--marketplace", market, "-y")
+        # The mods work without it, so a failure (say, a marketplace of that name from elsewhere) must not stop the restore.
+        cmd = ["claude", "plugin", "install", p["name"], "--marketplace", str(market), "-y"]
+        if subprocess.run(cmd, check=False).returncode:  # ubs:ignore argv list, no shell
+            print(f"{ident} was not installed (see above). Everything else is in place; run this again to retry.")
 
 
 def check_herdr_version():
-    """Herdr installs its latest release and updates itself, so it cannot be pinned: say when it differs."""
+    """Herdr updates itself, and one already installed is left alone: say when it differs from the saved one."""
     saved = next((line.split(":", 1)[1].strip() for line in (REPO / "DEPENDENCIES.md").read_text().splitlines()
                   if line.startswith("- Herdr:")), "")
     try:
@@ -302,16 +352,19 @@ def main():
     ensure_vendor()
     up = REPO / "vendor/over9k"
     # Over9k's installer says yes to its Claude Code setup when there is no terminal.
-    args.no_claude = args.no_claude or (not args.yes and not sys.stdin.isatty())
+    skip = "--no-claude was given" if args.no_claude else ""
+    if not skip and not args.yes and not sys.stdin.isatty():
+        skip = "there is no terminal to ask in; use --yes"
     with tempfile.TemporaryDirectory() as work:
         patched = build_patched(work)
         patched.update(build_third_party(work))  # also before anything is installed
         backup(args.home)
         (args.home / "mods").mkdir(parents=True, exist_ok=True)
-        install_over9k(up, args.home, args.yes, args.no_claude)
+        install_over9k(up, args.home, args.yes, bool(skip))
         print("Applying your patches, mods and settings...")
         apply_saved(args.home, patched)
-    install_claude_plugins(args.yes, args.no_claude)
+    install_claude_skills(args.home, skip)
+    install_claude_plugins(args.yes, skip)
     check_herdr_version()
     print("\nDone. Open or restart Herdr, then pick Settings > Layout > Over9k.")
 

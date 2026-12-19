@@ -4,6 +4,7 @@ Written by `save-my-herdr-setup.py`. Versions are the ones on the computer the s
 
 - Over9k: https://github.com/herunan/herdr-over9k at `2fde4a48f99b94b7ccbc8240c6504e96e4ed7997`
 - Herdr: herdr-app 0.1.21
+- herdr-core: hc 0.1.23
 - git: git version 2.56.1
 - jq: jq-1.8.2
 - python3: Python 3.15.2 (needs SQLite with FTS5 trigram)
@@ -19,6 +20,10 @@ Restore takes each from its tag in this repo, never from upstream (see third-par
 ## Claude Code plugins
 
 - `bc-plan-limits@bc-herdr-subagents` from the pinned bc-herdr-subagents
+
+## Claude Code skills
+
+- `guardian-evidence` (in claude-skills/)
 
 ## Installed mods
 

@@ -30,6 +30,12 @@ def load():
     return conf
 
 
+def download(url):
+    """Bytes of `url`, with curl: Herdr's release server answers Python's urllib with 403."""
+    cmd = ["curl", "-fsSL", "--proto", "=https", "--max-time", "120", url]
+    return subprocess.run(cmd, check=True, stdout=subprocess.PIPE).stdout  # ubs:ignore argv list, no shell
+
+
 def tag_of(source, commit):
     return f"pinned-{source}-{commit[:12]}"
 
