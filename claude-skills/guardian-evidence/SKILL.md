@@ -28,7 +28,7 @@ H=~/.config/herdr-app/mods/over9k/guardian/evidence.py
 python3 -I $H list --since 2d --sev notice                    # events in an interval, newest first
 python3 -I $H list --since 2026-12-17T19:00 --until 2026-12-17T20:00
 python3 -I $H list --tags "disk space change" --since 7d      # key phrases only
-python3 -I $H list --text "alcore"                            # description only (title, summary, details)
+python3 -I $H list --text "postgres"                          # description only (title, summary, details)
 python3 -I $H list --any "load average"                       # both
 python3 -I $H list --any "free space (fell|rose) [0-9]+" --regex   # regex, case-insensitive (--case-sensitive to change)
 python3 -I $H list --tags "dsk spce" --fuzzy                  # tolerates typos
@@ -45,9 +45,10 @@ python3 -I $H dump > /tmp/guardian-events.jsonl               # every event with
 
 Key phrases name the type of event in plain words, for example `disk space change`, `heavy disk writes`, `system overload`, `memory pressure`, `crash`, `service restart loop`, `local llm server`, `process swarm`, `network change`, `kernel log`, `disk error`, `EINTR`, `permission change`, `security block`, `package installed`, `extension changed`, `python venv`, `herdr mod`, `listening port`. Process lifecycle events carry `process lifecycle`, `claude session`, `claude restart`, `mass kill`, `killed`, `memory kill`, `unexplained exit`, `background agent`, `print run`, `cloud session`, `gateway`, `claude desktop`, `herdr app`, `terminal app`, `harness`, `container`, `docker`, `virtual machine`, `sandbox`, `disk image`, `ram disk`. `phrases` lists them all.
 
-Who killed a process: `list --tags "mass kill" --since 1d` gives events titled like "pkill[7287] sent SIGTERM to 26 processes, including Herdr"; their context has the victims, the sender's parents when known, and the agent Bash calls with kill, pkill or killall in the minute around it (subagent transcripts included). A Claude session's end is in "Claude session ended: <name> — <cause>"; "probably killed by" and "no recorded reason" are inferences, as the event says.
+Who killed a process: `list --tags "mass kill" --since 1d` gives events titled like "pkill[4242] sent SIGTERM to 26 processes, including Herdr"; their context has the victims, the sender's parents when known, and the agent Bash calls with kill, pkill or killall in the minute around it (subagent transcripts included). A Claude session's end is in "Claude session ended: <name> — <cause>"; "probably killed by" and "no recorded reason" are inferences, as the event says.
 
 The database `~/.local/state/herdr-guardian/guardian.db` has the tables `events(id, t, sev, kind, source, title, summary, detail, context, sample, evidence, collected, complete, tags, muted)`, `events_fts(tags, body)` (the search index), `snap` (the last inventory of each detector), `samples` (log samples, zlib), `procs(pid, start, kind, body)` (each followed process; `body` is JSON with its argv passed through the redactor, parents, session and gateway hosts, never environment values), `meta`. `t` is Unix time. `sql` opens it read-only.
+
 ## Investigating a pasted event
 
 The Guardian tab's copy button gives a Markdown description (title, time, severity, source, key phrases, summary, event number) and a link to the event's evidence folder. The folder name (time and event hash) identifies the event for good. Guardian keeps adding files to it for about 10 minutes after the event, so list it when you start rather than trusting an older list.
@@ -56,9 +57,10 @@ The Guardian tab's copy button gives a Markdown description (title, time, severi
 2. `show <id>`, then `read` the files that bear on the question, with a line range for the large logs (`INDEX.txt` gives each file's purpose; `read` prints the total line count).
 3. Look for the same kind of event before and after: `list --tags "<a key phrase from the description>" --since 7d`, or `list --text "<words from the title>"`.
 4. If `INDEX.txt` says "partial", the 10 minutes after the event had not passed: list the folder again later.
+
 ## Limits
 
 - Processes of other users and system services have no write counter without root, so a disk-space event lists only this user's writers.
-- The macOS unified log keeps kernel lines under about 3 hours here: for older events `log-stream.txt` is what remains.
+- The macOS unified log may keep kernel lines for only a few hours: for older events `log-stream.txt` is what remains.
 - Events from before evidence folders existed get theirs on the first `files` or copy click; their log windows may be gone.
-- `sql` redacts what it prints, not the query: a `WHERE` on a column stored raw (titles of events from before 2026-12-18) can still test for hidden text. Do not use it to probe for secrets.
+- `sql` redacts what it prints, not the query: a `WHERE` on a column stored raw (titles of events recorded before Guardian redacted them) can still test for hidden text. Do not use it to probe for secrets.
