@@ -2,7 +2,7 @@
 // terminals, one session or a whole project at a time. All the work is in keeper.py.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { theme, exec, appHome } from "herdr";
+import { theme, exec, appHome, window } from "herdr";
 
 async function keeper(...args) {
   const r = await exec("python3", ["-B", `${appHome()}/mods/keeper/keeper.py`, ...args]);
@@ -24,7 +24,8 @@ export default class Keeper extends View {
     this.data = null; this.busy = null; this.message = ""; this.armed = null;
     this.scroll = ScrollHandle.new();
     this.refresh(cx);
-    cx.timer.every(4000, (cx) => { if (!this.busy) this.refresh(cx); });
+    // A list costs a python and an `hc get` per agent terminal: every 15 s, and not while unseen.
+    cx.timer.every(15000, (cx) => { if (!this.busy && window()?.visible !== false) this.refresh(cx); });
   }
 
   refresh(cx) {

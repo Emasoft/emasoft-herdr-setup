@@ -25,6 +25,8 @@ DIR = os.environ.get("KEEPER_DIR") or os.path.join(HOME, ".config/herdr-app/data
 STORE = os.path.join(DIR, "records.json")
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 SHELLS = {"zsh", "bash", "fish", "sh", "-zsh", "-bash"}
+DAY = 86400
+STALE_AFTER = 14 * DAY  # a "running" record whose terminal is gone is dropped after this long
 # Launch flags carried over to the resumed agent: an allowlist. Prompts must not be sent twice, and
 # nothing that can loosen permissions is kept. For Claude that excludes --settings; for Codex, the
 # sandbox and approval flags and also -c and -p, which can set both.
@@ -128,7 +130,7 @@ def describe(t):
             "flags": parse_flags(agent, argv), "terminal": t["address"]}
 
 
-def running():
+def running(got=None):
     out = {}
     found = json.loads(hc("ls", "--json"))
     if isinstance(found, dict):
@@ -137,6 +139,8 @@ def running():
         if row.get("state") != "live" or "/" in row.get("address", "/"):
             continue
         t = terminal(row["address"])
+        if got is not None:
+            got[row["address"]] = t
         d = t and describe(t)
         if d:
             out[d["session"]] = d
@@ -167,6 +171,15 @@ def is_claude(pid):
     return agent_of(r.stdout.split()) == "claude" or "/claude/versions/" in r.stdout
 
 
+def last_seen(session):
+    """When the session's transcript was last written, or None: the age of a record saved before `seen`."""
+    if not UUID.fullmatch(session):
+        return None
+    files = glob.glob(os.path.join(HOME, ".claude/projects", "*", session + ".jsonl"))
+    files += glob.glob(os.path.join(HOME, ".codex/sessions", "*", "*", "*", "rollout-*-" + session + ".jsonl"))
+    return max((os.path.getmtime(file) for file in files if os.path.exists(file)), default=None)
+
+
 @contextmanager
 def records():
     os.umask(0o077)
@@ -187,13 +200,18 @@ def records():
 
 
 def listing():
-    now = running()
+    got = {}  # local live terminal -> what `hc get` said
+    now = running(got)
+    clock = int(time.time())
     with records() as data:
         for session, d in now.items():
-            data[session] = {**{k: d[k] for k in ("agent", "session", "name", "cwd", "flags", "terminal")}, "state": "running"}
+            # `seen` moves in day steps, so the store is still rewritten only when something changed.
+            seen = data.get(session, {}).get("seen", 0)
+            data[session] = {**{k: d[k] for k in ("agent", "session", "name", "cwd", "flags", "terminal")},
+                             "state": "running", "seen": seen if clock - seen < DAY else clock}
         elsewhere = live_claude_sessions()
         out = {"running": sorted(now.values(), key=lambda d: d["cwd"]), "hibernated": [], "resumable": []}
-        for session, rec in data.items():
+        for session, rec in list(data.items()):
             if session in now or session in elsewhere:
                 continue
             if rec.get("state") == "hibernated":
@@ -201,7 +219,19 @@ def listing():
                 continue
             # Recorded as running and no longer is. If its terminal is back at a shell, the terminal
             # was recovered without it (reboot, core restart); if the user quit it, they can Forget it.
-            t = terminal(rec.get("terminal") or "-")
+            address = rec.get("terminal") or "-"
+            if address in got:  # already asked above: no second `hc get`
+                t = got[address]
+            elif "/" in address:  # on another machine: `hc ls` here does not list it
+                t = terminal(address)
+            else:
+                # The terminal is gone, so the list cannot offer this one: after 14 days, drop it.
+                if rec.get("state") == "running":
+                    if "seen" not in rec:
+                        rec["seen"] = int(last_seen(session) or clock)
+                    if clock - rec["seen"] > STALE_AFTER:
+                        del data[session]
+                continue
             if t and os.path.basename((t.get("foreground") or {}).get("name") or "") in SHELLS:
                 out["resumable"].append(rec)
     return out
@@ -217,7 +247,7 @@ def hibernate(address, force=False):
     if d["status"] in ("working", "blocked", "busy", "waiting") and not force:
         raise RuntimeError(f"{address}: the agent is {d['status']}. Wait for it, or use force")
     with records() as data:
-        data[d["session"]] = {**{k: d[k] for k in ("agent", "session", "name", "cwd", "flags", "terminal")}, "state": "hibernated"}
+        data[d["session"]] = {**{k: d[k] for k in ("agent", "session", "name", "cwd", "flags", "terminal")}, "state": "hibernated", "seen": int(time.time())}
     pid = t["foreground"]["pid"]
     hc("keys", address, "esc")
     time.sleep(0.6)
@@ -255,6 +285,7 @@ def resume(session):
     with records() as data:
         if session in data:
             data[session]["state"] = "running"
+            data[session]["seen"] = int(time.time())  # just asked for: not one to prune yet
     return {"ok": True, "session": session, "in": where, "typed": line}
 
 

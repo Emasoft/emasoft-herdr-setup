@@ -1,0 +1,108 @@
+diff --git a/over9k/mods/over9k-chat/main.js b/over9k/mods/over9k-chat/main.js
+index 472bd00..843646e 100644
+--- a/over9k/mods/over9k-chat/main.js
++++ b/over9k/mods/over9k-chat/main.js
+@@ -184,7 +184,7 @@ export default class Chat extends View {
+     this.commands = null; // [{name, description, source}] from chat.py commands
+     this.slash = null;
+     this.slashAt = 0;
+-    this.box.on("change", (_e, cx) => { if (!this.histing) this.histAt = null; if (!this.mirroring) this.typedAt = Date.now(); this.typed(cx); this.keepDraft(cx); });
++    this.box.on("change", (_e, cx) => { if (!this.histing) this.histAt = null; if (!this.mirroring) { this.typedAt = Date.now(); this.quiet = 0; } this.typed(cx); this.keepDraft(cx); });
+     // Words arriving while the mic shows recording: Superwhisper stopped and pasted them.
+     this.box.on("change", (_e, cx) => { if (this.recording && !this.micAt && this.recording !== "key") { this.recording = false; cx.notify(); } });
+     // Files and pictures going with the next message: [{path, name, image}].
+@@ -265,7 +265,17 @@ export default class Chat extends View {
+     const mine = panes().find((p) => p.pane === this.me());
+     const away = mine && focused()?.tab !== mine.tab;
+     this.ticks = (this.ticks ?? 0) + 1;
+-    if (away && this.ticks % 6) return;
++    // Each read is a program or two (`hc read`, python). Working: every tick, 1 in 6 in a tab you
++    // aren't looking at. Idle: 15 s in such a tab; in the shown one, every 10 s once two reads found
++    // nothing new. A new status, coming back to the tab, typing or sending read at once.
++    if (!away && this.wasAway) this.quiet = 0;
++    this.wasAway = away;
++    const status = this.agent()?.status;
++    if (status === this.readStatus) {
++      const since = Date.now() - (this.readAt ?? 0);
++      if (status === "working") { if (away && this.ticks % 6) return; }
++      else if (away ? since < 14500 : this.quiet >= 2 && since < 8500) return;
++    }
+     this.refresh(cx);
+   }
+ 
+@@ -275,6 +285,10 @@ export default class Chat extends View {
+     cx.spawn(async (cx) => {
+       try {
+         const a = this.agent();
++        // What tick's gates measure from.
++        if (a?.status !== this.readStatus) this.quiet = 0;
++        this.readStatus = a?.status;
++        this.readAt = Date.now();
+         const h = harness(a);
+         // The screen, every time: the live line, a question, the mode as it is now
+         // (and the whole chat when chat.py can't read this harness).
+@@ -283,15 +297,17 @@ export default class Chat extends View {
+         this.screen = r0?.code === 0 ? readScreen(r0.stdout) : null;
+         const screenChanged = before !== JSON.stringify(this.screen ? { ...this.screen, lines: undefined } : null);
+         this.mirrorFromCli(cx);
+-        if (!a) { this.note = this.screen ? "" : "This session has ended"; cx.notify(); return; }
++        if (!a) { this.quiet = screenChanged ? 0 : (this.quiet ?? 0) + 1; this.note = this.screen ? "" : "This session has ended"; cx.notify(); return; }
+         try { this.info = JSON.parse(await readTextFile(`${home()}/.cache/over9k/agents/${this.terminal}.json`) ?? "null"); } catch { this.info = null; }
+         // The header's context and cache: a redraw when the sidebar's facts change,
+         // and each minute the cache's countdown moves (or it runs out).
+         const facts = JSON.stringify([this.info, this.info?.cacheUntil ? left(new Date(this.info.cacheUntil * 1000).toISOString()) : left(this.meta?.cache_until)]);
+         const factsChanged = facts !== this.facts;
+         this.facts = facts;
+-        // Superwhisper running (the mic shows, and follows its key, only then).
+-        if (this.whisper) {
++        // Superwhisper running (the mic shows, and follows its key, only then). Looked up at most
++        // every 10 s: it rarely starts or quits, and each look is one more program.
++        if (this.whisper && Date.now() - (this.upAt ?? 0) >= 10000) {
++          this.upAt = Date.now();
+           const up = (await exec("pgrep", ["-x", "superwhisper"]).catch(() => null))?.code === 0;
+           if (up !== this.whisperUp) { this.whisperUp = up; if (!up && this.recording) this.recording = false; cx.notify(); }
+         }
+@@ -308,7 +324,13 @@ export default class Chat extends View {
+         // Nothing new in the conversation: a redraw only if the screen changed (the
+         // live line, a question, the mode), or the agent's state did.
+         const st = `${this.agent()?.status}`;
+-        if (got?.same) { if (screenChanged || factsChanged || st !== this.lastStatus || this.unsupported) cx.notify(); this.lastStatus = st; return; }
++        if (got?.same) {
++          this.quiet = screenChanged ? 0 : (this.quiet ?? 0) + 1; // for tick's pace
++          if (screenChanged || factsChanged || st !== this.lastStatus || this.unsupported) cx.notify();
++          this.lastStatus = st;
++          return;
++        }
++        this.quiet = 0;
+         this.lastStatus = st;
+         if (got?.error === "unsupported") { this.unsupported = true; this.note = ""; cx.notify(); return; }
+         if (!Array.isArray(got?.messages)) { this.note = "Couldn't read this conversation"; cx.notify(); return; }
+@@ -346,6 +368,7 @@ export default class Chat extends View {
+   }
+ 
+   type(text, cx) {
++    this.quiet = 0; // something sent: back to full pace (see tick)
+     cx.spawn(async (cx) => {
+       // A draft at the CLI's prompt (typed there, mirrored here) goes first, so
+       // the message isn't held behind it or sent twice: Ctrl+U clears a line,
+@@ -612,6 +635,7 @@ export default class Chat extends View {
+       this.box.set_value("");
+       this.keepDraft(cx);
+       this.answer = null;
++      this.quiet = 0;
+       cx.spawn(async (cx) => {
+         // --force: hc won't type into a waiting question otherwise.
+         const r = await hc(["send", "--force", this.terminal, typed]).catch(() => null);
+@@ -646,10 +670,12 @@ export default class Chat extends View {
+   }
+ 
+   keys(list, cx) {
++    this.quiet = 0;
+     cx.spawn(async (cx) => { await hc(["keys", this.terminal, ...list]).catch(() => null); cx.timer.after(300, (cx) => this.refresh(cx)); });
+   }
+ 
+   stop(cx) {
++    this.quiet = 0;
+     cx.spawn(async (cx) => { await hc(["interrupt", this.terminal]).catch(() => null); this.refresh(cx); });
+   }
+ 

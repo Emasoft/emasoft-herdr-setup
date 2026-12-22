@@ -30,16 +30,16 @@ Restore takes each from its tag in this repo, never from upstream (see third-par
 | Mod | Source |
 |---|---|
 | `agents` | Herdr built-in |
-| `changes` | Herdr built-in |
+| `changes` | Herdr built-in, modified (in mods/) |
 | `confirm` | Herdr built-in |
-| `files` | Herdr built-in |
+| `files` | Herdr built-in, modified (in mods/) |
 | `help` | Herdr built-in |
 | `keeper` | custom (in mods/) |
 | `machine-add` | Herdr built-in |
 | `menu` | Herdr built-in |
 | `new-menu` | Herdr built-in |
 | `over9k` | Over9k + patch |
-| `over9k-chat` | Over9k |
+| `over9k-chat` | Over9k + patch |
 | `over9k-chat-media` | Over9k |
 | `over9k-close` | Over9k |
 | `over9k-extensions` | Over9k |
@@ -48,17 +48,17 @@ Restore takes each from its tag in this repo, never from upstream (see third-par
 | `over9k-menu` | Over9k |
 | `over9k-new-menu` | Over9k |
 | `over9k-options` | Over9k |
-| `over9k-pane` | Over9k |
+| `over9k-pane` | Over9k + patch |
 | `over9k-panel` | Over9k |
 | `over9k-preview` | Over9k |
 | `over9k-preview-screen` | Over9k |
-| `over9k-prompts` | Over9k |
+| `over9k-prompts` | Over9k + patch |
 | `over9k-rename` | Over9k |
 | `over9k-search` | Over9k |
 | `over9k-server-stop` | Over9k |
 | `over9k-switcher` | Over9k |
-| `over9k-tabs` | Over9k |
-| `over9k-todos` | Over9k |
+| `over9k-tabs` | Over9k + patch |
+| `over9k-todos` | Over9k + patch |
 | `over9k-usage` | Over9k + patch |
 | `over9k-viewtabs` | custom (in mods/) |
 | `pane` | Herdr built-in |

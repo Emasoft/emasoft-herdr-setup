@@ -1,0 +1,95 @@
+diff --git a/over9k/mods/over9k-todos/main.js b/over9k/mods/over9k-todos/main.js
+index 07e5b27..7a3ce92 100644
+--- a/over9k/mods/over9k-todos/main.js
++++ b/over9k/mods/over9k-todos/main.js
+@@ -39,7 +39,7 @@
+ import { View, div, svg, image } from "gpui-kit";
+ import { v_flex, h_flex, InputState, Input } from "gpui-base";
+ import { agentTask } from "./agent-name.js";
+-import { theme, appHome, readTextFile, writeTextFile, watchFolder, knownAgents, run, notify, hc, agents, setShared } from "herdr";
++import { theme, appHome, readTextFile, writeTextFile, watchFolder, knownAgents, run, notify, hc, agents, setShared, layout } from "herdr";
+ // Folders in one form on Windows (paths.js; over9k's, copied).
+ import { exec, home, spaces, focused, shared, panes, fix } from "./paths.js";
+ 
+@@ -422,6 +422,15 @@ function suggest(value, projects) {
+   return [];
+ }
+ 
++// Is this panel on screen: the shown one of the panel-body stack, in a panel that isn't hidden?
++// A layout without that stack counts as shown, so it never freezes.
++function onScreen() {
++  const find = (n, id) => n && (n.id === id ? n : (n.children ?? []).map((c) => find(c, id)).find(Boolean));
++  const root = layout(), body = find(root, "panel-body");
++  if (!find(body, "todos")) return true;
++  return body.active === "todos" && !find(root, "panel")?.hidden;
++}
++
+ export default class Todos extends View {
+   init(_props, cx) {
+     cx.spawn(async (cx) => { await loadFormat(); cx.notify(); });
+@@ -449,14 +458,20 @@ export default class Todos extends View {
+       await exec("mkdir", ["-p", DIR()]).catch(() => null);
+       await this.load(cx);
+       for (;;) {
+-        await watchFolder(DIR()).catch(() => cx.sleep(5000));
++        const paths = await watchFolder(DIR()).catch(() => cx.sleep(5000));
++        // An empty batch (the watch released or reclaimed) changed nothing.
++        // The pause keeps a watch that comes back empty at once from spinning.
++        if (Array.isArray(paths) && !paths.length) { await cx.sleep(1000); continue; }
+         await this.load(cx);
+       }
+     });
+-    cx.timer.every(1000, (cx) => this.findHere(cx));
+-    // A list on another computer can't be watched: read again every 5s.
+-    cx.timer.every(5000, (cx) => { if (HERE.machine) cx.spawn(async (cx) => this.loadThere(cx)); });
+-    cx.timer.every(15000, (cx) => { this.checkRule(cx); cx.notify(); }); // "today", overdue, TODO.md re-read, the rule
++    cx.timer.every(1000, (cx) => { this.findHere(cx); this.opened(cx); });
++    // A list on another computer can't be watched: read again every 5s, while the panel is on screen.
++    cx.timer.every(5000, (cx) => { if (HERE.machine && onScreen()) cx.spawn(async (cx) => this.loadThere(cx)); });
++    this.away = false;
++    this.dueSeen = this.dueState();
++    // "today", overdue, TODO.md re-read, the rule: only on screen, and a redraw only when one changed.
++    cx.timer.every(15000, (cx) => { if (onScreen()) this.freshen(cx); });
+     this.ruleOk = true; // agents have the to-do rule (CLAUDE.md); off: a hint offers to set it up
+     this.checkRule(cx);
+     this.startFor = null; // the to-do whose agent choices show
+@@ -469,6 +484,30 @@ export default class Todos extends View {
+     this.fileStale = {}; // folder -> its list changed since TODO.md was read
+   }
+ 
++  // What the clock changes: the date, and which open to-dos are past due.
++  dueState() {
++    return JSON.stringify([today(), Object.entries(this.lists).flatMap(([slug, l]) => l.items.filter((x) => !x.done && x.due && overdue(x.due)).map((x) => `${slug}:${x.due}:${x.text}`))]);
++  }
++
++  // checkRule and readFile redraw by themselves when what they read changed.
++  freshen(cx) {
++    this.checkRule(cx);
++    this.readFile(this.filter ? this.lists[this.filter]?.folder ?? this.here : this.here, cx);
++    const due = this.dueState();
++    if (due !== this.dueSeen) { this.dueSeen = due; cx.notify(); }
++  }
++
++  // The panel just opened: what the gates held back, at once.
++  opened(cx) {
++    const on = onScreen();
++    if (on && this.away) {
++      this.freshen(cx);
++      if (HERE.machine) cx.spawn(async (cx) => this.loadThere(cx));
++      cx.notify();
++    }
++    this.away = !on;
++  }
++
+   async load(cx) {
+     const r = await exec("ls", ["-1", DIR()]).catch(() => null);
+     const lists = {};
+@@ -841,7 +880,7 @@ export default class Todos extends View {
+     if (picks.length !== this.sel.size) { this.sel = new Map(picks.map((x) => [`${x.slug}:${x.i}`, x.text])); if (!picks.length) this.unpick(); }
+     const now = new Date();
+     const focusFolder = this.filter ? this.lists[this.filter]?.folder ?? this.here : this.here;
+-    if (focusFolder) this.readFile(focusFolder, cx);
++    if (focusFolder && onScreen()) this.readFile(focusFolder, cx); // a hidden panel can still be drawn: no read then
+     const fromFile = focusFolder ? this.suggested(focusFolder) : { items: [] };
+     this.sugs = this.typed && this.typed !== this.sugOff ? suggest(this.typed, this.projectChoices(t)) : [];
+     if (this.sugAt >= this.sugs.length) this.sugAt = 0;

@@ -75,3 +75,7 @@ Herdr itself and the mods built into it are not stored here: `config/herdr.json`
 ## License
 
 MIT for the patches and scripts. Over9k is MIT, by its authors (see `LICENSE.over9k`); bc-herdr-subagents is MIT, by Lesther Ruiz (its LICENSE is installed with the mod). Both are stored here as pinned tags of their own commits.
+
+## Herdr's own mods
+
+`mods/changes` and `mods/files` come with Herdr (Apache License 2.0, see `LICENSE.herdr`). Their `main.js` was modified here: they do no work while their panel is not on screen, and redraw only when something changed.

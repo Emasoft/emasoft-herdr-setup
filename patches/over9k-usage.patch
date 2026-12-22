@@ -1,9 +1,13 @@
 diff --git a/over9k/mods/over9k-usage/main.js b/over9k/mods/over9k-usage/main.js
-index d8990b5..a5832ec 100644
+index d8990b5..4e162ba 100644
 --- a/over9k/mods/over9k-usage/main.js
 +++ b/over9k/mods/over9k-usage/main.js
-@@ -34,6 +34,8 @@ import { v_flex, h_flex } from "gpui-base";
- import { theme, exec, home, appHome, run, shared, setShared, layout, notify, readTextFile, machines } from "herdr";
+@@ -31,9 +31,11 @@
+ 
+ import { View, div, svg } from "gpui-kit";
+ import { v_flex, h_flex } from "gpui-base";
+-import { theme, exec, home, appHome, run, shared, setShared, layout, notify, readTextFile, machines } from "herdr";
++import { theme, exec, home, appHome, run, shared, setShared, layout, notify, readTextFile, machines, window } from "herdr";
  
  const BLOCK = "usage";
 +// OpenRouter credits (the key is in a login shell's environment, not Herdr's): the JSON line of /credits.
@@ -11,25 +15,74 @@ index d8990b5..a5832ec 100644
  // Is this copy the Over9k layout's (its "usage" block above the footer)? Else it
  // is the mod on its own, docked at the bottom: one line across the window.
  function inLayout() {
-@@ -142,6 +144,17 @@ export default class Usage extends View {
+@@ -111,8 +113,8 @@ function spendIn(days, n) {
+ }
+ 
+ async function readJson(path) {
+-  const r = await exec("cat", [path]).catch(() => null);
+-  try { return r?.code === 0 ? JSON.parse(r.stdout) : null; } catch { return null; }
++  // Read in the app: `cat` was one more program per file on every load.
++  try { return JSON.parse(await readTextFile(path)); } catch { return null; }
+ }
+ 
+ export default class Usage extends View {
+@@ -128,20 +130,52 @@ export default class Usage extends View {
+     cx.spawn(async (cx) => {
+       for (;;) {
+         await this.load(cx);
+-        cx.notify();
+-        await cx.sleep(30000);
++        this.redraw(cx);
++        // A load starts about 6 programs, a login shell among them: every 30 s while it is looked at,
++        // every 5 minutes behind other apps or with the sidebar folded. Checked every 2 s, so it is
++        // fresh again at most 2 s after it is looked at again.
++        const at = Date.now();
++        do await cx.sleep(2000); while (Date.now() - at < (this.idle() ? 300000 : 30000));
+       }
+     });
+   }
+ 
++  // Nobody reading: Herdr behind other apps, or the sidebar folded (when the layout tells).
++  idle() {
++    try { return window()?.active === false || (inLayout() && narrow()); } catch { return false; }
++  }
++
++  // A redraw repaints the whole window: only when what the rows show (times as their words) changed.
++  redraw(cx) {
++    const now = JSON.stringify(this.services, (k, v) => (v == null ? v : k === "left" ? left(v) : k === "credit" ? money(v) : v));
++    if (now !== this.drawn) { this.drawn = now; cx.notify(); }
++  }
++
+   async load(cx) {
+     const dir = `${home()}/.cache/over9k/usage`;
+     const claude = await readJson(`${dir}/claude.json`);
+     const api = claude?.api || claude?.bedrock ? await apiRow(null) : null;
+     const plan = api ? null : (await exec("sh", ["-c", CLAUDE_PLAN]).catch(() => null))?.stdout.trim();
      const account = (await exec("sh", ["-c", ACCOUNT]).catch(() => null))?.stdout.trim() || null;
-     const codex = await exec("sh", ["-c", CODEX]).then((r) => JSON.parse(r.stdout || "null")).catch(() => null);
+-    const codex = await exec("sh", ["-c", CODEX]).then((r) => JSON.parse(r.stdout || "null")).catch(() => null);
++    // Codex at most every 5 minutes: it globs every session file and greps the newest one whole.
++    if (Date.now() - (this.codexAt ?? 0) >= 300000) {
++      this.codexAt = Date.now();
++      this.codex = await exec("sh", ["-c", CODEX]).then((r) => JSON.parse(r.stdout || "null")).catch(() => null);
++    }
++    const codex = this.codex;
      const agy = await readJson(`${dir}/antigravity.json`);
-+    // OpenRouter credits: their own call on every load (every 30 s), off the other rows (a login shell reads the key).
-+    if (Date.now() - (this.orAt ?? 0) > 25000) {
++    // OpenRouter credits: their own call, off the other rows (a login shell reads the key); at most
++    // every 5 minutes, as a login shell plus curl is the costliest thing here and credits move slowly.
++    if (Date.now() - (this.orAt ?? 0) >= 300000) {
 +      this.orAt = Date.now();
 +      cx.spawn(async (cx) => {
 +        const r = await exec("zsh", ["-lc", OPENROUTER]).catch(() => null);
 +        try {
 +          const d = JSON.parse(/\{.*\}/.exec(r?.stdout ?? "")?.[0] ?? "null")?.data;
-+          if (d) { this.credits = { total: d.total_credits ?? 0, used: d.total_usage ?? 0 }; this.build(); cx.notify(); }
++          if (d) { this.credits = { total: d.total_credits ?? 0, used: d.total_usage ?? 0 }; this.build(); this.redraw(cx); }
 +        } catch { /* keeps the last reading */ }
 +      });
 +    }
      this.mine = { claude, api, plan, account, codex, agy };
      this.build();
      this.loadMachines(cx);
-@@ -203,6 +216,8 @@ export default class Usage extends View {
+@@ -203,6 +237,8 @@ export default class Usage extends View {
          b("gemini-5h", "5h"), b("gemini-weekly", "7d"), b("3p-5h", "5h 3rd party"), b("3p-weekly", "7d 3rd party"),
        ].filter(Boolean) });
      }
@@ -38,7 +91,16 @@ index d8990b5..a5832ec 100644
      this.local = out;
      this.compose();
    }
-@@ -251,7 +266,7 @@ export default class Usage extends View {
+@@ -227,7 +263,7 @@ export default class Usage extends View {
+           this.remote[m] = { claude: claude && { ...claude, account: account?.trim() || null }, agy: json(g), plan: plan?.trim() || null, codex: json(codex) };
+         }
+         this.build();
+-        cx.notify();
++        this.redraw(cx);
+       });
+     }
+     this.compose();
+@@ -251,7 +287,7 @@ export default class Usage extends View {
    // The block's height: every row, plus the open ones' limits.
    fit() {
      if (!inLayout()) return;
@@ -47,7 +109,7 @@ index d8990b5..a5832ec 100644
      if (h !== this.height) { this.height = h; run("layout.resize", { id: BLOCK, px: h }); }
    }
  
-@@ -319,6 +334,7 @@ export default class Usage extends View {
+@@ -319,6 +355,7 @@ export default class Usage extends View {
      const missingClaude = this.claudeHere && !this.claudeOurs && !this.services.some((s) => s.key === "claude");
      return h_flex().size_full().px(12).gap(18).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(12)
        .children(this.services.map((s) => {
@@ -55,7 +117,7 @@ index d8990b5..a5832ec 100644
          const top = this.headline(s);
          const p = s.days && this.period(s), sum = s.days && spendIn(s.days, p.days);
          const all = s.days ? [SPEND_TIP, ...sum.models.map((x) => `${x.name}: ${money(x.cost)}`)].join("\n")
-@@ -345,6 +361,8 @@ export default class Usage extends View {
+@@ -345,6 +382,8 @@ export default class Usage extends View {
      const cost = (n) => (n >= 100 ? `$${Math.round(n)}` : n >= 10 ? `$${n.toFixed(1)}` : money(n));
      return v_flex().w_full().pt(4).border_t(1).border_color(t.border).bg(t.chrome)
        .children(this.services.map((s) => {
@@ -64,7 +126,7 @@ index d8990b5..a5832ec 100644
          const top = this.headline(s), p = s.days && this.period(s), sum = s.days && spendIn(s.days, p.days);
          const who = [s.name, s.plan, s.where].filter(Boolean).join(" \u00b7 ");
          const what = s.days ? `${money(sum.total)} in the last ${p.label}`
-@@ -376,6 +394,9 @@ export default class Usage extends View {
+@@ -376,6 +415,9 @@ export default class Usage extends View {
      const dim = (s) => div().text_size(11).text_color(t.dim).child(s);
      return v_flex().w_full().pt(3).px(10).border_t(1).border_color(t.border).bg(t.chrome).text_size(12.5)
        .children(this.services.map((s, i) => {

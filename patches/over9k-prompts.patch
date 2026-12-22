@@ -1,0 +1,57 @@
+diff --git a/over9k/mods/over9k-prompts/main.js b/over9k/mods/over9k-prompts/main.js
+index 774f126..7c1494d 100644
+--- a/over9k/mods/over9k-prompts/main.js
++++ b/over9k/mods/over9k-prompts/main.js
+@@ -14,9 +14,18 @@
+ 
+ import { View, div, svg } from "gpui-kit";
+ import { v_flex, h_flex, TextView } from "gpui-base";
+-import { theme, exec, home, appHome, focused, agents, panes, readTextFile, hc, shared } from "herdr";
++import { theme, exec, home, appHome, focused, agents, panes, readTextFile, hc, shared, layout } from "herdr";
+ import { agentTask } from "./agent-name.js";
+ 
++// Is the Timeline on screen: the shown one of the panel-body stack, in a panel that isn't hidden?
++// A layout without that stack counts as shown, so it never freezes.
++function shown() {
++  const find = (n, id) => n && (n.id === id ? n : (n.children ?? []).map((c) => find(c, id)).find(Boolean));
++  const root = layout(), body = find(root, "panel-body");
++  if (!find(body, "prompts")) return true;
++  return body.active === "prompts" && !find(root, "panel")?.hidden;
++}
++
+ // Python 3 runs as "python3", else "python" (as on Windows): found once.
+ let PY = null;
+ const python = (args) => (PY ??= exec("python3", ["-c", "1"]).then((r) => (r?.code === 0 ? "python3" : "python"), () => "python"))
+@@ -68,7 +77,19 @@ export default class Prompts extends View {
+     this.at = 0; // the keyboard's row (newest first)
+     this.note = "Open an agent to see its prompts";
+     this.follow(cx);
+-    cx.timer.every(2000, (cx) => { this.follow(cx); if (agents().find((x) => x.address === this.agent)?.status === "working") this.readLive(cx); else this.live = null; });
++    this.due = 3; // ticks left before the next read
++    this.working = false;
++    // Hidden: no python, no hc. Looked at every 500 ms (in memory only), so it reads at once when opened.
++    cx.timer.every(500, (cx) => {
++      if (!shown()) { this.due = 0; return; }
++      if (this.due-- > 0) return;
++      this.due = 3;
++      this.follow(cx);
++      const working = agents().find((x) => x.address === this.agent)?.status === "working";
++      // "working" on the newest row shows and goes away even while the counter doesn't move.
++      if (working !== this.working) { this.working = working; cx.notify(); }
++      if (working) this.readLive(cx); else this.live = null;
++    });
+   }
+ 
+   // The agent you're in (else the last one), its transcript, re-read when it grows.
+@@ -126,7 +147,10 @@ export default class Prompts extends View {
+       const r = await hc(["read", at, "--lines", "0"]).catch(() => null);
+       const lines = (r?.stdout ?? "").split("\n").filter((l) => /\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\s*·\s*↓\s*[\d.]+k?\s*tokens/.test(l));
+       const m = /\(\s*(?:(\d+)h\s*)?(?:(\d+)m\s*)?(\d+)s\s*·\s*↓\s*([\d.]+)(k?)\s*tokens/.exec(lines.pop() ?? "");
+-      this.live = at === this.agent && m ? { secs: (+(m[1] ?? 0)) * 3600 + (+(m[2] ?? 0)) * 60 + +m[3], tokens: Math.round(parseFloat(m[4]) * (m[5] ? 1000 : 1)) } : null;
++      const live = at === this.agent && m ? { secs: (+(m[1] ?? 0)) * 3600 + (+(m[2] ?? 0)) * 60 + +m[3], tokens: Math.round(parseFloat(m[4]) * (m[5] ? 1000 : 1)) } : null;
++      // Read every 2 s: a redraw repaints the whole window, so only when the counter moved.
++      if (JSON.stringify(live) === JSON.stringify(this.live ?? null)) return;
++      this.live = live;
+       cx.notify();
+     });
+   }
