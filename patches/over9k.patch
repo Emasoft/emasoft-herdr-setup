@@ -1399,10 +1399,10 @@ index 0000000..beec408
 +}
 diff --git a/over9k/mods/over9k/guardian/README.md b/over9k/mods/over9k/guardian/README.md
 new file mode 100644
-index 0000000..4a3ffda
+index 0000000..6ce3232
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/README.md
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,185 @@
 +# Guardian
 +
 +The sidebar's third top tab (Sessions, Prompts, Guardian), macOS only. It keeps a searchable record of anomalies
@@ -1574,12 +1574,26 @@ index 0000000..4a3ffda
 +  pid are known, and its parents only if it lived through one of the 2-minute ps.
 +- Cloud sessions run on Anthropic's servers: their end, and sessions started from a browser or phone, are not
 +  visible. Docker events need a running daemon. The wording of a macOS memory-kill line is not confirmed.
++
++## Which process, and who started it
++
++`ledger.py` lists all processes every second and reads each new one: command line, folder, start time, parent. It keeps
++those that ended for 15 minutes (30 at most, while the system log up to then could not be read), and what it knows across a restart (`processes.json`, secrets masked). So every event about a process stores it in full, also after its end: `process` in the event's
++detail holds the command, the program file, the folder, the times and all its parents up to launchd, and the summary says
++the same in one line. Events about many processes (copies of a program, load, memory) list them and say which Claude
++session or program started them; a closed port still says whose it was; a crash report adds the call stack of the thread
++that crashed.
++
++Limits: a process that lives less than a second can be missed, and on a busy Mac that is most of them (190 a second started on
++one, about 30 were seen). Seeing every one takes Apple's Endpoint Security, which needs
++root and an entitlement from Apple. macOS shows the folder only of your own processes. Events stored before 2026-12-22 keep
++the placeholders they were stored with.
 diff --git a/over9k/mods/over9k/guardian/anomalies.py b/over9k/mods/over9k/guardian/anomalies.py
 new file mode 100644
-index 0000000..6cd52ea
+index 0000000..d0f36ee
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/anomalies.py
-@@ -0,0 +1,544 @@
+@@ -0,0 +1,609 @@
 +"""Guardian behaviour monitors: anomalies seen in how the machine runs, not in what is installed.
 +
 +Fed by the engine from data it already has (one `ps` a minute) or from cheap kernel calls (sysctl,
@@ -1727,8 +1741,13 @@ index 0000000..6cd52ea
 +
 +    def origin(self, pid, cmd, **more):
 +        """One process of the last ps as an origin: its name and parents, and the Claude session it runs under."""
-+        return {"process": {"pid": pid, "name": O.prog(cmd), "parents": O.parents_of(parent_chain(self.procs, pid))},
++        return {"process": {"pid": pid, "name": O.prog(cmd), "parents": O.parents_of(self.chain(pid))},
 +                "claude": self.e.life.session_above(pid), **more}
++
++    def chain(self, pid, at=None):
++        """`pid command [in folder]` lines from a process up to launchd, those that have ended since included."""
++        rec = self.e.ledger.find(pid, at)
++        return [self.e.ledger.line(r) for r in self.e.ledger.chain(rec)] if rec else parent_chain(self.procs, pid)
 +
 +    def once(self, key, every, sev, kind, source, title, summary="", detail=None, context=None, origin=None):
 +        if time.time() - self.last.get(key, 0) < every:
@@ -1740,24 +1759,32 @@ index 0000000..6cd52ea
 +
 +    def on_ps(self, rows, top):
 +        ctx = {"top processes": top}
-+        prog = collections.Counter()
++        prog, copies, over = collections.Counter(), collections.defaultdict(list), []
++        led = self.e.ledger
 +        llm = collections.defaultdict(list)
-+        stuck = zombies = 0
++        stuck = 0
 +        for pid, ppid, cpu, rss, state, cmd in rows:
++            stuck += state.startswith("U")
++            rec = led.find(pid)
++            if state.startswith("Z"):  # it runs no more: not a copy of anything, and ps has no name for it
++                over.append(rec)
++                continue
 +            exe = cmd.split(" ")[0]
++            if rec and rec["exe"] and " " in rec["exe"] and cmd.startswith(rec["exe"]):
++                exe = rec["exe"]  # a path with a space in it
 +            prog[exe] += 1
++            copies[exe].append(pid)
 +            m = LLM.search(cmd)
 +            if m:
 +                llm[m.group(1).lower()].append(f"{pid} {cmd[:200]}")
-+            stuck += state.startswith("U")
-+            zombies += state.startswith("Z")
 +        for exe, n in prog.items():
 +            hist = self.counts[exe]
 +            base = min(hist) if len(hist) >= 5 else None
 +            hist.append(n)
 +            if base is not None and n >= 10 and n >= 3 * max(base, 1):
 +                self.once(f"swarm:{exe}", 3600, "warn", "anomaly", "processes", f"{n} copies of {os.path.basename(exe)} running (was {base})",
-+                          exe, {"program": exe, "count": n, "minimum before": base}, ctx, {"process": {"name": os.path.basename(exe)}})
++                          self.starters(copies[exe]) or exe, {"program": exe, "count": n, "minimum before": base, **self.listed(copies[exe])}, ctx,
++                          {**O.shared([self.whence(p) for p in copies[exe]]), "process": {"name": os.path.basename(exe), "parents": self.common(copies[exe])}})
 +        for kind, lines in llm.items():
 +            if len(lines) > 1:
 +                self.once(f"llm:{kind}", 3600, "warn", "anomaly", "inference servers", f"{len(lines)} {kind} processes running",
@@ -1766,12 +1793,64 @@ index 0000000..6cd52ea
 +        if self.ustate == 2:
 +            self.once("stuck", 1800, "warn", "anomaly", "processes", f"{stuck} processes stuck waiting on the disk",
 +                      "Processes in uninterruptible wait ('U'): a disk or network volume not answering.", None, ctx)
-+        if zombies > 30:
-+            self.once("zombies", 3600, "notice", "anomaly", "processes", f"{zombies} zombie processes", "A parent is not reaping its children.", None, ctx)
++        if len(over) > 30:
++            by = collections.Counter(led.line(r["up"]) if r and r["up"] else "a parent that has ended too" for r in over)
++            who, most = by.most_common(1)[0]
++            top = max((r for r in over if r and r["up"]), key=lambda r: led.line(r["up"]) == who, default=None)
++            self.once("zombies", 3600, "notice", "anomaly", "processes", f"{len(over)} ended processes not collected by their parents (zombies)",
++                      f"{most} of them by {who[:300]}", {"not collected by": dict(by.most_common(20)),
++                      "processes": [f"{led.line(r)}" for r in over if r][:40]}, ctx, self.whence(top["up"]["pid"]) if top else None)
 +        maxp = sysctl_int("kern.maxprocperuid")
 +        if maxp and len(rows) > 0.8 * maxp:
 +            self.once("maxproc", 3600, "warn", "anomaly", "resources", f"{len(rows)} processes, near the limit of {maxp}", "", None, ctx, {"resource": "processes"})
 +        self.disk_writes(rows, ctx)
++
++    # ---- many processes in one event
++
++    def whence(self, pid):
++        """Where one process comes from: its name, parents and folder, and the Claude session it runs under."""
++        rec = self.e.ledger.find(pid)
++        return {**self.e.ledger.origin(rec), "claude": self.e.life.session_above(pid, rec)} if rec else {}
++
++    def common(self, pids):
++        """The parents that all of these have, nearest first."""
++        chains = [[r["pid"] for r in self.e.ledger.chain(self.e.ledger.find(p))[1:]] for p in pids]
++        return [self.e.ledger.find(p)["name"] for p in (chains[0] if chains else []) if all(p in c for c in chains) and self.e.ledger.find(p)]
++
++    def starter(self, pid):
++        """Who started a process, in words: the Claude session it runs under, else the program at the top of its parents."""
++        led, rec = self.e.ledger, self.e.ledger.find(pid)
++        if not rec:
++            return None
++        s, home = self.e.life.session_above(pid), led.where(rec)
++        if s.get("pid"):
++            return f"Claude session {s.get('name') or s['pid']} in {s.get('cwd') or home}"
++        up = [r for r in led.chain(rec) if r["pid"] != 1]
++        return (up[-1]["name"] if up else rec["name"]) + (f" in {home}" if home else "")
++
++    def starters(self, pids, weight=None):
++        """The starters of these processes with how many each has (or how much of `weight`), the largest first."""
++        n = collections.Counter()
++        for p in pids:
++            n[self.starter(p)] += weight[p] if weight else 1
++        n.pop(None, None)
++        return ", ".join(f"{who}: {v:.0f}{'%' if weight else ''}" for who, v in n.most_common(4))[:480]
++
++    def listed(self, pids, most=20):
++        led = self.e.ledger
++        recs = [r for r in map(led.find, pids[:most]) if r]
++        return {"processes": [led.full(r) for r in recs]} if recs else {}
++
++    def busiest(self, by):
++        """The 10 processes that use the most CPU (by 2) or memory (by 3) in the last ps, each in full, and who started them."""
++        rows = sorted(getattr(self.e, "rows", []), key=lambda r: -r[by])[:200]
++        if not rows:
++            return "", {}
++        mb = by == 3
++        use = {r[0]: r[by] / 1024 if mb else r[by] for r in rows}
++        text = self.starters(list(use), use)
++        return text.replace("%", " MB") if mb else text, {
++            "largest processes": [{"MB" if mb else "CPU %": round(use[p]), **self.e.ledger.full(r)} for p in list(use)[:10] for r in [self.e.ledger.find(p)] if r]}
 +
 +    def disk_writes(self, rows, ctx):
 +        t = time.time()
@@ -1793,7 +1872,7 @@ index 0000000..6cd52ea
 +            t0, w0 = q[0]
 +            hour = (w - w0) * 3600 / max(60, t - t0)
 +            if rate > 30 * 2**20 or (t - t0 > 1800 and hour > 20 * 2**30):
-+                name = os.path.basename(cmd.split(" ")[0])
++                name = (self.e.ledger.find(pid) or {}).get("name") or os.path.basename(cmd.split(" ")[0])
 +                if time.time() - self.last.get(f"writes:{name}", 0) > 3600:
 +                    self.last[f"writes:{name}"] = time.time()
 +                    eid = self.e.event("warn", "anomaly", "disk writes", f"{name} (pid {pid}) writes {rate / 2**20:.0f} MB/s ({hour / 2**30:.0f} GB/h)",
@@ -1927,12 +2006,12 @@ index 0000000..6cd52ea
 +        for pid, q in self.writes.items():
 +            n = written_since(q, since)
 +            if n >= 50 * 2**20:
-+                rows.append((n, pid, f"{n / 2**20:,.0f} MB written, pid {pid}", parent_chain(self.procs, pid),
++                rows.append((n, pid, f"{n / 2**20:,.0f} MB written, pid {pid}", self.chain(pid),
 +                             os.path.basename(self.procs.get(pid, (0, "?"))[1].split(" ")[0])))
 +        for gt, pid, ppid, cmd, n in self.gone:
 +            if gt >= since and n >= 50 * 2**20:
 +                rows.append((n, None, f"{n / 2**20:,.0f} MB written, pid {pid} (exited)",
-+                             [f"{pid} {cmd[:300]} (exited)"] + parent_chain(self.procs, ppid), os.path.basename(cmd.split(" ")[0])))
++                             self.chain(pid, gt) if self.e.ledger.find(pid, gt) else [f"{pid} {cmd[:300]} (exited)"] + parent_chain(self.procs, ppid), os.path.basename(cmd.split(" ")[0])))
 +        rows.sort(key=lambda r: -r[0])
 +        return ({head: chain for _n, _pid, head, chain, _name in rows[:20]} or "none of this user's processes",
 +                rows[0][4] if rows else None, rows[0][1] if rows else None)
@@ -3049,7 +3128,7 @@ index 0000000..d82be4a
 +    return sorted(out, key=lambda e: (e["t"], e["id"]), reverse=True)
 diff --git a/over9k/mods/over9k/guardian/event_origin.py b/over9k/mods/over9k/guardian/event_origin.py
 new file mode 100644
-index 0000000..0f7238d
+index 0000000..d77b977
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/event_origin.py
 @@ -0,0 +1,110 @@
@@ -3124,7 +3203,7 @@ index 0000000..0f7238d
 +        if k in ("process", "claude"):
 +            return {n: w for n, w in ((n, val(n, w)) for n, w in v.items()) if w} if isinstance(v, dict) else None
 +        if k == "parents":
-+            return [x[:300] for x in v[:8] if isinstance(x, str) and x] if isinstance(v, (list, tuple)) else None
++            return [x[:300] for x in v[:20] if isinstance(x, str) and x] if isinstance(v, (list, tuple)) else None
 +        if k == "pid":
 +            return v if isinstance(v, int) and not isinstance(v, bool) else None
 +        return v[:300] if isinstance(v, str) else None
@@ -3741,10 +3820,10 @@ index 0000000..9ebea1a
 +}
 diff --git a/over9k/mods/over9k/guardian/guardian.py b/over9k/mods/over9k/guardian/guardian.py
 new file mode 100644
-index 0000000..1d59b97
+index 0000000..324062a
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/guardian.py
-@@ -0,0 +1,1460 @@
+@@ -0,0 +1,1650 @@
 +#!/usr/bin/env python3
 +"""Guardian engine (macOS): one small process that keeps a searchable record of anomalies on this Mac and of
 +anything installed or configured, with the evidence. It alerts nobody: the tab shows the record when it is opened,
@@ -3800,6 +3879,7 @@ index 0000000..1d59b97
 +import lifecycle as L  # noqa: E402
 +import event_origin as O  # noqa: E402
 +import event_rows as V  # noqa: E402
++import ledger as P  # noqa: E402
 +
 +HOME = D.HOME
 +STATE = os.environ.get("GUARDIAN_STATE") or os.path.join(HOME, ".local/state/herdr-guardian")  # override: tests
@@ -3809,6 +3889,7 @@ index 0000000..1d59b97
 +REQ = os.path.join(STATE, "requests")
 +PROJECTS = os.path.join(STATE, "projects.json")  # written by the Herdr tab: its spaces' folders
 +LOCK = os.path.join(STATE, "daemon.lock")
++LEDGER = os.path.join(STATE, "processes.json")  # what ledger.py knew when the engine last stopped, commands masked
 +EVIDENCE = os.path.join(STATE, "evidence")  # one folder per event, kept for good
 +SETTLE = 660  # an event's evidence is complete once the 10 minutes after it are in the logs
 +LIGHT, SWEEP, SLOW = A.PS_EVERY, 600, 1800  # seconds between looks (see the top of this file)
@@ -3908,6 +3989,10 @@ index 0000000..1d59b97
 +
 +class Engine:
 +    def __init__(self):
++        self.ledger = P.Ledger(D.redact)  # every process, also those that have ended. First: what starts meanwhile is seen
++        self.ledger.scan()
++        self.ledger.load(LEDGER)
++        self.ledger.start()
 +        self.con = db()
 +        SR.backfill(self.con)  # key phrases and index entries for events stored before they existed
 +        V.backfill(self.con)  # and origins
@@ -4006,13 +4091,30 @@ index 0000000..1d59b97
 +    def event(self, sev, kind, source, title, summary="", detail=None, context=None, origin=None, at=None):
 +        """Store one event. `origin`: what the caller knows about where it comes from (event_origin.ORIGIN_KEYS). Source and
 +        detail add the rest here, before redaction: it masks the session id in the stored detail. `at`: when it happened,
-+        for something read back later from a log (its evidence is looked for around that time)."""
++        for something read back later from a log (its evidence is looked for around that time).
++        An event about one process (its pid in the origin or the detail) always stores that process in full: command, folder,
++        times and all its parents (ledger.py), and says so in its summary."""
++        rec, plain = None, summary
++        who = (origin or {}).get("process")
++        pid = (who.get("pid") if isinstance(who, dict) else None) or (detail.get("pid") if isinstance(detail, dict) else None)
++        # One the caller has looked up itself stays: it knew the time (a crash, a port that closed), and by now another
++        # process can have the same number and even the same name.
++        if isinstance(pid, int) and (detail is None or (isinstance(detail, dict) and "process" not in detail)):
++            rec = self.ledger.find(pid, at)
++            name = who.get("name") if isinstance(who, dict) else None
++            if rec and isinstance(name, str) and name and not self.ledger.called(rec, name):
++                rec = None
++        if rec:
++            detail = {**(detail or {}), "process": self.ledger.full(rec)}
++            origin = O.merge_origin({**self.ledger.origin(rec), "claude": self.life.session_above(pid, rec)}, origin)
++            brief = self.ledger.brief(rec)
++            summary = brief if not summary or brief.startswith(summary) else f"{summary} · {brief}"
 +        title, summary = D.redact(title)[:500], D.redact(summary)[:500]
 +        det = D.redact(json.dumps(detail, indent=1, default=str))[:200000] if detail else ""
 +        org = json.dumps(O.map_text(O.merge_origin(O.origin_of(source, detail), origin), D.redact))
 +        tags = SR.keyphrases(kind, source, title, summary)
 +        t = at or now()
-+        muted = self.is_muted(source, title, summary, t)
++        muted = self.is_muted(source, title, D.redact(plain)[:500], t)
 +        cur = self.con.execute(
 +            "INSERT INTO events(t, sev, kind, source, title, summary, detail, context, tags, muted, origin) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
 +            (t, sev, kind, source, title, summary, det, pack(context) if context else None, tags, int(muted), org))
@@ -4031,8 +4133,9 @@ index 0000000..1d59b97
 +    def snapshot(self, det):
 +        return {k: (fp, body) for k, fp, body in self.con.execute("SELECT key, fp, body FROM snap WHERE det=?", (det,))}
 +
-+    def diff(self, det, label, kind, sev, new, origin=lambda key: {}):
-+        """Turn what changed in an inventory into events. `origin` gives what is known about where one key comes from."""
++    def diff(self, det, label, kind, sev, new, origin=lambda key: {}, more=lambda key: {}):
++        """Turn what changed in an inventory into events. `origin` gives what is known about where one key comes from,
++        `more` what else its event's detail should hold."""
 +        if new is None:
 +            return
 +        old = self.snapshot(det)
@@ -4057,7 +4160,8 @@ index 0000000..1d59b97
 +        items = [("added", k) for k in added] + [("removed", k) for k in removed] + [("changed", k) for k in changed]
 +        if len(items) > 15:
 +            self.event(sev, kind, label, f"{len(items)} {label} changes", ", ".join(f"{a} {k}" for a, k in items[:8]) + "…",
-+                       {"added": {k: new[k][0] for k in added}, "removed": removed, "changed": {k: [old[k][0], new[k][0]] for k in changed}},
++                       {"added": {k: new[k][0] for k in added}, "removed": removed, "changed": {k: [old[k][0], new[k][0]] for k in changed},
++                        **{f"{a} {k}": m for a, k in items[:40] for m in [more(k)] if m}},
 +                       origin=O.shared([origin(k) for _a, k in items]))
 +            return
 +        for what, k in items:
@@ -4077,6 +4181,9 @@ index 0000000..1d59b97
 +                summ = " ".join(l[:80] for l in d.splitlines()[2:6] if l[:1] in "+-")
 +            elif what == "added" and new[k][1]:
 +                detail["content"] = new[k][1][:8000]
++            extra = more(k)
++            summ = summ or extra.pop("summary", "")
++            detail.update(extra)
 +            self.event(sev, kind, label, title, summ, detail, origin=origin(k))
 +
 +    def scan(self, groups):
@@ -4095,9 +4202,28 @@ index 0000000..1d59b97
 +            venvs.update(D.project_venvs(self.g, p))
 +        self.mon.git_locks(self.projects)
 +        if self.projects:
++            self.new_projects({"proj.ext": ext, "proj.deps": deps, "proj.venv": venvs})
 +            self.diff("proj.ext", "project extension or setting", "extension", "notice", ext, self.project_of)
 +            self.diff("proj.deps", "project dependency file", "package", "info", deps, self.project_of)
 +            self.diff("proj.venv", "uv virtual environment", "package", "info", venvs, self.project_of)
++
++    def new_projects(self, found):
++        """What a project already had when Guardian began to watch it is not news, nor is what goes from view with a project
++        that is watched no more (a Herdr space opened on a "Code" folder brought 213 "added" in one minute, 2026-12-23)."""
++        row = self.con.execute("SELECT v FROM meta WHERE k='projects_watched'").fetchone()
++        before, here = set(json.loads(row[0])) if row else set(self.projects), set(self.projects)
++        name = os.path.basename
++        came = {name(p) for p in here - before} - {name(p) for p in here & before}  # two with one name: the known one's changes count
++        # One whose folder is gone was deleted, or its disk was: that is news, diff() tells it.
++        left = {name(p) for p in before - here if os.path.isdir(p)} - {name(p) for p in here}
++        if before != here or not row:
++            with self.con:
++                for det, items in found.items():
++                    old = self.snapshot(det)
++                    self.con.executemany("INSERT OR REPLACE INTO snap(det, key, fp, body) VALUES(?,?,?,?)",
++                                         [(det, k, v[0], v[1]) for k, v in items.items() if k not in old and k.split(": ")[0] in came])
++                    self.con.executemany("DELETE FROM snap WHERE det=? AND key=?", [(det, k) for k in old if k not in items and k.split(": ")[0] in left])
++                self.con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('projects_watched', ?)", (json.dumps(sorted(here)),))
 +
 +    def project_of(self, key):
 +        """The project of an inventory key ("<folder name>: ..."), known only when a single project has that folder name."""
@@ -4335,7 +4461,7 @@ index 0000000..1d59b97
 +                    self.mon.on_netstat(text)
 +                elif j["kind"] == "logs":
 +                    if rc == 0 and not timed_out:
-+                        self.log_ok = j["t0"]
++                        self.log_ok = self.ledger.read_to = j["t0"]
 +                    else:  # the next look reads on from the same mark; until one succeeds, "last full look" stays old
 +                        print(f"{stamp()} the system log was not read: " + ("timed out" if timed_out else f"exit {rc}: {text[-200:]}"), file=sys.stderr)
 +                    if rc == 0 or timed_out:
@@ -4356,23 +4482,29 @@ index 0000000..1d59b97
 +
 +    # ---- anomalies
 +
-+    def episode(self, key, bad, sev, title, summary="", detail=None, ok_title=None):
-+        """One event when a condition starts, one when it ends, nothing in between."""
++    def episode(self, key, bad, sev, title, summary="", detail=None, ok_title=None, by=None):
++        """One event when a condition starts, one when it ends, nothing in between. `by`: name who uses the most CPU (2) or
++        memory (3), see Monitors.busiest."""
 +        was = self.anom.get(key)
 +        if bad and not was:
 +            self.anom[key] = now()
++            if by:
++                who, largest = self.mon.busiest(by)
++                summary, detail = " ".join(x for x in (summary, who and f"Most used by {who}.") if x), {**(detail or {}), **largest}
 +            self.event(sev, "anomaly", key, title, summary, detail, {"top processes": self.top_ps})
 +        elif not bad and was:
 +            del self.anom[key]
 +            self.event("info", "anomaly", key, ok_title or f"{key}: back to normal", f"after {int((now() - was) / 60)} min")
 +
-+    top_ps = ""
++    top_ps, rows = "", []
 +
 +    def anomalies(self):
++        if not self.rows:
++            return  # just started: on_ps comes back here once there is a process list, so that an event can say who
 +        load = os.getloadavg()[0]
 +        hi = self.anom.get("load")
 +        self.episode("load", load > NCPU * (2 if hi else 3), "warn", f"Load average {load:.0f} on {NCPU} cores",
-+                     "The machine is overloaded: tools slow down and hooks can time out.", {"loadavg": os.getloadavg()}, "Load back to normal")
++                     "The machine is overloaded: tools slow down and hooks can time out.", {"loadavg": os.getloadavg()}, "Load back to normal", by=2)
 +        for d in {"/", *["/".join(os.path.realpath(p).split("/")[:3]) for p in self.projects if os.path.realpath(p).startswith("/Volumes/")]}:
 +            try:
 +                s = os.statvfs(d)
@@ -4384,7 +4516,7 @@ index 0000000..1d59b97
 +        level = sysctl_int("kern.memorystatus_vm_pressure_level")
 +        if level is not None:
 +            self.episode("memory", level >= 2, "error" if level >= 4 else "warn", f"Memory pressure {'critical' if level >= 4 else 'high'}",
-+                         "", {"level": level}, "Memory pressure back to normal")
++                         "", {"level": level}, "Memory pressure back to normal", by=3)
 +
 +    def on_ps(self, text):
 +        full = []
@@ -4395,11 +4527,17 @@ index 0000000..1d59b97
 +                    full.append((int(parts[0]), int(parts[1]), float(parts[2]), int(parts[3]), parts[4], parts[5]))
 +                except ValueError:
 +                    pass
-+        full.sort(key=lambda r: -r[2])
++        first = not self.rows
++        self.ledger.feed(full)
++        # ps has no command for one that has ended: the one written down while it ran
++        known = {p: self.ledger.text(self.ledger.find(p)) for p, *_, s, _n in full if s.startswith("Z") and self.ledger.find(p)}
++        full = self.rows = sorted(((*r[:5], known.get(r[0], r[5])) for r in full), key=lambda r: -r[2])
 +        self.top_ps = "\n".join(f"{p:>7} {c:5.1f}% {r // 1024:>7} MB  {n[:160]}" for p, _pp, c, r, _s, n in full[:25])
++        if first and full:
++            self.anomalies()
 +        self.mon.on_ps(full, self.top_ps)
 +        self.life.on_ps(full)
-+        rows = [(p, c, r, n.split(" ")[0]) for p, _pp, c, r, _s, n in full]
++        rows = [(p, c, r, (self.ledger.find(p) or {}).get("name") or n.split(" ")[0]) for p, _pp, c, r, _s, n in full]
 +        seen = set()
 +        for pid, cpu, rss, name in rows:
 +            seen.add(pid)
@@ -4420,20 +4558,39 @@ index 0000000..1d59b97
 +            del self.ps_hist[pid]
 +
 +    def on_lsof(self, text):
-+        cur, ports = None, {}
++        cur, ports, pid, pid_of = None, {}, None, {}
 +        for line in text.splitlines():
-+            if line.startswith("c"):
++            if line.startswith("p"):
++                pid = int(line[1:]) if line[1:].isdigit() else None
++            elif line.startswith("c"):
 +                cur = line[1:]
 +            elif line.startswith("n") and cur:
 +                port = line.rsplit(":", 1)[-1]
 +                ports[f"{cur} on port {port}"] = ("", None)
++                pid_of[f"{cur} on port {port}"] = pid
 +        if ports:
 +            def program(key):
 +                """The program of a "<program> on port <n>" key. Not when it may be half a name (macOS cuts at 16 characters)
 +                or is not written as it is (lsof prints a space as \\x20)."""
++                if key in owners:
++                    return owners[key]["origin"]
 +                name = key.rsplit(" on port ", 1)[0]
 +                return {"process": {"name": name}} if len(name) < 15 and "\\" not in name else {}
-+            self.diff("sys.ports", "listening port", "anomaly", "notice", ports, program)
++            # Whose each port is, kept with the inventory: when it closes, its process has usually ended.
++            row = self.con.execute("SELECT v FROM meta WHERE k='port_owners'").fetchone()
++            before = json.loads(row[0]) if row else {}
++            owners = dict(before)
++            for key, p in pid_of.items():
++                rec = self.ledger.find(p) if p else None
++                if rec and (owners.get(key) or {}).get("pid") != p:
++                    owners[key] = {"pid": p, "origin": O.map_text(O.clean_origin({**self.ledger.origin(rec), "claude": self.life.session_above(p, rec)}), D.redact),
++                                   "process": O.map_text(self.ledger.full(rec), D.redact), "summary": D.redact(self.ledger.brief(rec))}
++            self.diff("sys.ports", "listening port", "anomaly", "notice", ports, program,
++                      lambda key: {k: owners[key][k] for k in ("process", "summary") if k in owners[key]} if key in owners else {})
++            owners = {k: v for k, v in owners.items() if k in ports}
++            if owners != before:
++                self.con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('port_owners', ?)", (json.dumps(owners),))
++                self.con.commit()
 +
 +    # ---- the unified log, read back once per look
 +
@@ -4548,16 +4705,45 @@ index 0000000..1d59b97
 +            title = f"macOS privacy permission changed ({changed} record(s))" if changed else "macOS showed a privacy prompt"
 +            self.event("warn", "permission", "privacy (TCC)", title, lines[0][:300], {"lines": lines[:100]}, at=tcc[0][0])
 +
++    CRASH_DIRS = ("/Library/Logs/DiagnosticReports", f"{HOME}/Library/Logs/DiagnosticReports")
++
++    def watch_crashes(self):
++        """A new report is read a few seconds after macOS writes it, not at the next full look."""
++        self.crash_fds, self.crash_due = set(), False
++        for d in self.CRASH_DIRS:
++            try:
++                fd = os.open(d, os.O_RDONLY | getattr(os, "O_EVTONLY", 0x8000))
++            except OSError:
++                continue  # read at every full look all the same
++            self.crash_fds.add(fd)
++            self.kq.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE)], 0)
++
++    def crash_soon(self):
++        def look():
++            self.crash_due = False
++            self.crash_reports()
++        if not getattr(self, "crash_due", False):
++            self.crash_due = True
++            self.later.append((now() + 5, look))
++
 +    def crash_reports(self):
 +        new = {}
-+        for d in ("/Library/Logs/DiagnosticReports", f"{HOME}/Library/Logs/DiagnosticReports"):
++        for d in self.CRASH_DIRS:
 +            for n in self.g.ls(d) or []:
 +                if n.endswith((".ips", ".crash", ".panic", ".hang", ".spin")) or n.startswith("panic"):
 +                    new[os.path.join(d, n)] = ("", None)
 +        if not new:
 +            return
 +        old = self.snapshot("sys.crash")
-+        self.diff("sys.crash", "crash or hang report", "anomaly", "warn", new)
++        told = {p: self.crash_facts(p) for p in new if p not in old} if old else {}
++        for p, (_origin, facts) in told.items():
++            try:
++                if not facts and p.endswith(".ips") and now() - os.path.getmtime(p) < 60:
++                    del new[p]  # still being written: not noted as seen, read again in a moment
++                    self.crash_soon()
++            except OSError:
++                pass
++        self.diff("sys.crash", "crash or hang report", "anomaly", "warn", new, lambda p: told.get(p, ({}, {}))[0], lambda p: told.get(p, ({}, {}))[1])
 +        for p in [k for k in new if k not in old] if old else []:
 +            self.mon.crash(p)
 +            self.life.on_crash(p)
@@ -4570,6 +4756,53 @@ index 0000000..1d59b97
 +            last = self.con.execute("SELECT id FROM events WHERE source=? ORDER BY id DESC LIMIT 1", ("crash or hang report",)).fetchone()
 +            if last:
 +                self.add_context(last[0], {f"report {os.path.basename(p)}": head})
++
++    def crash_facts(self, path):
++        """(origin, detail) of a crash report: the process with its parents, why it ended, and the call stack of the thread
++        that crashed."""
++        try:
++            with open(path, errors="replace") as f:
++                text = f.read(8 << 20)
++            d = json.loads(text.split("\n", 1)[1])
++        except (OSError, ValueError, IndexError):
++            return {}, {}
++        if not isinstance(d, dict) or not isinstance(d.get("pid"), int):
++            return {}, {}
++        try:
++            at = calendar.timegm(time.strptime(d["captureTime"][:19], "%Y-%m-%d %H:%M:%S")) - int(d["captureTime"][-5:-2]) * 3600
++        except (KeyError, ValueError, TypeError):
++            at = None
++        name, detail = str(d.get("procName") or ""), {}
++        rec = self.ledger.find(d["pid"], at)
++        if rec and not self.ledger.called(rec, name):
++            rec = None  # another process has that number now
++        parent = {"pid": d.get("parentPid"), "name": d.get("parentProc")}
++        if rec:
++            origin = {**self.ledger.origin(rec), "claude": self.life.session_above(d["pid"], rec)}
++            detail["process"], detail["summary"] = self.ledger.full(rec), self.ledger.brief(rec)
++        else:
++            up = self.ledger.find(parent["pid"], at) if isinstance(parent["pid"], int) else None
++            chain = self.ledger.chain(up)
++            origin = {"process": {"name": name, "parents": [r["name"] for r in chain] or [str(parent["name"] or "")]},
++                      "folder": self.ledger.where(up) if up else None, "claude": self.life.session_above(up["pid"], up) if up else {}}
++            detail["process"] = {"pid": d["pid"], "command": str(d.get("procPath") or name), "started": d.get("procLaunch"), "ended": d.get("captureTime"),
++                                 "parents, nearest first": [self.ledger.line(r) for r in chain] or [f"{parent['pid']} {parent['name']}"]}
++            detail["summary"] = f"{detail['process']['command']} · started by {' ← '.join(n for n in origin['process']['parents'] if n != 'launchd')}"
++        if d.get("responsibleProc"):
++            detail["responsible"] = f"{d.get('responsiblePid')} {d['responsibleProc']}"
++        for k in ("exception", "termination", "asi"):
++            if d.get(k):
++                detail[k] = d[k]
++        try:
++            images = d.get("usedImages") or []
++            threads = d.get("threads") or []
++            frames = threads[d["faultingThread"]].get("frames") if isinstance(d.get("faultingThread"), int) else None
++            detail["call stack of the crashed thread"] = [
++                f"{(images[x['imageIndex']].get('name') or '?')}  {x.get('symbol') or hex(x.get('imageOffset', 0))}" + (f" + {x['symbolLocation']}" if x.get("symbolLocation") else "")
++                for x in (frames or [])[:60]] or ["the report holds none"]
++        except (KeyError, IndexError, TypeError, AttributeError):
++            pass
++        return origin, detail
 +
 +    def volumes(self):
 +        vols = self.g.ls("/Volumes")
@@ -4597,6 +4830,8 @@ index 0000000..1d59b97
 +            "events": [{"id": i, "t": t, "sev": s, "kind": k, "source": src, "title": ti, "summary": su, "tags": tg or ""}
 +                       for i, t, s, k, src, ti, su, tg in rows],
 +            "state_dir": STATE,
++            "processes": {"running": len(self.ledger.live), "ended_kept": len(self.ledger.old), "longest_gap_s": round(self.ledger.gap, 1),
++                          "kept_min": round((now() - self.ledger.old[0]["end"]) / 60) if self.ledger.old else 0},
 +        }
 +        tmp = STATUS + ".tmp"
 +        with open(tmp, "w") as f:
@@ -4653,6 +4888,7 @@ index 0000000..1d59b97
 +    def sweep(self):
 +        """A full look: everything that leaves a trace to read later."""
 +        self.sweep_at = now()
++        self.save_ledger()  # at the stop too, but a kill or a power cut leaves no time for that
 +        self.scan([d for d in D.EXTENSIONS if d[0] != "ext.mcp"] + D.SYSTEM)
 +        self.crash_reports()
 +        self.scan_projects()
@@ -4661,7 +4897,7 @@ index 0000000..1d59b97
 +        if "logs" not in running:
 +            self.read_logs()
 +        if "lsof" not in running:
-+            self.spawn("lsof", ["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "cn"], timeout=120)
++            self.spawn("lsof", ["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], timeout=120)
 +        if "agents" not in running:  # transcripts are megabytes: read in a child
 +            self.spawn("agents", [sys.executable, "-I", "-B", os.path.abspath(__file__), "agents"], timeout=180, cap=2000000)
 +        if "netcfg" not in running:
@@ -4714,10 +4950,18 @@ index 0000000..1d59b97
 +        try:
 +            self.loop()
 +        finally:
++            self.ledger.stop()
 +            try:  # beat 0: the tab starts a new engine at its next look, instead of when this beat has grown old
 +                self.write_status(beat=0)
 +            except Exception as e:
 +                print(f"{stamp()} last status not written: {e!r}", file=sys.stderr)
++            self.save_ledger()  # after it: this takes a moment, and a new engine that finds beat 0 waits for it (wait_for_lock)
++
++    def save_ledger(self):
++        try:
++            self.ledger.save(LEDGER)
++        except Exception as e:
++            print(f"{stamp()} the processes were not saved: {e!r}", file=sys.stderr)
 +
 +    def loop(self):
 +        try:  # a request wakes the loop at once
@@ -4725,6 +4969,7 @@ index 0000000..1d59b97
 +                                           select.KQ_NOTE_WRITE)], 0)
 +        except OSError as e:
 +            self.perm_note(REQ, e)
++        self.watch_crashes()
 +        last_rev = -1
 +        while now() - self.started < 86400:  # a fresh process once a day; the tab starts it again
 +            try:
@@ -4739,6 +4984,9 @@ index 0000000..1d59b97
 +                    continue
 +                if ev.filter == select.KQ_FILTER_VNODE and ev.ident in self.life.fds:
 +                    self.life.on_dir(ev.ident)
++                    continue
++                if ev.filter == select.KQ_FILTER_VNODE and ev.ident in self.crash_fds:
++                    self.crash_soon()
 +                    continue
 +                if ev.filter == select.KQ_FILTER_VNODE:
 +                    if ev.ident in self.watched.values():
@@ -4762,8 +5010,8 @@ index 0000000..1d59b97
 +                self.later.remove(item)
 +                try:
 +                    item[1]()
-+                except Exception:
-+                    pass
++                except Exception as e:
++                    print(f"{stamp()} a follow-up look failed: {e!r}", file=sys.stderr)
 +            light = self.every("light", LIGHT)
 +            if self.every("slow", SLOW):
 +                self.slow_look()  # first: it finds the projects the others look at
@@ -5159,19 +5407,40 @@ index 0000000..1d59b97
 +        os.close(fd)
 +
 +
++def stopping():
++    """Whether the last engine has said that it ends (beat 0)."""
++    try:
++        with open(STATUS) as f:
++            return json.load(f).get("beat") == 0
++    except (OSError, ValueError, AttributeError):
++        return False
++
++
++def wait_for_lock(fd, seconds=60):
++    """The lock of the one engine. While another holds it that is on its way out, wait: at a restart it still saves what it
++    knows, and giving up then left no engine at all (2026-12-23)."""
++    end = now() + seconds
++    while True:
++        try:
++            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++            return True
++        except OSError:
++            if now() > end or not stopping():
++                return False
++        time.sleep(0.2)
++
++
 +def main(argv):
 +    os.makedirs(REQ, exist_ok=True)
 +    cmd = argv[0] if argv else ""
 +    if cmd == "daemon":
 +        fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
-+        try:
-+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-+        except OSError:
++        if not wait_for_lock(fd):
 +            return  # already running
 +        os.chdir("/")
 +        Engine().run()
 +    elif cmd == "ensure":
-+        if not running():
++        if not running() or stopping():
 +            with open(os.path.join(STATE, "daemon.err"), "ab") as err:  # the child keeps its own copy of the descriptor
 +                subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__), "daemon"], stdin=subprocess.DEVNULL,
 +                                 stdout=subprocess.DEVNULL, stderr=err, start_new_session=True, cwd="/")
@@ -5205,12 +5474,390 @@ index 0000000..1d59b97
 +if __name__ == "__main__":
 +    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 +    main(sys.argv[1:])
+diff --git a/over9k/mods/over9k/guardian/ledger.py b/over9k/mods/over9k/guardian/ledger.py
+new file mode 100644
+index 0000000..05d4677
+--- /dev/null
++++ b/over9k/mods/over9k/guardian/ledger.py
+@@ -0,0 +1,372 @@
++"""Which process was that: every process of this Mac, written down when it starts and kept after it ends.
++
++Guardian's `ps` runs every 2 minutes. What it then finds of a process that ended is "<defunct>" or "(bash)", a parent that
++ended has made way for launchd, and what lived in between was never there. So a thread of its own calls scan() every EVERY
++seconds, whatever else the engine is busy with (in its main loop the first looks after a start held it up for 14 s): one system call lists the process numbers, and only a new one is read (command line, folder, start time, parent). A record
++points at its parent's record, so the chain up to launchd stays whole however many of them have ended since.
++
++No child process, no root. Limits: one that lives less than EVERY seconds can be missed (only Apple's Endpoint Security
++sees every start, and it needs root and an entitlement), and macOS shows the folder of this user's processes only.
++
++The command line of a running process is kept in memory as it is; when it ends, and on disk, it is masked (detectors.redact)."""
++import collections
++import ctypes
++import json
++import os
++import struct
++import sys
++import threading
++import time
++
++EVERY = 1
++# Ended processes are remembered this long (s). Not by number: 22 a second start here, so 4000 were gone in 3 minutes, while the
++# log lines of a kill are read back up to 10 minutes later. Not longer: 30 minutes took 100 MB (2026-12-23). MOST is only a guard against a runaway loop of processes.
++KEEP, MOST = 900, 120000
++LONGEST = 1000  # characters of a command line
++ZOMBIE = 5  # SZOMB: ended, not yet collected by its parent
++
++
++class _Bsd(ctypes.Structure):  # struct proc_bsdinfo
++    _fields_ = [(n, ctypes.c_uint32) for n in "flags status xstatus pid ppid uid gid ruid rgid svuid svgid rfu".split()] + \
++               [("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)] + \
++               [(n, ctypes.c_uint32) for n in "nfiles pgid pjobc tdev tpgid".split()] + \
++               [("nice", ctypes.c_int32), ("sec", ctypes.c_uint64), ("usec", ctypes.c_uint64)]
++
++
++class _Short(ctypes.Structure):  # struct proc_bsdshortinfo: also for other users' processes
++    _fields_ = [(n, ctypes.c_uint32) for n in "pid ppid pgid status".split()] + [("comm", ctypes.c_char * 16)] + \
++               [(n, ctypes.c_uint32) for n in "flags uid gid ruid rgid svuid svgid rfu".split()]
++
++
++try:
++    _proc, _libc = ctypes.CDLL("/usr/lib/libproc.dylib"), ctypes.CDLL(None)
++except OSError:  # not macOS (the tests elsewhere): only what feed() is given
++    _proc = _libc = None
++_VNODE = 2352  # sizeof(struct proc_vnodepathinfo); the folder's path starts at byte 152
++
++
++def _pidinfo(pid, flavor, buf):
++    n = ctypes.sizeof(buf)
++    return _proc is not None and _proc.proc_pidinfo(pid, flavor, ctypes.c_uint64(0), ctypes.byref(buf), n) == n
++
++
++def pids():
++    """The numbers of all processes, or None when they can't be listed."""
++    if _proc is None:
++        return None
++    buf = (ctypes.c_int * 16384)()
++    n = _proc.proc_listallpids(buf, ctypes.sizeof(buf))
++    return set(buf[:n]) if n > 0 else None
++
++
++def folder(pid):
++    buf = (ctypes.c_char * _VNODE)()
++    return buf.raw[152:152 + 1024].split(b"\0")[0].decode("utf-8", "replace") or None if _pidinfo(pid, 9, buf) else None
++
++
++def command(pid):
++    """(program file, argv) of a running process of this user, or None."""
++    if _libc is None:
++        return None
++    mib, size = (ctypes.c_int * 3)(1, 49, pid), ctypes.c_size_t(0)  # CTL_KERN, KERN_PROCARGS2
++    if _libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) or size.value < 5:
++        return None
++    buf = ctypes.create_string_buffer(size.value)
++    if _libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) or size.value < 5:
++        return None
++    raw = buf.raw[:size.value]
++    argc = struct.unpack_from("i", raw)[0]
++    exe, _, rest = raw[4:].partition(b"\0")
++    # Only argc strings are arguments: the environment after them is dropped here, unread.
++    argv = [a.decode("utf-8", "replace") for a in rest.lstrip(b"\0").split(b"\0", argc)[:argc]]
++    return exe.decode("utf-8", "replace"), argv
++
++
++def program(pid):
++    """The program file of a process, also of another user's."""
++    buf = ctypes.create_string_buffer(4096)
++    return buf.value.decode("utf-8", "replace") or None if _proc is not None and _proc.proc_pidpath(pid, buf, 4096) > 0 else None
++
++
++def ended_one(pid):
++    """(parent, start, name) of a process that has ended but is still listed: all the kernel keeps of it. This call is slow
++    (0.5 ms), so it is used for nothing else."""
++    if _libc is None:
++        return None
++    mib, buf, size = (ctypes.c_int * 4)(1, 14, 1, pid), ctypes.create_string_buffer(648), ctypes.c_size_t(648)
++    if _libc.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) or size.value != 648:  # CTL_KERN, KERN_PROC, KERN_PROC_PID
++        return None
++    sec, usec = struct.unpack_from("<qi", buf.raw)
++    return struct.unpack_from("<i", buf.raw, 560)[0], sec + usec / 1e6, buf.raw[243:260].split(b"\0")[0].decode("utf-8", "replace")
++
++
++def short_name(word):
++    return os.path.basename(word or "").lstrip("-")
++
++
++class Ledger:
++    def __init__(self, mask=lambda text: text):
++        self.mask = mask  # goes over the command line of a process when it ends: from then on it is only kept, for events and on disk
++        self.looked, self.gap = None, 0  # when scan() last ran; the longest time between two (what lived in between was missed)
++        self.lock = threading.RLock()  # around everything that changes live and old, or walks through them
++        self.stopped = threading.Event()
++        self.read_to = None  # up to when the log has been read: what ended since may still be asked for (a read can fail)
++        self.live = {}  # pid -> record
++        self.old = collections.deque()  # the records that ended, oldest first
++        # pid -> its records in old, oldest first. Several: on a busy Mac a number comes round again within 8 minutes (2026-12-23).
++        self.past = {}
++        self.young = set()  # first seen at the last scan: read once more, a program often starts as a copy of its parent
++
++    def start(self):
++        def run():
++            told = False
++            while not self.stopped.wait(EVERY):
++                try:
++                    self.scan()
++                except Exception as e:  # one bad look must not end them all; said once
++                    if not told:
++                        told = True
++                        print(f"the process list was not read: {e!r}", file=sys.stderr)
++        self.thread = threading.Thread(target=run, daemon=True, name="ledger")
++        self.thread.start()
++
++    def stop(self):
++        self.stopped.set()
++
++    # ---- writing down
++
++    def read(self, pid):
++        """What can be read of a process now: {ppid, start, name, exe, cmd, folder}, or None if it is gone."""
++        b = _Bsd()
++        if _pidinfo(pid, 3, b):
++            got = {"ppid": b.ppid, "start": b.sec + b.usec / 1e6, "name": (b.name or b.comm).decode("utf-8", "replace")}
++        else:
++            s = _Short()
++            if not _pidinfo(pid, 13, s):
++                z = ended_one(pid)
++                return z and {"ppid": z[0], "start": z[1], "name": z[2], "exe": None, "cmd": None, "folder": None}
++            got = {"ppid": s.ppid, "start": None, "name": s.comm.decode("utf-8", "replace")}
++        c = command(pid)
++        exe = c[0] if c else program(pid)
++        got["exe"], got["cmd"] = exe, " ".join(c[1])[:LONGEST] or exe if c else exe
++        if c and c[1]:
++            got["name"] = short_name(c[1][0]) or got["name"]
++        got["folder"] = folder(pid)
++        return got
++
++    def add(self, pid, got):
++        rec = {"pid": pid, "end": None, "up": None, "seen": time.time(), **got}
++        self.live[pid] = rec
++        return rec
++
++    def link(self, rec):
++        up = self.live.get(rec["ppid"])
++        if up is not rec and not (up and up["start"] and rec["start"] and up["start"] > rec["start"] + 1):  # else the number was used again
++            rec["up"] = up
++
++    def scan(self, now=None):
++        there = pids()
++        if there is None:
++            return
++        with self.lock:
++            self.look(there, now or time.time())
++
++    def look(self, there, now):
++        t = time.monotonic()  # stands still while the Mac sleeps
++        self.gap, self.looked = max(self.gap, t - self.looked) if self.looked else 0, t
++        there.discard(0)  # the kernel itself
++        for pid in [p for p in self.live if p not in there]:
++            self.end(pid, now)
++        again, self.young = self.young & there, set()
++        new = []
++        for pid in there - self.live.keys():
++            got = self.read(pid)
++            if got:
++                new.append(self.add(pid, got))
++                self.young.add(pid)
++        for rec in new:  # after all are there: a parent can have the higher number
++            self.link(rec)
++        for pid in again:
++            rec, c = self.live.get(pid), command(pid)
++            if rec and c and c[1]:  # not of one that has ended meanwhile: that would wipe what is known
++                rec.update(exe=c[0], cmd=" ".join(c[1])[:LONGEST] or c[0], name=short_name(c[1][0]) or rec["name"])
++
++    def end(self, pid, now):
++        rec = self.live.pop(pid)
++        rec["cmd"] = rec["cmd"] and self.masked(rec)  # before "end": save(), in the other thread, writes it as it is from then on
++        rec["end"] = now
++        rec.pop("mask", None)
++        for k in ("name", "exe", "folder"):  # the same few texts, thousands of times
++            rec[k] = rec[k] and sys.intern(rec[k])
++        self.keep(rec)
++        last = self.oldest(now)
++        while self.old and (len(self.old) > MOST or self.old[0]["end"] < last):
++            gone = self.old.popleft()
++            same = self.past[gone["pid"]]
++            same[:] = [r for r in same if r is not gone]
++            if not same:
++                del self.past[gone["pid"]]
++
++    def oldest(self, now):
++        """What ended before this is forgotten: KEEP, twice that at most while the log up to then has not been read."""
++        return now - KEEP if self.read_to is None else max(now - 2 * KEEP, min(now - KEEP, self.read_to - 60))
++
++    def keep(self, rec):
++        self.old.append(rec)
++        self.past.setdefault(rec["pid"], []).append(rec)
++
++    # ---- across a restart of Guardian (once a day, and at an update)
++
++    FIELDS = ("pid", "ppid", "start", "end", "name", "exe", "cmd", "folder", "claude", "seen")
++
++    def save(self, path):
++        """Everything known, with the parents that have ended: a line of JSON each, so neither side ever holds it all twice."""
++        recs, at = [], {}
++        with self.lock:
++            known = [*self.old, *self.live.values()]
++        for rec in known:
++            for r in self.chain(rec):
++                if id(r) not in at:
++                    at[id(r)] = len(recs)
++                    recs.append(r)
++        with open(path + ".tmp", "w") as f:
++            f.write(json.dumps({"v": 2, "at": time.time(), "read_to": self.read_to}) + "\n")
++            for r in recs:
++                cmd = r["cmd"] if r["end"] else self.masked(r)
++                f.write(json.dumps([*(cmd if k == "cmd" else r.get(k) for k in self.FIELDS), at[id(r["up"])] if r["up"] else None],
++                                   ensure_ascii=False, separators=(",", ":")) + "\n")
++        os.replace(path + ".tmp", path)
++
++    def masked(self, rec):
++        """The command line of a running process as it may be kept on disk. Worked out once: it costs 0.1 ms."""
++        cmd, done = rec["cmd"], rec.get("mask", ("",))
++        if done[0] != cmd:
++            done = rec["mask"] = (cmd, cmd and self.mask(cmd))
++        return done[1]
++
++    def load(self, path):
++        """Take back what save() wrote. After scan(): a process that still runs is the one with the same number and start."""
++        recs, links = [], []
++        try:
++            with open(path) as f:
++                head = json.loads(f.readline())
++                if head["v"] != 2:
++                    return
++                for line in f:
++                    *row, up = json.loads(line)
++                    if len(row) < len(self.FIELDS) - 1:  # "seen" came later
++                        raise ValueError(line)
++                    was = {"seen": None, **dict(zip(self.FIELDS, row))}
++                    now = self.live.get(was["pid"])
++                    same = now and not was["end"] and was["start"] and now["start"] == was["start"]
++                    if not same:
++                        was.update(up=None, end=was["end"] or head["at"])
++                        if was["claude"] is None:
++                            del was["claude"]
++                    elif was["claude"]:
++                        now["claude"] = was["claude"]
++                    recs.append(now if same else was)
++                    links.append((up, was["ppid"]))
++            for rec, (up, ppid) in zip(recs, links):
++                if up is not None and (rec["up"] is None or rec["ppid"] != ppid):
++                    rec["up"], rec["ppid"] = recs[up], ppid  # its first parent, not the launchd that took it over
++        except (OSError, ValueError, KeyError, TypeError, IndexError):
++            return
++        with self.lock:
++            self.read_to = head.get("read_to")
++            last = self.oldest(time.time())
++            for rec in sorted((r for r in recs if r["end"]), key=lambda r: r["end"]):
++                if rec["end"] > last:
++                    self.keep(rec)
++
++    def feed(self, rows):
++        """The rows of a ps (pid, ppid, %cpu, rss, state, command). It may read the command lines of other users' processes,
++        which this process may not, and it shows one that became another program since."""
++        with self.lock:
++            self.take(rows)
++
++    def take(self, rows):
++        new, given = [], set()
++        for pid, ppid, *_, state, cmd in rows:
++            given.add(pid)
++            if not pid:
++                continue
++            rec, over = self.live.get(pid), state.startswith("Z")
++            had = self.past.get(pid)
++            if not rec and had and had[-1]["end"] > time.time() - 130:  # that ps may have taken a minute, and waited for the engine
++                continue  # it ended while that ps ran: a new record would know less and take the place of this one
++            if not rec:
++                name = short_name(cmd.split(" ")[0]).strip("()")
++                got = {"ppid": ppid, "start": None, "name": "" if name == "<defunct>" else name, "exe": None,
++                       "cmd": None if over else cmd[:LONGEST], "folder": None}
++                now = self.read(pid)  # more than ps says: when it started, its folder
++                rec = self.add(pid, {**got, **{k: v for k, v in (now or {}).items() if v is not None and k != "ppid"}})
++                new.append(rec)
++            elif not over and (not rec["cmd"] or short_name(rec["cmd"].split(" ")[0]) != short_name(cmd.split(" ")[0])):
++                rec["cmd"], rec["name"] = cmd[:LONGEST], short_name(cmd.split(" ")[0]) or rec["name"]
++        for rec in new:
++            self.link(rec)
++        for pid in [p for p in self.live if p not in given]:
++            try:  # started since that ps, or gone
++                os.kill(pid, 0)
++            except ProcessLookupError:
++                self.end(pid, time.time())
++            except OSError:
++                pass
++
++    # ---- looking up
++
++    def find(self, pid, at=None):
++        """The record of a process number: the newest, or with `at` the one that had it at that time (numbers are used again).
++        What reports an end can be 2 minutes late (the engine's ps), so one that had ended shortly before counts too."""
++        with self.lock:  # end() moves a record from one to the other: between the two it would be in neither
++            recs = [self.live.get(pid), *reversed(self.past.get(pid, ()))]
++        for rec in recs:
++            if rec and (not at or ((rec["start"] or rec.get("seen") or 0) <= at + 1 and (not rec["end"] or rec["end"] >= at - 150))):
++                return rec
++        return None
++
++    def called(self, rec, name):
++        """Whether a record is of the program with this name: its number can be another program's by now. macOS cuts the
++        names it logs."""
++        return name[:15] in (rec["name"][:15], os.path.basename(rec["exe"] or "")[:15], short_name((rec["cmd"] or "").split(" ")[0])[:15])
++
++    def chain(self, rec, limit=40):
++        """The process, its parent, and so on up to launchd."""
++        out = []
++        while rec and len(out) < limit and not any(rec is r for r in out):
++            out.append(rec)
++            rec = rec["up"]
++        return out
++
++    def text(self, rec):
++        """Its command line, never a placeholder: for one first seen after its end, its name and that this is so."""
++        return rec["cmd"] or f"{rec['name'] or 'a process'} (it had ended before its command line could be read)"
++
++    def line(self, rec):
++        return f"{rec['pid']} {self.text(rec)[:300]}" + (f"  [in {rec['folder']}]" if rec["folder"] not in (None, "/") else "")
++
++    def where(self, rec):
++        """The folder it worked in, or the nearest one of its parents that isn't just "/"."""
++        return next((r["folder"] for r in self.chain(rec) if r["folder"] not in (None, "/")), None)
++
++    def full(self, rec):
++        """All that is known of it, as an event stores it."""
++        if self.live.get(rec["pid"]) is rec:
++            rec["folder"] = folder(rec["pid"]) or rec["folder"]  # a shell moves about
++        when = lambda t: time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(t))
++        out = {"pid": rec["pid"], "command": self.text(rec), "program file": rec["exe"], "folder": rec["folder"],
++               "started": when(rec["start"]) if rec["start"] else None, "ended": when(rec["end"]) if rec["end"] else None,
++               "parents, nearest first": [self.line(r) for r in self.chain(rec)[1:]]}
++        return {k: v for k, v in out.items() if v}
++
++    def origin(self, rec):
++        return {"process": {"pid": rec["pid"], "name": rec["name"], "parents": [r["name"] for r in self.chain(rec)[1:]]},
++                "folder": self.where(rec)}
++
++    def brief(self, rec):
++        """One line for the list of events: what ran, where, and who started it."""
++        up, cmd, exe = " ← ".join(r["name"] for r in self.chain(rec)[1:] if r["name"] != "launchd"), self.text(rec), rec["exe"]
++        if exe and cmd.startswith(exe):  # a long path would push the arguments out of sight; the detail has it
++            cmd = os.path.basename(exe) + cmd[len(exe):]
++        return " · ".join(x for x in (cmd[:140], (self.where(rec) or "") and f"in {self.where(rec)}", up and f"started by {up}") if x)
 diff --git a/over9k/mods/over9k/guardian/lifecycle.py b/over9k/mods/over9k/guardian/lifecycle.py
 new file mode 100644
-index 0000000..8c0c7dd
+index 0000000..9954e6e
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/lifecycle.py
-@@ -0,0 +1,1346 @@
+@@ -0,0 +1,1343 @@
 +"""Guardian lifecycle: when programs start and end, and why.
 +
 +Followed from start to exit: Claude Code sessions (CLI, background, print runs, Desktop sessions), Herdr, Claude
@@ -5784,14 +6431,8 @@ index 0000000..8c0c7dd
 +        self.baseline = False
 +
 +    def chain(self, pid):
-+        procs = getattr(self.e.mon, "procs", None) or {}
-+        out, seen = [], set()
-+        while pid in procs and pid not in seen and len(out) < 15:
-+            seen.add(pid)
-+            ppid, cmd = procs[pid]
-+            out.append(f"{pid} {D.redact(cmd)[:200]}")
-+            pid = ppid
-+        return out
++        rec = self.e.ledger.find(pid)
++        return [D.redact(self.e.ledger.line(r)) for r in self.e.ledger.chain(rec)]
 +
 +    # ---- where events come from (event_origin.py)
 +
@@ -5826,18 +6467,21 @@ index 0000000..8c0c7dd
 +        s = rec.get("session") or {}
 +        return {"session_id": O.session_id(s.get("sessionId")), "pid": rec["pid"], "name": s.get("name"), "cwd": s.get("cwd")}
 +
-+    def session_above(self, pid):
-+        """The Claude session a process of the last ps runs under: its own, or the nearest one among its parents. {} when
-+        there is none, or when the nearest one is not followed yet: the next one up would be the wrong answer."""
-+        procs, seen = getattr(self.e.mon, "procs", None) or {}, set()
-+        while pid in procs and pid not in seen:
-+            seen.add(pid)
-+            rec, (ppid, cmd) = self.procs.get(pid), procs[pid]
++    def session_above(self, pid, known=None):
++        """The Claude session a process runs or ran under: its own, or the nearest one among its parents. {} when there is
++        none, or when the nearest one is not known: the next one up would be the wrong answer. `known`: its record, when the
++        caller has it: by now the number can be another process's."""
++        for r in self.e.ledger.chain(known or self.e.ledger.find(pid)):
++            rec = self.procs.get(r["pid"]) if not r["end"] else None
 +            if rec and rec["kind"] == "claude":
-+                return self.session_of(rec)
-+            if is_claude(cmd.split(" ")):
-+                return {}
-+            pid = ppid
++                r["claude"] = self.session_of(rec)  # kept for when it has ended
++                return r["claude"]
++            if is_claude((r["cmd"] or "").split(" ")):
++                if "claude" not in r and not r["end"]:  # started since the last ps
++                    s = self.session_file(r["pid"]) or {}
++                    if s.get("sessionId"):
++                        r["claude"] = {"session_id": O.session_id(s["sessionId"]), "pid": r["pid"], "name": s.get("name"), "cwd": s.get("cwd")}
++                return r.get("claude") or {}
 +        return {}
 +
 +    def where(self, rec):
@@ -5850,16 +6494,16 @@ index 0000000..8c0c7dd
 +                "process": {"pid": rec["pid"], "name": O.prog((rec.get("argv") or [""])[0]), "parents": O.parents_of(rec.get("chain") or [])}}
 +
 +    def sender_origin(self, burst):
-+        """The process that sent signals. Its parents and session are known only when the last ps saw it, which is rare:
-+        a pkill lives for milliseconds. The name must match, because the pid can belong to another process by now."""
-+        pid, name = burst["sender_pid"], burst["sender"]
-+        procs = getattr(self.e.mon, "procs", None) or {}
-+        seen = [procs[pid]] if pid in procs else [g[2:4] for g in getattr(self.e.mon, "gone", []) if g[1] == pid][-1:]
-+        for ppid, cmd in seen:
-+            if O.prog(cmd)[:15] == name[:15]:  # macOS cuts the name it logs
-+                return {"process": {"pid": pid, "name": name, "parents": O.parents_of([f"{pid} {cmd}", *self.chain(ppid)])},
-+                        "claude": self.session_above(pid if pid in procs else ppid)}
-+        return {"process": {"pid": pid, "name": name}}
++        """The process that sent signals. A pkill can live for milliseconds, so it may not be known (ledger.py). The name must
++        match, because the pid can belong to another process by now."""
++        pid, name, rec = burst["sender_pid"], burst["sender"], self.sender(burst)
++        return {**(self.e.ledger.origin(rec) if rec else {}), "process": {"pid": pid, "name": name, **({"parents": self.e.ledger.origin(rec)["process"]["parents"]} if rec else {})},
++                "claude": self.session_above(pid, rec) if rec else {}}
++
++    def sender(self, burst):
++        rec = self.e.ledger.find(burst["sender_pid"], burst["t0"])
++        return rec if rec and self.e.ledger.called(rec, burst["sender"]) else None
++
 +    def launcher(self, chain):
 +        text = "\n".join(chain[1:])
 +        if "herdr-core hold" in text:
@@ -5877,7 +6521,7 @@ index 0000000..8c0c7dd
 +        # Everything kept goes through the redactor: the record is stored in guardian.db (procs) and read by the skill.
 +        # cmdhash (of the raw command) is only for telling a reused pid apart after a restart.
 +        rec = {"pid": pid, "ppid": ppid, "kind": kind, "name": name, "argv": [D.redact(a)[:300] for a in argv[:60]],
-+               "cmd": D.redact(cmd)[:300], "cmdhash": cmd_hash(cmd), "start": now(), "marks": [], "transcript": None, "toff": 0}
++               "cmd": D.redact(cmd)[:300], "cmdhash": cmd_hash(cmd), "start": now(), "began": (self.e.ledger.find(pid) or {}).get("start"), "marks": [], "transcript": None, "toff": 0}
 +        rec["chain"] = self.chain(pid) if ppid else []
 +        rec["launcher"] = self.launcher(rec["chain"])
 +        rec["under"] = self.session_above(ppid)
@@ -6054,8 +6698,9 @@ index 0000000..8c0c7dd
 +            self.read_transcript(rec)  # the last lines written before the exit
 +        facts = self.facts_for(p)
 +        cause, sev, why = classify_exit(rec, facts)
++        began = rec.get("began") or (self.e.ledger.find(rec["pid"], p["t_exit"]) or {}).get("start")
 +        detail = {"pid": rec["pid"], "cause": cause, "how decided": why,
-+                  "ran for (s)": "unknown (started before Guardian)" if rec.get("restored") else int(p["t_exit"] - rec["start"]),
++                  "ran for (s)": int(p["t_exit"] - began) if began else "unknown (started before Guardian)" if rec.get("restored") else int(p["t_exit"] - rec["start"]),
 +                  "argv": rec.get("argv"), "launcher": rec.get("launcher"), "parents": rec.get("chain"), "seen late": p.get("late")}
 +        name = rec["name"]
 +        eid = None
@@ -6317,13 +6962,12 @@ index 0000000..8c0c7dd
 +        for b in bursts(recs, ignore=getattr(self.e, "kill_ignore", ())):
 +            names = b["apps"] or [short_label(v["label"]) for v in b["victims"][:3]]
 +            sev = "error" if set(b["apps"]) & {"Herdr", "Herdr server", "Claude Desktop"} else "warn"
-+            procs = getattr(self.e.mon, "procs", None) or {}
-+            gone = [g for g in getattr(self.e.mon, "gone", []) if len(g) > 1 and g[1] == b["sender_pid"]]
-+            near = [f"{p} {procs[p][1][:200]}" for p in sorted(procs) if b["sender_pid"] - 50 <= p < b["sender_pid"]]
++            led, who = self.e.ledger, self.sender(b)
++            near = [led.line(r) for p in range(b["sender_pid"] - 50, b["sender_pid"]) for r in [led.find(p, b["t0"])] if r]
 +            detail = {"sender": f"{b['sender']}[{b['sender_pid']}]", "signals": b["signals"],
 +                      "victims": [f"{stamp(v['t'])} {short_label(v['label'])} [{v['pid']}] {v['signal']}" for v in b["victims"]],
-+                      "sender's parents": self.chain(b["sender_pid"]) or [str(g) for g in gone]
-+                      or ["not seen: the sender lived less than the 2-minute ps interval"],
++                      "sender's parents": [led.line(r) for r in led.chain(who)]
++                      or ["not seen: the sender lived less than a second, the time between two looks at the process list"],
 +                      "processes with pids just below the sender's (inferred, may be unrelated)": near[-15:]}
 +            eid = self.ev(sev, "anomaly", "processes: kills",
 +                          f"{b['sender']}[{b['sender_pid']}] sent {'/'.join(b['signals'])} to {len(b['victims'])} processes, including {', '.join(names)}",
@@ -6919,10 +7563,10 @@ index 0000000..a9647b3
 +        return cur.lastrowid
 diff --git a/over9k/mods/over9k/guardian/tests/origin_base.py b/over9k/mods/over9k/guardian/tests/origin_base.py
 new file mode 100644
-index 0000000..b294ae8
+index 0000000..ba72e41
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/origin_base.py
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,72 @@
 +"""Shared by the origin tests: the real engine without its start-up, which would watch this Mac. Synthetic data only:
 +process numbers above 99999 exist on no Mac, and every folder is a temporary one."""
 +import collections
@@ -6936,6 +7580,7 @@ index 0000000..b294ae8
 +import anomalies
 +import detectors as D
 +import guardian as G
++import ledger
 +import lifecycle as L
 +
 +TOKEN = "gh" + "p_" + "A1b2C3d4E5f6" * 3  # built from pieces, so that secret scanners do not take it for a real one
@@ -6964,6 +7609,8 @@ index 0000000..b294ae8
 +        e.python, e.script = sys.executable, G.__file__
 +        self.addCleanup(e.kq.close)
 +        e.spawn = mock.Mock()
++        e.ledger = ledger.Ledger(D.redact)
++        e.rows = [(0, 0, 0.0, 0, "S", "x")]  # not the first ps: that one looks at this Mac's real load
 +        e.mon = anomalies.Monitors(e)
 +        life = e.life = L.Lifecycle.__new__(L.Lifecycle)
 +        life.e, life.apps, life.procs, life.pending, life.ended_sessions, life.seen_launchd, life.roll = e, [], {}, [], {}, {}, {}
@@ -7562,6 +8209,407 @@ index 0000000..9ca005a
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/over9k/mods/over9k/guardian/tests/test_ledger.py b/over9k/mods/over9k/guardian/tests/test_ledger.py
+new file mode 100644
+index 0000000..b8d1b5c
+--- /dev/null
++++ b/over9k/mods/over9k/guardian/tests/test_ledger.py
+@@ -0,0 +1,395 @@
++"""Every event names its processes in full, also those that have ended: never "<defunct>", never a parent that is lost."""
++import json
++import os
++import subprocess
++import sys
++import threading
++import time
++import unittest
++from unittest import mock
++
++import event_base  # noqa: F401  before Guardian's modules: it sets the state folder
++import guardian as G
++from origin_base import A, CHILD, CLAUDE, NODE, SHELL, TOP, Case
++import ledger
++
++
++class Events(Case):
++    def detail(self, title="%"):
++        return json.loads(self.con.execute("SELECT detail FROM events WHERE title LIKE ? ORDER BY id DESC LIMIT 1", (title,)).fetchone()[0])
++
++    def row(self, title="%"):
++        return self.con.execute("SELECT title, summary FROM events WHERE title LIKE ? ORDER BY id DESC LIMIT 1", (title,)).fetchone()
++
++    def everything(self):
++        return json.dumps(self.con.execute("SELECT title, summary, detail, origin FROM events").fetchall())
++
++    def test_an_ended_process_keeps_its_command_and_parents(self):
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node /w/app/build.js --fast"))
++        self.ps((NODE, SHELL, 0.0, 0, "Z", "<defunct>"))
++        self.e.event("warn", "anomaly", "test", "It ended", "", {"pid": NODE})
++        d = self.detail("It ended")["process"]
++        self.assertEqual(d["command"], "node /w/app/build.js --fast")
++        self.assertEqual(d["parents, nearest first"], [f"{SHELL} /bin/zsh -c build", f"{CLAUDE} /opt/bin/claude --continue"])
++        self.assertEqual(self.row("It ended")[1], "node /w/app/build.js --fast · started by zsh ← claude")
++        self.assertNotIn("defunct", self.everything() + self.e.top_ps)
++
++    def test_parents_stay_when_they_have_ended(self):
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js"))
++        self.e.on_ps(f"{NODE} 1 0.0 10 S node x.js")  # its shell and the session are gone: launchd is its parent now
++        self.e.event("warn", "anomaly", "test", "Alone", "", {"pid": NODE})
++        self.assertEqual(self.origin("Alone"), {"process": {"pid": NODE, "name": "node", "parents": ["zsh", "claude"]}, "claude": TOP})
++
++    def test_all_that_had_one_number_are_kept(self):
++        led, t = ledger.Ledger(), time.time()
++        for i in range(4):  # one every 4 minutes
++            led.add(7, {"ppid": 1, "start": t + 240 * i, "name": "x", "exe": None, "cmd": f"x {i}", "folder": None})
++            led.end(7, t + 240 * i + 5)
++        self.assertEqual([led.find(7, t + 240 * i + 2)["cmd"] for i in range(4)] + [led.find(7)["cmd"]], ["x 0", "x 1", "x 2", "x 3", "x 3"])
++        self.assertIsNone(led.find(7, t + 200))  # nobody had it then: better none than the wrong one
++        path = self.file("p.json", text="")
++        led.save(path)
++        again = ledger.Ledger()
++        with mock.patch.object(ledger, "KEEP", 9000):
++            again.load(path)
++        self.assertEqual(again.find(7, t + 2)["cmd"], "x 0")
++
++    def test_a_crash_and_a_port_keep_their_process_when_its_number_is_used_again(self):
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node first.js"))
++        self.e.on_lsof("p1\ncother\nn*:1\n")
++        self.e.on_lsof(f"p1\ncother\nn*:1\np{NODE}\ncnode\nn*:8080\n")
++        self.e.ledger.end(NODE, time.time())
++        origin, facts = self.e.crash_facts(self.report())
++        self.e.ledger.add(NODE, {"ppid": 1, "start": time.time() + 500, "name": "node", "exe": None, "cmd": "node second.js", "folder": None})
++        self.e.on_lsof("p1\ncother\nn*:1\n")
++        self.assertEqual(self.detail("Removed listening port node%")["process"]["command"], "node first.js")
++        self.e.event("warn", "anomaly", "crash or hang report", "Crash", facts.pop("summary"), facts, origin=origin)
++        self.assertEqual((self.detail("Crash")["process"]["command"], self.row("Crash")[1]), ("node first.js", "node first.js · started by zsh ← claude"))
++
++    def test_a_number_used_again_does_not_change_the_session(self):
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node a.js"))
++        t = time.time()
++        self.e.ledger.end(NODE, t)
++        self.e.ledger.add(NODE, {"ppid": 1, "start": t + 500, "name": "node", "exe": None, "cmd": "node b.js", "folder": None})
++        self.assertEqual(self.e.crash_facts(self.report())[0]["claude"], TOP)
++        self.e.event("warn", "anomaly", "test", "Then", "", {"pid": NODE}, at=t)
++        self.assertEqual(self.origin("Then")["claude"], TOP)
++        self.assertEqual(self.e.life.sender_origin({"sender_pid": NODE, "sender": "node", "t0": t})["claude"], TOP)
++
++    def test_what_a_failed_log_read_left_open_is_kept(self):
++        for read_to, kept in ((None, 0), (1000, 0), (-600, 1), (-9000, 0)):  # against the end of the first one
++            led = ledger.Ledger()
++            led.read_to = read_to and 1e6 + read_to
++            for pid, end in ((7, 1e6), (8, 1e6 + 2 * ledger.KEEP + 1 if read_to == -9000 else 1e6 + ledger.KEEP + 300)):
++                led.add(pid, {"ppid": 1, "start": 1.0, "name": "x", "exe": None, "cmd": "x", "folder": None})
++                led.end(pid, end)
++            self.assertEqual(len(led.old), 1 + kept, read_to)
++
++    def test_a_failed_log_read_is_remembered_across_a_restart(self):
++        t, path = time.time(), self.file("p.json", text="")
++        for read_to, kept in ((t - 1500, 1), (t - 10, 0)):
++            led = ledger.Ledger()
++            led.read_to = t - 1500
++            led.add(7, {"ppid": 1, "start": 1.0, "name": "x", "exe": None, "cmd": "x", "folder": None})
++            led.end(7, t - 1200)
++            led.read_to = read_to
++            led.save(path)
++            again = ledger.Ledger()
++            again.load(path)
++            self.assertEqual(len(again.old), kept)
++
++    def test_one_without_a_start_keeps_when_it_was_first_seen(self):
++        led, t = ledger.Ledger(), time.time()
++        for cmd, at in (("a", t - 700), ("b", t - 100)):
++            led.add(7, {"ppid": 1, "start": None, "seen": at, "name": cmd, "exe": None, "cmd": cmd, "folder": None})
++            led.end(7, at + 5)
++        path = self.file("p.json", text="")
++        led.save(path)
++        again = ledger.Ledger()
++        again.load(path)
++        self.assertEqual(again.find(7, t - 698)["cmd"], "a")
++
++    def test_a_ps_that_is_behind_does_not_replace_a_full_record(self):
++        led = ledger.Ledger()
++        led.add(NODE, {"ppid": 1, "start": 5.0, "name": "node", "exe": "/bin/node", "cmd": "node x.js", "folder": "/w"})
++        led.end(NODE, time.time())
++        for state, cmd in (("S", "node x.js"), ("Z", "<defunct>")):
++            led.feed([(NODE, 1, 0.0, 1, state, cmd)])
++            self.assertEqual((led.find(NODE)["folder"], led.find(NODE)["start"], len(led.live)), ("/w", 5.0, 0))
++
++    def test_one_that_ends_is_never_out_of_reach(self):
++        led, lost, over = ledger.Ledger(lambda text: time.sleep(0.0005) or text), [], threading.Event()
++        def end_them():
++            for i in range(300):
++                led.add(NODE, {"ppid": 1, "start": 5.0, "name": "node", "exe": None, "cmd": f"node {i}", "folder": None})
++                with led.lock:  # as scan() does
++                    led.end(NODE, time.time())
++            over.set()
++        led.add(NODE, {"ppid": 1, "start": 5.0, "name": "node", "exe": None, "cmd": "node", "folder": None})
++        threading.Thread(target=end_them).start()
++        while not over.is_set():
++            lost += [1] if led.find(NODE) is None else []
++        self.assertEqual(lost, [])
++
++    def test_a_number_used_again_is_another_process(self):
++        led, t = ledger.Ledger(), time.time()
++        led.add(7, {"ppid": 1, "start": t - 100, "name": "old", "exe": None, "cmd": "old", "folder": None})
++        led.end(7, t - 50)
++        led.add(7, {"ppid": 1, "start": t - 10, "name": "new", "exe": None, "cmd": "new", "folder": None})
++        self.assertEqual([led.find(7)["cmd"], led.find(7, t - 60)["cmd"]], ["new", "old"])
++
++    def test_the_summary_line_starts_with_the_program_not_its_path(self):
++        led = ledger.Ledger()
++        rec = led.add(7, {"ppid": 1, "start": None, "name": "x", "exe": "/very/long path/x", "cmd": "/very/long path/x --go", "folder": "/w"})
++        self.assertEqual(led.brief(rec), "x --go · in /w")
++
++    def test_ended_ones_are_not_copies_of_a_program(self):
++        for n in range(5):
++            self.ps()
++        many = [(200100 + i, SHELL, 0.0, 0, "Z", "<defunct>") for i in range(12)]
++        self.ps(*many)
++        self.assertIsNone(self.row("%copies%"))
++        self.ps(*many, *[(200200 + i, SHELL, 0.0, 0, "Z", "(bash)") for i in range(25)])
++        self.assertIn(f"37 of them by {SHELL} /bin/zsh -c build", self.row("37 ended processes%")[1])
++        self.assertEqual(self.origin("37 ended%")["claude"], TOP)
++
++    def test_many_copies_are_listed_with_who_started_them(self):
++        for n in range(5):
++            self.ps((NODE, SHELL, 0.0, 10, "S", "/bin/worker 0"))
++        self.ps(*[(200100 + i, SHELL, 0.0, 10, "S", f"/bin/worker {i}") for i in range(12)])
++        self.assertEqual(self.row("12 copies%")[1], "Claude session Blue in /w/app: 12")
++        self.assertEqual([p["command"] for p in self.detail("12 copies%")["processes"]][:2], ["/bin/worker 0", "/bin/worker 1"])
++        self.assertEqual(self.origin("12 copies%")["process"]["parents"], ["zsh", "claude"])
++
++    def test_load_says_who(self):
++        self.ps((NODE, SHELL, 180.0, 10, "R", "node x.js"), (CHILD, 1, 40.0, 10, "R", "/bin/other"))
++        self.e.episode("load", True, "warn", "Load", "Slow.", {"loadavg": [99]}, by=2)
++        self.assertEqual(self.row("Load")[1], "Slow. Most used by Claude session Blue in /w/app: 180%, other: 40%.")
++        top = self.detail("Load")["largest processes"][0]
++        self.assertEqual((top["CPU %"], top["command"], len(top["parents, nearest first"])), (180, "node x.js", 2))
++
++    def test_a_high_load_at_the_start_waits_for_the_first_process_list(self):
++        with mock.patch.object(G.os, "getloadavg", return_value=(9999, 1, 1)):
++            self.e.rows = []
++            self.e.anomalies()
++            self.assertIsNone(self.row("Load average%"))
++            self.ps((NODE, SHELL, 180.0, 10, "R", "node x.js"))
++        self.assertIn("Most used by Claude session Blue in /w/app: 180%", self.row("Load average%")[1])
++
++    def test_a_closed_port_still_says_whose_it_was(self):
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node server.js"))
++        self.e.on_lsof("p1\ncother\nn*:1\n")  # the first look is the baseline
++        self.e.on_lsof(f"p1\ncother\nn*:1\np{NODE}\ncnode\nn*:8080\n")
++        self.assertEqual(self.detail("Installed listening port node%")["process"]["command"], "node server.js")
++        self.ps()
++        self.e.ledger.live.clear(), self.e.ledger.old.clear(), self.e.ledger.past.clear()  # even after a restart of Guardian
++        self.e.on_lsof("p1\ncother\nn*:1\n")
++        self.assertEqual(self.detail("Removed listening port node%")["process"]["command"], "node server.js")
++        self.assertEqual(self.origin("Removed listening port node%")["claude"], TOP)
++        self.assertEqual(self.row("Removed listening port node%")[1], "node server.js · started by zsh ← claude")
++
++    def test_ended_ones_outlast_the_ten_minutes_between_two_looks(self):
++        led, t = ledger.Ledger(), time.time()
++        for i in range(15000):  # 22 a second, for 11 minutes
++            led.add(100000 + i, {"ppid": 1, "start": t + i / 22, "name": "x", "exe": None, "cmd": f"x {i}", "folder": "/w"})
++            led.end(100000 + i, t + i / 22)
++        self.assertEqual(led.find(100000, t)["cmd"], "x 0")
++        led.add(1, {"ppid": 0, "start": t, "name": "y", "exe": None, "cmd": "y", "folder": None})
++        led.end(1, t + 2 * ledger.KEEP)
++        self.assertEqual(([r["pid"] for r in led.old], list(led.past)), ([1], [1]))
++
++    def test_what_is_known_survives_a_restart(self):
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: f304ec86-cb38-4347-8b68-ad4d04d7553b]"))
++        for i, p in enumerate((CLAUDE, SHELL, NODE)):
++            self.e.ledger.live[p]["start"] = 1000.0 + i
++        self.e.life.session_above(NODE)
++        self.e.on_ps(f"{NODE} 1 0.0 10 S node x.js")  # its parents have ended
++        path = os.path.join(self.home, "p.json")
++        self.e.ledger.save(path)
++        self.assertNotIn("hunter2", open(path).read())
++        led = self.e.ledger = ledger.Ledger()
++        led.add(NODE, {"ppid": 1, "start": 1002.0, "name": "node", "exe": None, "cmd": "node x.js", "folder": None})
++        led.load(path)
++        self.assertEqual([r["name"] for r in led.chain(led.find(NODE))], ["node", "zsh", "claude"])
++        self.assertEqual(self.e.life.session_above(NODE), TOP)
++        led = ledger.Ledger()
++        led.add(NODE, {"ppid": 1, "start": 5000.0, "name": "other", "exe": None, "cmd": "other", "folder": None})  # the number is another's now
++        led.load(path)
++        self.assertEqual([r["cmd"] for r in led.chain(led.find(NODE))], ["other"])
++        for bad in ("", "[]", '{"v": 1}', '{"v": 2, "at": 1}\n[1]', '{"v": 2, "at": 1}\n{'):
++            ledger.Ledger().load(self.file("bad.json", text=bad))
++
++    def test_a_crash_is_read_at_a_regular_look_with_its_process(self):
++        d = os.path.join(self.home, "reports")
++        os.makedirs(d)
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node server.js"))
++        with mock.patch.object(G.Engine, "CRASH_DIRS", (d,)):
++            self.file("reports", "old.ips", text="x")
++            self.e.crash_reports()
++            self.ps()  # it has ended
++            os.rename(self.report(), os.path.join(d, "node-1.ips"))
++            self.e.crash_reports()
++        self.assertEqual(self.row("%node-1.ips")[1], "node server.js · started by zsh ← claude")
++        self.assertEqual(self.origin("%node-1.ips")["claude"], TOP)
++
++    def test_a_half_written_report_is_read_again(self):
++        d = os.path.join(self.home, "reports")
++        os.makedirs(d)
++        self.e.later = []
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node server.js"))
++        with mock.patch.object(G.Engine, "CRASH_DIRS", (d,)):
++            self.file("reports", "old.ips", text="x")
++            self.e.crash_reports()
++            whole = open(self.report()).read()
++            self.file("reports", "node-1.ips", text=whole[:80])
++            self.e.crash_reports()
++            self.assertIsNone(self.row("%node-1.ips"))
++            self.file("reports", "node-1.ips", text=whole)
++            self.e.later.pop()[1]()
++        self.assertIn("call stack of the crashed thread", self.detail("%node-1.ips"))
++
++    def test_the_loop_reads_a_new_report_within_seconds(self):
++        d, e = os.path.join(self.home, "reports"), self.e
++        os.makedirs(d), os.makedirs(G.REQ, exist_ok=True)
++        t = time.time()
++        e.dirty_at, e.last_dirty, e.later, e.held, e.watched, e.sweep_at, e.swept, e.log_ok = 0, 0, [], {}, {}, t, t, t
++        e.life.fds, e.life.docker, e.job_cpu, e.write_status, e.life.tick = {}, None, {}, mock.Mock(), mock.Mock()
++        e.due = {"light": t + 900, "sweep": t + 900, "slow": t + 900, "life": t + 900}  # no regular look comes to its help
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node server.js"))
++        e.ledger.live[NODE]["start"] = 1.0
++        e.ledger.scan = mock.Mock()
++        with mock.patch.object(G.Engine, "CRASH_DIRS", (d,)), mock.patch.object(G, "LIGHT", 1):  # so that it notices its end
++            self.file("reports", "old.ips", text="x")
++            e.crash_reports()
++            whole = open(self.report()).read()
++            threading.Timer(0.5, lambda: self.file("reports", "node-1.ips", text=whole)).start()
++            e.started = t - 86400 + 8  # the loop ends by itself after 8 s
++            e.loop()
++            [os.close(f) for f in e.crash_fds]
++        self.assertEqual(self.detail("%node-1.ips")["process"]["command"], "node server.js")
++
++    def test_a_new_engine_waits_for_one_that_is_stopping(self):
++        def holder(beat):
++            with open(G.STATUS, "w") as f:
++                json.dump({"beat": beat}, f)
++            fd = os.open(G.LOCK, os.O_RDWR | os.O_CREAT, 0o600)
++            G.fcntl.flock(fd, G.fcntl.LOCK_EX)
++            return fd
++        mine = os.open(G.LOCK, os.O_RDWR | os.O_CREAT, 0o600)
++        self.addCleanup(os.close, mine)
++        old = holder(5)
++        self.assertFalse(G.wait_for_lock(mine))  # one that runs: the second gives way at once
++        os.close(old)
++        old = holder(0)
++        threading.Timer(0.7, os.close, (old,)).start()
++        t = time.time()
++        self.assertTrue(G.wait_for_lock(mine))
++        self.assertGreater(time.time() - t, 0.5)
++        with mock.patch.object(G.subprocess, "Popen") as start:
++            for beat, starts in ((5, 0), (0, 1)):  # `ensure` while the lock is held
++                with open(G.STATUS, "w") as f:
++                    json.dump({"beat": beat}, f)
++                start.reset_mock()
++                with mock.patch("builtins.print"):
++                    G.main(["ensure"])
++                self.assertEqual(start.call_count, starts, beat)
++
++    def test_a_deleted_project_is_news(self):
++        a, b = os.path.join(self.home, "a"), os.path.join(self.home, "b")
++        os.makedirs(a), os.makedirs(b)
++        def look(projects, items):
++            self.e.projects = projects
++            self.e.new_projects({"proj.deps": items})
++            self.e.diff("proj.deps", "dep", "package", "info", items)
++        look([a, b], {"a: x": ("1", None), "b: x": ("1", None)})
++        os.rmdir(b)
++        look([a], {"a: x": ("1", None)})
++        self.assertIsNotNone(self.row("Removed dep b: x"))
++
++    def test_a_project_newly_watched_is_not_news(self):
++        a, b = {"a: x": ("1", None)}, {"b: x": ("1", None), "b: y": ("1", None)}
++        self.enterContext(mock.patch.object(G.os.path, "isdir", return_value=True))
++        def look(projects, items):
++            self.e.projects = projects
++            self.e.new_projects({"proj.deps": items})
++            self.e.diff("proj.deps", "dep", "package", "info", items)
++            return [r[0] for r in self.con.execute("SELECT title FROM events ORDER BY id")]
++        self.assertEqual(look(["/w/a"], a), [])
++        self.assertEqual(look(["/w/a", "/w/b"], {**a, **b}), [])
++        self.assertEqual(look(["/w/a", "/w/b"], {**a, **b, "b: z": ("1", None)}), ["Installed dep b: z 1"])
++        self.assertEqual(look(["/w/a"], a), ["Installed dep b: z 1"])
++        self.assertEqual(look(["/w/a"], {}), ["Installed dep b: z 1", "Removed dep a: x"])
++
++    def report(self, **over):
++        d = {"pid": NODE, "procName": "node", "procPath": "/opt/bin/node", "parentPid": SHELL, "parentProc": "zsh", "captureTime": time.strftime("%Y-%m-%d %H:%M:%S.0 +0000", time.gmtime()),
++             "exception": {"signal": "SIGSEGV"}, "faultingThread": 1, "usedImages": [{"name": "node"}, {"name": "libx.dylib"}],
++             "threads": [{}, {"frames": [{"imageIndex": 1, "symbol": "x_free", "symbolLocation": 8}, {"imageIndex": 0, "imageOffset": 255}]}], **over}
++        return self.file("r.ips", text="{}\n" + json.dumps(d))
++
++    def test_a_crash_report_gives_process_and_call_stack(self):
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node server.js"))
++        origin, d = self.e.crash_facts(self.report())
++        self.assertEqual((d["process"]["command"], origin["claude"]), ("node server.js", TOP))
++        self.assertEqual(d["call stack of the crashed thread"], ["libx.dylib  x_free + 8", "node  0xff"])
++        origin, d = self.e.crash_facts(self.report(pid=299999))  # too short-lived to be known: its parent is
++        self.assertEqual((d["process"]["command"], origin["process"]["parents"]), ("/opt/bin/node", ["zsh", "claude"]))
++        for bad in ("", "{}", "{}\n[1]", "{}\n{\"pid\": \"x\"}"):
++            self.assertEqual(self.e.crash_facts(self.file("bad.ips", text=bad)), ({}, {}))
++
++    def test_a_secret_on_a_command_line_is_masked(self):
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: f304ec86-cb38-4347-8b68-ad4d04d7553b]"))
++        self.e.event("warn", "anomaly", "test", "Secret", "", {"pid": NODE})
++        self.assertNotIn("hunter2", self.everything())
++
++    def test_odd_origins_do_not_lose_the_event(self):
++        for o in ({"process": "x"}, {"process": None}, {"process": {"pid": "7"}}):
++            self.e.event("info", "x", "x", "odd", "", None, origin=o)
++        self.assertEqual(self.con.execute("SELECT count(*) FROM events WHERE title='odd'").fetchone()[0], 3)
++
++
++@unittest.skipUnless(sys.platform == "darwin", "reads this Mac's own processes")
++class Real(unittest.TestCase):
++    def test_a_real_process_is_known_after_its_end_and_its_parents_end(self):
++        led = ledger.Ledger()
++        led.scan()
++        p = subprocess.Popen(["/bin/sh", "-c", "/bin/sleep 1 & wait"], cwd="/usr/lib")
++        self.addCleanup(p.wait)
++        time.sleep(0.4)
++        led.scan()
++        kid = next(r for r in led.live.values() if r["cmd"] == "/bin/sleep 1" and r["ppid"] == p.pid)
++        time.sleep(1)
++        led.scan()  # the shell is a zombie now, the sleep is gone
++        self.assertEqual(led.text(led.find(p.pid)), "/bin/sh -c /bin/sleep 1 & wait")
++        self.assertEqual([r["pid"] for r in led.chain(led.find(kid["pid"]))[:3]], [kid["pid"], p.pid, os.getpid()])
++        self.assertEqual((led.where(kid), bool(kid["end"])), ("/usr/lib", True))
++        self.assertAlmostEqual(kid["start"], time.time() - 1.4, delta=5)
++
++    def test_it_keeps_looking_while_the_engine_is_busy(self):
++        led = ledger.Ledger()
++        led.scan()
++        with mock.patch.object(ledger, "EVERY", 0.2):
++            led.start()
++            self.addCleanup(led.stop)
++            p = subprocess.Popen(["/bin/sleep", "1.5"])
++            end, n = time.time() + 2.5, 0
++            while time.time() < end:  # work that never lets go, and readers meanwhile
++                n += sum(len(led.chain(r)) for r in [led.find(p.pid)] if r)
++            p.wait()
++            time.sleep(0.5)
++        rec = led.find(p.pid)
++        self.assertEqual((rec["cmd"], bool(rec["end"]), n > 0), ("/bin/sleep 1.5", True, True))
++        self.assertLess(led.gap, 2)
++
++    def test_one_first_seen_after_its_end_has_its_name_and_parent(self):
++        p = subprocess.Popen(["/usr/bin/true"])
++        time.sleep(0.3)
++        led = ledger.Ledger()
++        led.scan()
++        rec = led.find(p.pid)
++        self.assertEqual((rec["name"], rec["up"]["pid"]), ("true", os.getpid()))
++        self.assertTrue(led.text(rec).startswith("true (it had ended"))
++        p.wait()
++
++
++if __name__ == "__main__":
++    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_lifecycle.py b/over9k/mods/over9k/guardian/tests/test_lifecycle.py
 new file mode 100644
 index 0000000..c7f2e06
@@ -7947,10 +8995,10 @@ index 0000000..c0bdaf9
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_origin_processes.py b/over9k/mods/over9k/guardian/tests/test_origin_processes.py
 new file mode 100644
-index 0000000..e829536
+index 0000000..8338a56
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_origin_processes.py
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,138 @@
 +"""Origins of events about processes: load, writes, sessions, apps, kills. Synthetic data only.
 +
 +Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_origin_processes.py
@@ -8043,7 +9091,7 @@ index 0000000..e829536
 +        eid, origin = self.last("Claude session resumed%")
 +        self.assertEqual(origin["claude"]["session_id"], A)
 +        summary, detail = self.con.execute("SELECT summary, detail FROM events WHERE id=?", (eid,)).fetchone()
-+        self.assertEqual(summary, "it had been left with /clear or /resume 0 min before")
++        self.assertEqual(summary, "it had been left with /clear or /resume 0 min before · /opt/bin/claude --resume")
 +        self.assertIn("\"previous end event\": null", detail)  # nothing had ended; redaction leaves no valid JSON to parse
 +
 +    def test_a_file_of_another_process_is_not_read(self):
@@ -8080,9 +9128,10 @@ index 0000000..e829536
 +        self.ps()
 +        self.assertEqual(self.burst(SHELL, "zsh"), {"process": {"pid": SHELL, "name": "zsh", "parents": ["claude"]}, "claude": TOP})
 +        self.assertEqual(self.burst(200050, "pkill"), {"process": {"pid": 200050, "name": "pkill"}})  # too short-lived for ps
-+        self.e.mon.procs[200060] = (SHELL, "/usr/bin/other")  # the pid belongs to another program by now
++        self.ps((200060, SHELL, 0.0, 10, "S", "/usr/bin/other"))  # the pid belongs to another program by now
 +        self.assertEqual(self.burst(200060, "pkill"), {"process": {"pid": 200060, "name": "pkill"}})
-+        self.e.mon.gone.append((time.time(), 200070, SHELL, "/usr/bin/killer -9 x", 1))
++        self.ps((200070, SHELL, 0.0, 10, "S", "/usr/bin/killer -9 x"))
++        self.ps()  # it has ended
 +        self.assertEqual(self.burst(200070, "killer"), {"process": {"pid": 200070, "name": "killer", "parents": ["zsh", "claude"]}, "claude": TOP})
 +
 +
