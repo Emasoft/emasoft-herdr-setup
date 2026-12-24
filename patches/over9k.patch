@@ -689,130 +689,191 @@ index fba3647..2f49daf 100644
      for term, info in found.items():
          dest = os.path.join(OUT, f"{term}.json")
          text = json.dumps(info, separators=(",", ":"))
-diff --git a/over9k/mods/over9k/claude-statusline.sh.new b/over9k/mods/over9k/claude-statusline.sh.new
-new file mode 100644
-index 0000000..892b95d
---- /dev/null
-+++ b/over9k/mods/over9k/claude-statusline.sh.new
-@@ -0,0 +1,118 @@
-+#!/bin/sh
-+# Over9k's optional Claude Code status line (Options › Session footers › Claude Code;
-+# off unless you turn it on). It shows a line under the prompt: model and effort,
-+# context used, how long the prompt cache lasts (a red "exp." once it's out), and
-+# the 5-hour and weekly limits as coloured percents with time to reset. It also
-+# saves those limits (~/.cache/over9k/usage/claude.json), or that it's billed by
-+# use, for Over9k's usage rows: Claude Code gives them to nothing else. Agent details don't need it (claude-info.py reads Claude Code's
-+# own files). Needs jq.
-+[ -x /usr/bin/cygpath ] && command -v jq >/dev/null 2>&1 && jq() { command jq -b "$@"; } # Windows: jq.exe ends its lines with CR LF, and $(...) would keep the CR
-+in=$(cat)
-+# Every open session draws this line again every few seconds, idle ones too, and a
-+# full draw starts about 30 processes (0.2 s of CPU). So the last line is kept per
-+# session and shown again: for 60 s while the transcript is unchanged, for 5 s while
-+# it grows, never once the model or the effort differs. The cuts below and -nt start
-+# no process.
-+id='' tpq='' key='' kept='' now=$(date +%s)
+diff --git a/over9k/mods/over9k/claude-statusline.sh b/over9k/mods/over9k/claude-statusline.sh
+index 9abc840..e858d31 100644
+--- a/over9k/mods/over9k/claude-statusline.sh
++++ b/over9k/mods/over9k/claude-statusline.sh
+@@ -6,71 +6,53 @@
+ # saves those limits (~/.cache/over9k/usage/claude.json), or that it's billed by
+ # use, for Over9k's usage rows: Claude Code gives them to nothing else. Agent details don't need it (claude-info.py reads Claude Code's
+ # own files). Needs jq.
++#
++# Every open session runs this every 5 seconds, idle ones too. With 30 sessions, the
++# programs it starts were a third of all those started on the computer. So keep them
++# few: what the shell can do by itself is not given to a program.
+ [ -x /usr/bin/cygpath ] && command -v jq >/dev/null 2>&1 && jq() { command jq -b "$@"; } # Windows: jq.exe ends its lines with CR LF, and $(...) would keep the CR
+-in=$(cat)
+-# When the prompt cache runs out (seconds since 1970): the last reply's time plus
+-# its cache lifetime (1 hour or 5 minutes, from what the last write used).
+-cache=null last=null
+-tp=$(printf '%s' "$in" | jq -r --argjson cache "$cache" '.transcript_path // empty')
+-if [ -f "$tp" ]; then
+-  cache=$(tail -n 400 "$tp" | jq -sc '[.[] | select(.type == "assistant" and .message.usage)]
+-    | if length == 0 then null else
+-        (last.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdate) as $at
+-        | ([.[].message.usage.cache_creation // {}
+-            | if (.ephemeral_1h_input_tokens // 0) > 0 then 3600
+-              elif (.ephemeral_5m_input_tokens // 0) > 0 then 300 else empty end] | last // 300) as $ttl
+-        | $at + $ttl end' 2>/dev/null) || cache=null
+-  [ -n "$cache" ] || cache=null
+-  # When it last replied (seconds), for the "3m" by its row in Herdr.
+-  last=$(tail -n 400 "$tp" | jq -sc '[.[] | select(.type == "assistant")] | if length == 0 then null else last.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdate end' 2>/dev/null) || last=null
+-  [ -n "$last" ] || last=null
++nl='
++'
++in=
++while IFS= read -r part || [ -n "$part" ]; do in="$in$part "; done
++now=$(date +%s)
++# The last line is kept per session and shown again: for 60 s while the transcript is
++# unchanged, for 15 s while it grows, never once the model or the effort differs.
++id='' tp='' key='' kept=''
 +case $in in *'"session_id":"'*) id=${in#*'"session_id":"'}; id=${id%%'"'*} ;; esac
-+case $in in *'"transcript_path":"'*) tpq=${in#*'"transcript_path":"'}; tpq=${tpq%%'"'*} ;; esac
++case $in in *'"transcript_path":"'*) tp=${in#*'"transcript_path":"'}; tp=${tp%%'"'*} ;; esac
 +case $in in *'"display_name":"'*) key=${in#*'"display_name":"'}; key=${key%%'"'*} ;; esac
-+case $in in *'"level":"'*) e=${in#*'"level":"'}; key="$key ${e%%'"'*}" ;; esac
-+case $id in ''|*[!A-Za-z0-9-]*) ;; *) kept="$HOME/.cache/over9k/statusline/$id" ;; esac
++case $in in *'"level":"'*) part=${in#*'"level":"'}; key="$key ${part%%'"'*}" ;; esac
++# A path with an escape in it (Windows: C:\\Users), or JSON written with spaces: jq reads it.
++case $tp in ''|*\\*) tp=$(printf '%s\n' "$in" | jq -r '.transcript_path // empty' 2>/dev/null) || tp= ;; esac
++s="$HOME/.cache/over9k/statusline" u="$HOME/.cache/over9k/usage"
++case $id in ''|*[!A-Za-z0-9-]*) id= ;; *) kept="$s/$id" ;; esac
 +if [ -n "$kept" ] && [ -f "$kept" ]; then
-+  keep=60
-+  if [ ! -f "$tpq" ] || [ "$tpq" -nt "$kept" ]; then keep=5; fi
-+  { IFS= read -r at; IFS= read -r was; IFS= read -r line; } < "$kept"
++  at='' was='' line='' end=''
++  { IFS= read -r at; IFS= read -r was; IFS= read -r line; IFS= read -r end; } < "$kept"
 +  case $at in ''|*[!0-9]*) at=0 ;; esac
-+  if [ "$was" = "$key" ] && [ $((now - at)) -ge 0 ] && [ $((now - at)) -lt "$keep" ]; then
++  keep=60
++  if [ ! -f "$tp" ] || [ "$tp" -nt "$kept" ]; then keep=15; fi
++  # "end": a file cut short is not shown.
++  if [ "$end" = end ] && [ "$was" = "$key" ] && [ $((now - at)) -ge 0 ] && [ $((now - at)) -lt "$keep" ]; then
 +    printf '%s\n' "$line"
 +    exit 0
 +  fi
-+fi
-+# When the prompt cache runs out (seconds since 1970): the last reply's time plus
-+# its cache lifetime (1 hour or 5 minutes, from what the last write used).
-+cache=null last=null
-+tp=$(printf '%s' "$in" | jq -r --argjson cache "$cache" '.transcript_path // empty')
-+if [ -f "$tp" ]; then
-+  cache=$(tail -n 400 "$tp" | jq -sc '[.[] | select(.type == "assistant" and .message.usage)]
-+    | if length == 0 then null else
-+        (last.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdate) as $at
-+        | ([.[].message.usage.cache_creation // {}
-+            | if (.ephemeral_1h_input_tokens // 0) > 0 then 3600
-+              elif (.ephemeral_5m_input_tokens // 0) > 0 then 300 else empty end] | last // 300) as $ttl
-+        | $at + $ttl end' 2>/dev/null) || cache=null
-+  [ -n "$cache" ] || cache=null
-+  # When it last replied (seconds), for the "3m" by its row in Herdr.
-+  last=$(tail -n 400 "$tp" | jq -sc '[.[] | select(.type == "assistant")] | if length == 0 then null else last.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdate end' 2>/dev/null) || last=null
-+  [ -n "$last" ] || last=null
-+fi
-+# Claude's limits for the sidebar's usage section (over9k-usage), when it has them.
-+u="$HOME/.cache/over9k/usage"; mkdir -p "$u"
-+# Claude billed by use (a cloud, an API key) has no plan limits: say which, and the
-+# usage rows work out its cost (over9k-usage's api-cost.py).
-+api=
-+case "${CLAUDE_CODE_USE_BEDROCK:-}" in ""|0|false) ;; *) api=Bedrock ;; esac
-+case "${CLAUDE_CODE_USE_VERTEX:-}" in ""|0|false) ;; *) api=Vertex ;; esac
-+case "${CLAUDE_CODE_USE_FOUNDRY:-}" in ""|0|false) ;; *) api=Foundry ;; esac
-+[ -n "$api" ] || ! printf '%s' "$in" | jq -e '.model.id // "" | test("(^|[.:/])anthropic\\.|arn:aws:bedrock")' >/dev/null 2>&1 || api=Bedrock
+ fi
+-# Claude's limits for the sidebar's usage section (over9k-usage), when it has them.
+-u="$HOME/.cache/over9k/usage"; mkdir -p "$u"
++[ -d "$u" ] || mkdir -p "$u"
++[ -d "$s" ] || mkdir -p "$s"
+ # Claude billed by use (a cloud, an API key) has no plan limits: say which, and the
+ # usage rows work out its cost (over9k-usage's api-cost.py).
+ api=
+ case "${CLAUDE_CODE_USE_BEDROCK:-}" in ""|0|false) ;; *) api=Bedrock ;; esac
+ case "${CLAUDE_CODE_USE_VERTEX:-}" in ""|0|false) ;; *) api=Vertex ;; esac
+ case "${CLAUDE_CODE_USE_FOUNDRY:-}" in ""|0|false) ;; *) api=Foundry ;; esac
+-[ -n "$api" ] || ! printf '%s' "$in" | jq -e '.model.id // "" | test("(^|[.:/])anthropic\\.|arn:aws:bedrock")' >/dev/null 2>&1 || api=Bedrock
+-# An API key: a cost and no limits, and no Claude login. A subscription reports a
+-# cost too, and has no limits until a session's first reply (after /clear or a
+-# resume), so one that's logged in (oauthAccount in .claude.json) is never taken for it.
+-[ -n "$api" ] || jq -e '.oauthAccount' "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" >/dev/null 2>&1 || ! printf '%s' "$in" | jq -e '.rate_limits == null and (.cost.total_cost_usd // 0) > 0' >/dev/null 2>&1 || api=API
+-[ -z "$api" ] || printf '{"at":%s,"api":"%s"}\n' "$(date +%s)" "$api" > "$u/claude.json"
+-# Every session saves here, each with the limits of its own last reply: one that
+-# sits idle still has last hour's, and would put them back every time its line is
+-# drawn. So a limit is only replaced by one further on: a later window, or the
+-# same window (resets within a minute of it) with as much used or more. One this
+-# session doesn't have stays while its window runs.
+-# One session at a time reads and writes it (the others skip this turn: their
+-# line is drawn again in a few seconds); a lock left by one cut short goes a minute on.
+-lock="$u/claude.json.lock"
+-find "$lock" -maxdepth 0 -mmin +1 -exec rmdir {} + 2>/dev/null
+-if mkdir "$lock" 2>/dev/null; then
+-  trap 'rmdir "$lock" 2>/dev/null' EXIT
+-  trap 'exit 1' HUP INT TERM
+-  old=$(jq -c 'select(type == "object")' "$u/claude.json" 2>/dev/null) || old=
+-  [ -n "$old" ] || old=null
+-  printf '%s' "$in" | jq -ce --argjson old "$old" '
+-    def further($new; $was):
+-      if ($was | type) != "object" or ($was.resets_at // 0) <= now then $new
+-      elif ($new | type) != "object" then $was
+-      elif ($new.resets_at // 0) > ($was.resets_at // 0) + 60 then $new
+-      elif ($new.resets_at // 0) < ($was.resets_at // 0) - 60 then $was
+-      elif ($new.used_percentage // 0) >= ($was.used_percentage // 0) then $new
+-      else $was end;
+-    select(.rate_limits != null)
+-    | {at: (now | floor), five_hour: further(.rate_limits.five_hour; $old.five_hour), seven_day: further(.rate_limits.seven_day; $old.seven_day)}' \
+-    > "$u/claude.json.$$" 2>/dev/null && mv "$u/claude.json.$$" "$u/claude.json" || rm -f "$u/claude.json.$$"
+-  rmdir "$lock" 2>/dev/null; trap - EXIT
+-fi
+-# The line shows the limits as saved (the furthest any session has seen), not
+-# this session's own, which may be an hour old.
+-saved=$(jq -c 'select(type == "object" and (has("api") | not))' "$u/claude.json" 2>/dev/null) || saved=
+-[ -n "$saved" ] || saved=null
+-printf '%s' "$in" | jq -r --argjson cache "$cache" --argjson saved "$saved" '
++saved=
++[ ! -f "$u/claude.json" ] || IFS= read -r saved < "$u/claude.json"
++# One jq for everything. It reads, a line each: the input, the saved limits, the end of
++# the transcript. It answers, a line each: the limits to save (empty: nothing new),
++# "maybe" when it looks billed by an API key, the status line, and a dot.
++out=$({ printf '%s\n%s\n' "$in" "$saved"; [ ! -f "$tp" ] || tail -n 400 "$tp"; } | jq -nrR --arg api "$api" '
+   def left: (. - now) as $s | if $s <= 0 then "now"
+     elif $s < 3600 then "\($s / 60 | floor)m"
+     elif $s < 86400 then "\($s / 3600 | floor)h \($s % 3600 / 60 | floor)m"
+@@ -82,11 +64,61 @@ printf '%s' "$in" | jq -r --argjson cache "$cache" --argjson saved "$saved" '
+   def dim: "\u001b[2m\(.)\u001b[0m";
+   # A limit: its label, the used % coloured, and the time to reset dimmed.
+   def show($name): "\($name) \(.used_percentage | pct) " + ("· \(.resets_at | left)" | dim);
+-  [ ([.model.display_name, .effort.level] | map(select(. != null)) | join(" · ") | select(. != "")),
+-    (.context_window | select(.used_percentage != null)
+-      | "context \(.used_percentage | pct) "
+-        + ("(\((.current_usage | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)) | tokens)/\(.context_window_size | tokens))" | dim)),
+-    ($cache | select(. != null) | if . > now then "cache " + ("\(left)" | dim) else "cache \u001b[31mexp.\u001b[0m" end),
+-    (select(.rate_limits != null) | ($saved.five_hour // .rate_limits.five_hour) // empty | select((.resets_at // 0) > now) | show("5h")),
+-    (select(.rate_limits != null) | ($saved.seven_day // .rate_limits.seven_day) // empty | select((.resets_at // 0) > now) | show("week")) ]
+-  | join("   ")'
++  # Every session saves the limits of its own last reply: one that sits idle still has
++  # those of an hour ago, and would put them back every time its line is drawn. So a
++  # limit is only replaced by one further on: a later window, or the same window (resets
++  # within a minute of it) with as much used or more. One this session does not have
++  # stays while its window runs.
++  def further($new; $was):
++    if ($was | type) != "object" or ($was.resets_at // 0) <= now then $new
++    elif ($new | type) != "object" then $was
++    elif ($new.resets_at // 0) > ($was.resets_at // 0) + 60 then $new
++    elif ($new.resets_at // 0) < ($was.resets_at // 0) - 60 then $was
++    elif ($new.used_percentage // 0) >= ($was.used_percentage // 0) then $new
++    else $was end;
++  (input | fromjson) as $in
++  | ((input | fromjson? // null) | if type == "object" then . else null end) as $file
++  # When the prompt cache runs out (seconds since 1970): the last reply plus its cache
++  # lifetime (1 hour or 5 minutes, from what the last write used).
++  | (reduce (inputs | select(contains("\"usage\"")) | fromjson? | select(type == "object" and .type == "assistant" and .message.usage)) as $r
++      ({at: null, ttl: 300};
++        .at = $r.timestamp
++        | ($r.message.usage.cache_creation // {}) as $w
++        | if ($w.ephemeral_1h_input_tokens // 0) > 0 then .ttl = 3600
++          elif ($w.ephemeral_5m_input_tokens // 0) > 0 then .ttl = 300 else . end)
++      | .ttl as $ttl | (.at | strings | sub("\\.[0-9]+Z$"; "Z") | fromdate? | . + $ttl) // null) as $cache
++  | (if $api != "" then $api elif ($in.model.id // "" | test("(^|[.:/])anthropic\\.|arn:aws:bedrock")) then "Bedrock" else "" end) as $api
++  | (if $api != "" or $file == null or ($file | has("api")) then null else $file end) as $was
++  | (if $in.rate_limits != null then
++        {five_hour: further($in.rate_limits.five_hour; $was.five_hour), seven_day: further($in.rate_limits.seven_day; $was.seven_day)}
++      elif $api != "" then {api: $api} else null end) as $new
++  | (if $new == null or ($file != null and ($file | del(.at)) == $new) then "" else {at: (now | floor)} + $new | tojson end),
++    (if $api == "" and $in.rate_limits == null and ($in.cost.total_cost_usd // 0) > 0 then "maybe" else "" end),
++    # The line shows the limits as saved (the furthest any session has seen), not only
++    # those of this session, which may be an hour old.
++    ([ ([$in.model.display_name, $in.effort.level] | map(select(. != null)) | join(" · ") | select(. != "")),
++      ($in.context_window | select(.used_percentage != null)
++        | "context \(.used_percentage | pct) "
++          + ("(\((.current_usage | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)) | tokens)/\(.context_window_size | tokens))" | dim)),
++      ($cache | select(. != null) | if . > now then "cache " + ("\(left)" | dim) else "cache \u001b[31mexp.\u001b[0m" end),
++      (select($in.rate_limits != null) | $new.five_hour // empty | select((.resets_at // 0) > now) | show("5h")),
++      (select($in.rate_limits != null) | $new.seven_day // empty | select((.resets_at // 0) > now) | show("week")) ]
++    | join("   ")),
++    "."' 2>/dev/null)
++case $out in *"$nl.") ;; *) exit 0 ;; esac # no jq, or input it cannot read: no line
++save=${out%%"$nl"*} out=${out#*"$nl"}
++maybe=${out%%"$nl"*} out=${out#*"$nl"}
++line=${out%"$nl."}
 +# An API key: a cost and no limits, and no Claude login. A subscription reports a
 +# cost too, and has no limits until a session's first reply (after /clear or a
 +# resume), so one that's logged in (oauthAccount in .claude.json) is never taken for it.
-+[ -n "$api" ] || jq -e '.oauthAccount' "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" >/dev/null 2>&1 || ! printf '%s' "$in" | jq -e '.rate_limits == null and (.cost.total_cost_usd // 0) > 0' >/dev/null 2>&1 || api=API
-+[ -z "$api" ] || printf '{"at":%s,"api":"%s"}\n' "$(date +%s)" "$api" > "$u/claude.json"
-+# Every session saves here, each with the limits of its own last reply: one that
-+# sits idle still has last hour's, and would put them back every time its line is
-+# drawn. So a limit is only replaced by one further on: a later window, or the
-+# same window (resets within a minute of it) with as much used or more. One this
-+# session doesn't have stays while its window runs.
-+# One session at a time reads and writes it (the others skip this turn: their
-+# line is drawn again in a few seconds); a lock left by one cut short goes a minute on.
-+lock="$u/claude.json.lock"
-+find "$lock" -maxdepth 0 -mmin +1 -exec rmdir {} + 2>/dev/null
-+if mkdir "$lock" 2>/dev/null; then
-+  trap 'rmdir "$lock" 2>/dev/null' EXIT
-+  trap 'exit 1' HUP INT TERM
-+  old=$(jq -c 'select(type == "object")' "$u/claude.json" 2>/dev/null) || old=
-+  [ -n "$old" ] || old=null
-+  printf '%s' "$in" | jq -ce --argjson old "$old" '
-+    def further($new; $was):
-+      if ($was | type) != "object" or ($was.resets_at // 0) <= now then $new
-+      elif ($new | type) != "object" then $was
-+      elif ($new.resets_at // 0) > ($was.resets_at // 0) + 60 then $new
-+      elif ($new.resets_at // 0) < ($was.resets_at // 0) - 60 then $was
-+      elif ($new.used_percentage // 0) >= ($was.used_percentage // 0) then $new
-+      else $was end;
-+    select(.rate_limits != null)
-+    | {at: (now | floor), five_hour: further(.rate_limits.five_hour; $old.five_hour), seven_day: further(.rate_limits.seven_day; $old.seven_day)}' \
-+    > "$u/claude.json.$$" 2>/dev/null && mv "$u/claude.json.$$" "$u/claude.json" || rm -f "$u/claude.json.$$"
-+  rmdir "$lock" 2>/dev/null; trap - EXIT
++if [ "$maybe" = maybe ]; then
++  case $saved in *'"api":"API"'*) ;; *) jq -e '.oauthAccount' "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" >/dev/null 2>&1 || save="{\"at\":$now,\"api\":\"API\"}" ;; esac
 +fi
-+# The line shows the limits as saved (the furthest any session has seen), not
-+# this session's own, which may be an hour old.
-+saved=$(jq -c 'select(type == "object" and (has("api") | not))' "$u/claude.json" 2>/dev/null) || saved=
-+[ -n "$saved" ] || saved=null
-+out=$(printf '%s' "$in" | jq -r --argjson cache "$cache" --argjson saved "$saved" '
-+  def left: (. - now) as $s | if $s <= 0 then "now"
-+    elif $s < 3600 then "\($s / 60 | floor)m"
-+    elif $s < 86400 then "\($s / 3600 | floor)h \($s % 3600 / 60 | floor)m"
-+    else "\($s / 86400 | floor)d \($s % 86400 / 3600 | floor)h" end;
-+  def pct: (if . >= 80 then "31" elif . >= 50 then "33" else "32" end) as $c
-+    | "\u001b[\($c)m\(round)%\u001b[0m";
-+  def tokens: if . >= 1000000 then "\(. / 100000 | round / 10)M" | sub("\\.0M$"; "M")
-+    elif . >= 1000 then "\(. / 1000 | round)k" else "\(.)" end;
-+  def dim: "\u001b[2m\(.)\u001b[0m";
-+  # A limit: its label, the used % coloured, and the time to reset dimmed.
-+  def show($name): "\($name) \(.used_percentage | pct) " + ("· \(.resets_at | left)" | dim);
-+  [ ([.model.display_name, .effort.level] | map(select(. != null)) | join(" · ") | select(. != "")),
-+    (.context_window | select(.used_percentage != null)
-+      | "context \(.used_percentage | pct) "
-+        + ("(\((.current_usage | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)) | tokens)/\(.context_window_size | tokens))" | dim)),
-+    ($cache | select(. != null) | if . > now then "cache " + ("\(left)" | dim) else "cache \u001b[31mexp.\u001b[0m" end),
-+    (select(.rate_limits != null) | ($saved.five_hour // .rate_limits.five_hour) // empty | select((.resets_at // 0) > now) | show("5h")),
-+    (select(.rate_limits != null) | ($saved.seven_day // .rate_limits.seven_day) // empty | select((.resets_at // 0) > now) | show("week")) ]
-+  | join("   ")')
-+printf '%s\n' "$out"
-+# Kept for the next draws: one small file per session (time, model and effort, line).
-+[ -n "$kept" ] || exit 0
-+[ -d "${kept%/*}" ] || mkdir -p "${kept%/*}"
-+printf '%s\n' "$now" "$key" "$out" > "$kept.$$" 2>/dev/null && mv -f "$kept.$$" "$kept"
++# Saved only when it changed. No lock: the file is replaced whole, and of two sessions
++# saving at once, the one further on saves again with its next full line. The new file
++# has the session's name, not a number per run: a run cut short leaves one at most.
++[ -z "$save" ] || { printf '%s\n' "$save" > "$u/claude.json.${id:-new}" && mv -f "$u/claude.json.${id:-new}" "$u/claude.json"; } 2>/dev/null
++printf '%s\n' "$line"
++[ -z "$kept" ] || printf '%s\n%s\n%s\nend\n' "$now" "$key" "$line" > "$kept" 2>/dev/null
++exit 0
 diff --git a/over9k/mods/over9k/closed-agents.js b/over9k/mods/over9k/closed-agents.js
 new file mode 100644
 index 0000000..d0cb8bb
@@ -8211,7 +8272,7 @@ index 0000000..9ca005a
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_ledger.py b/over9k/mods/over9k/guardian/tests/test_ledger.py
 new file mode 100644
-index 0000000..b8d1b5c
+index 0000000..6c31d1a
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_ledger.py
 @@ -0,0 +1,395 @@
@@ -8416,7 +8477,7 @@ index 0000000..b8d1b5c
 +        self.assertEqual(([r["pid"] for r in led.old], list(led.past)), ([1], [1]))
 +
 +    def test_what_is_known_survives_a_restart(self):
-+        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: f304ec86-cb38-4347-8b68-ad4d04d7553b]"))
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: 7bbe197b-c867-4bb2-ba4e-f78b73e37494]"))
 +        for i, p in enumerate((CLAUDE, SHELL, NODE)):
 +            self.e.ledger.live[p]["start"] = 1000.0 + i
 +        self.e.life.session_above(NODE)
@@ -8554,7 +8615,7 @@ index 0000000..b8d1b5c
 +            self.assertEqual(self.e.crash_facts(self.file("bad.ips", text=bad)), ({}, {}))
 +
 +    def test_a_secret_on_a_command_line_is_masked(self):
-+        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: f304ec86-cb38-4347-8b68-ad4d04d7553b]"))
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: 7bbe197b-c867-4bb2-ba4e-f78b73e37494]"))
 +        self.e.event("warn", "anomaly", "test", "Secret", "", {"pid": NODE})
 +        self.assertNotIn("hunter2", self.everything())
 +
