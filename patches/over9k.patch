@@ -1460,10 +1460,10 @@ index 0000000..beec408
 +}
 diff --git a/over9k/mods/over9k/guardian/README.md b/over9k/mods/over9k/guardian/README.md
 new file mode 100644
-index 0000000..245db5e
+index 0000000..6157841
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/README.md
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,213 @@
 +# Guardian
 +
 +The sidebar's third top tab (Sessions, Prompts, Guardian), macOS only. It keeps a searchable record of anomalies
@@ -1600,6 +1600,11 @@ index 0000000..245db5e
 +  disk-wearing writes, free-space changes over 1 GB with the writing processes and their parents, stuck
 +  processes, resources, agent tool-call errors, network, sleep and restarts, stale git locks).
 +- `profiler.py`: the count of an overload, stack samples, macOS performance reports, memory growth.
++- `diskuse.py`: where disk space went, read from the two files the app Bloodwork saves (`~/Library/Application Support/Bloodwork`,
++  or `BLOODWORK_DATA`): sizes of all folders below its root, and the places that tend to grow at every look. For
++  `evidence.py disk`, and `bloodwork-places.txt` in the evidence of a free-space event. No folder is scanned, and the
++  engine does nothing for it: about 2.5 s of CPU per `disk` on 2 million folders, only when someone asks. Bloodwork is
++  optional; a file in a format other than that of version 1.2.0 is refused.
 +- `evidence.py`: the redacting reader of the skill.
 +- `lifecycle.py`: process starts and exits, their causes, mass kills (`log show` of launchd), Claude transcripts
 +  (`/restart`, `/exit`), background and Desktop sessions, disk images, docker events. `apps.json`: the apps,
@@ -1643,6 +1648,8 @@ index 0000000..245db5e
 +- Projects are the folders of Herdr's open spaces (and `project_roots` in `checks.json`); venvs, lockfiles
 +  and `.claude` folders of other projects are not watched. uvx and `uv run --script` environments live in the
 +  uv cache and are not reported.
++- `evidence.py disk` knows only what Bloodwork indexes: one folder, the home folder unless set otherwise, so nothing on other
++  disks. The sizes are as old as its last save (3 hours seen; "index saved" tells), and it must be running to keep them current.
 +- Evidence folders are never deleted: they grow with the number of events (up to about 1 MB each).
 +- A user-level tool cannot receive Endpoint Security events (permission changes, login items added, every
 +  exec and file write): Endpoint Security needs root and an entitlement Apple grants on request.
@@ -2992,6 +2999,279 @@ index 0000000..a567efa
 +    import sys
 +    if sys.argv[1:] == ["mcp"]:
 +        print(json.dumps(mcp_servers(Gate()) or {}))
+diff --git a/over9k/mods/over9k/guardian/diskuse.py b/over9k/mods/over9k/guardian/diskuse.py
+new file mode 100644
+index 0000000..02213ad
+--- /dev/null
++++ b/over9k/mods/over9k/guardian/diskuse.py
+@@ -0,0 +1,267 @@
++"""What the disk map app Bloodwork (tools.needle.bloodwork) has recorded, read from its own saved files.
++
++Nothing is scanned: Bloodwork follows file events and saves what it knows, Guardian only reads that when asked.
++  index-*.bin   every folder below Bloodwork's root (the home folder, unless set otherwise) with its size, now and at
++                the baseline; saved at most once an hour, 3 hours were seen
++  places.bin    how big the places are that tend to grow (caches, temporary folders, hidden folders of the home
++                folder), at every look: each of the last 2 days (every 3 hours, or sooner after 3 GB), then one a day for a month
++Formats: store.blood and whereto.blood of Bloodwork 1.2.0. A file in another format is refused, never guessed at.
++"""
++import array, glob, os, struct, time
++
++INDEX_MAGIC, PLACES_MAGIC = b"LENSXS01", b"LENSWC01"
++HEADER, RECORD, NONE = 72, 40, 0xFFFFFFFF
++LEAST = 50_000_000  # a smaller change of a place is not listed (Bloodwork's own limit)
++# What a program makes again when it is gone. The outermost folder of such a name counts, with all that is in it.
++REMADE = {"node_modules": "packages", "target": "build files", "build": "build files", "dist": "build files", "DerivedData": "build files",
++          ".next": "build files", ".svelte-kit": "build files", ".venv": "Python packages", "venv": "Python packages", ".cache": "caches"}
++# Where coding agents and their tools keep things, below the home folder. Every ".claude*" folder of the home folder is added.
++AGENTS = (".codex", ".gemini", ".opencode", ".local/share/opencode", ".pi", ".cursor", ".agentlens", "Library/Application Support/Claude",
++          "Library/Developer/CoreSimulator/Devices", "Library/Developer/XcodeBuildMCP")
++
++
++class Unreadable(Exception):
++    pass
++
++
++def folder():
++    return os.environ.get("BLOODWORK_DATA") or os.path.expanduser("~/Library/Application Support/Bloodwork")
++
++
++def read(path):
++    try:
++        with open(path, "rb") as f:
++            return f.read()
++    except OSError as e:
++        raise Unreadable(f"Bloodwork's file {path} cannot be read ({e.strerror}). Is Bloodwork installed, and was it opened once?")
++
++
++class Index:
++    """Bloodwork's folder tree. Folders are numbers, 0 is the root."""
++
++    def __init__(self, path):
++        raw = read(path)
++        try:
++            self.saved = os.stat(path).st_mtime
++            self.based, root, n, names, live = struct.unpack_from("<5q", raw, 32)
++            dirs = HEADER + root
++            self.names_at = dirs + n * RECORD
++            if raw[:8] != INDEX_MAGIC or len(raw) != self.names_at + names:
++                raise Unreadable(f"{path} is not an index of the format Guardian knows (Bloodwork 1.2.0)")
++            self.root, self.raw = raw[HEADER:dirs].decode("utf-8", "replace"), raw
++            q, i = array.array("q"), array.array("I")
++            q.frombytes(raw[dirs:self.names_at])
++            i.frombytes(raw[dirs:self.names_at])
++            self.size, self.base = q[0::5], q[1::5]
++            self.up, self.first, self.next, self.files = i[4::10], i[5::10], i[6::10], i[7::10]
++            self.name_len = array.array("B", (x & 255 for x in i[8::10]))
++            del q, i
++            self.name_at, at = array.array("I", bytes(4 * n)), 0
++            for k, x in enumerate(self.name_len):
++                self.name_at[k] = at
++                at += x
++            # The file has each folder's own size: add up from the leaves.
++            order, first, after = [0], self.first, self.next  # plain loops here and in remade(): there are millions of folders
++            for k in order:
++                k = first[k]
++                while k != NONE:
++                    order.append(k)
++                    k = after[k]
++                    if len(order) > live:
++                        raise Unreadable(f"{path} is damaged: its folders do not form a tree")
++            size, files, up = self.size, self.files, self.up
++            for k in reversed(order[1:]):
++                size[up[k]] += size[k]
++                files[up[k]] += files[k]
++        except (struct.error, IndexError, ValueError, OverflowError, OSError) as e:
++            raise Unreadable(f"{path} is damaged ({e})")
++
++    def kids(self, k):
++        k = self.first[k]
++        while k != NONE:
++            yield k
++            k = self.next[k]
++
++    def name(self, k):
++        at = self.names_at + self.name_at[k]
++        return self.raw[at:at + self.name_len[k]].decode("utf-8", "replace")
++
++    def path(self, k):
++        parts = []
++        while k:
++            parts.append(self.name(k))
++            k = self.up[k]
++        return "/".join([self.root.rstrip("/"), *reversed(parts)]) or "/"
++
++    def find(self, path):
++        """The number of a folder, None when the index does not have it."""
++        root = self.root.rstrip("/")
++        if path != self.root and not path.startswith(root + "/"):
++            return None
++        at = 0
++        for part in filter(None, path[len(root):].split("/")):
++            at = next((k for k in self.kids(at) if self.name(k) == part), None)
++            if at is None:
++                return None
++        return at
++
++    def largest(self, k, limit):
++        return sorted(self.kids(k), key=lambda x: -self.size[x])[:limit]
++
++    def grew(self, k):
++        """Since the baseline; None for a folder that was not there, or not counted, then."""
++        return self.size[k] - self.base[k] if self.base[k] > 0 else None
++
++    def remade(self):
++        """{kind: [folder numbers, largest first]}: outermost folders that programs fill and can fill again."""
++        out, todo, names = {}, [0], {name.encode(): kind for name, kind in REMADE.items()}
++        first, after, raw, at, size = self.first, self.next, self.raw, self.name_at, self.name_len
++        while todo:
++            k = first[todo.pop()]
++            while k != NONE:
++                start = self.names_at + at[k]
++                kind = names.get(raw[start:start + size[k]])
++                if kind:
++                    out.setdefault(kind, []).append(k)
++                elif first[k] != NONE:
++                    todo.append(k)
++                k = after[k]
++        return {kind: sorted(ks, key=lambda x: -self.size[x]) for kind, ks in out.items()}
++
++
++def index():
++    """The index of the folder Bloodwork is set to (root.txt). There is one file per folder it was ever set to."""
++    try:
++        with open(os.path.join(folder(), "root.txt"), encoding="utf-8") as f:
++            root = f.read().strip()
++    except OSError:
++        root = os.path.expanduser("~")
++    want = struct.pack("<q", len(root.encode()))
++    found = []
++    for p in glob.glob(os.path.join(glob.escape(folder()), "index-*.bin")):
++        try:
++            with open(p, "rb") as f:
++                head = f.read(HEADER + 4096)
++        except OSError:  # replaced or removed since it was listed
++            continue
++        if head[40:48] == want and head[HEADER:HEADER + len(root.encode())] == root.encode():
++            found.append(p)
++    if not found:
++        raise Unreadable(f"Bloodwork has no index of {root} in {folder()}: open Bloodwork once and let it finish")
++    return Index(max(found, key=os.path.getmtime))
++
++
++def looks():
++    """Every look at the growing places, oldest first: (time, bytes used on the disk, folders looked into, {place: bytes})."""
++    path = os.path.join(folder(), "places.bin")
++    raw = read(path)
++    if len(raw) < 32 or raw[:8] != PLACES_MAGIC or raw[-8:] != PLACES_MAGIC:
++        raise Unreadable(f"{path} is not in the format Guardian knows (Bloodwork 1.2.0)")
++    at = 16
++
++    def number():
++        nonlocal at
++        at += 8
++        return struct.unpack_from("<q", raw, at - 8)[0]
++    try:
++        names = []
++        for _ in range(number()):
++            n = number()
++            names.append(raw[at:at + n].decode("utf-8", "replace"))
++            at += n
++        out = []
++        for _ in range(number()):
++            t, used, parents, sizes = number(), number(), number(), number()
++            into = {names[number()] for _ in range(parents)}
++            out.append((t, used, into, {names[number()]: number() for _ in range(sizes)}))
++        return out
++    except (struct.error, IndexError) as e:
++        raise Unreadable(f"{path} is damaged ({e})")
++
++
++def moved(then, now):
++    """[(place, change)] between two looks, largest change first. A place whose folder one of them did not look into is left out."""
++    out = []
++    for place in then[3].keys() | now[3].keys():
++        up, change = os.path.dirname(place), now[3].get(place, 0) - then[3].get(place, 0)
++        if abs(change) >= LEAST and (place in then[3] or up in then[2]) and (place in now[3] or up in now[2]):
++            out.append((place, change))
++    # A folder inside another place would count twice: the inner one says more, so the outer one goes when they changed alike.
++    out = [(p, c) for p, c in out if not any(q.startswith(p + "/") and abs(d - c) < LEAST for q, d in out)]
++    return sorted(out, key=lambda r: -abs(r[1]))
++
++
++def pair(since, until=None):
++    """The last look at or before `since` and the first at or after `until` (the newest without one); None for what there is not."""
++    all_ = looks()
++    before = [x for x in all_ if x[0] <= since]
++    after = [x for x in all_ if until is not None and x[0] >= until]
++    return (before[-1] if before else None), (after[0] if after else None) if until is not None else (all_[-1] if all_ else None)
++
++
++def clock(t):
++    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
++
++
++def around(t):
++    """Text: which places changed over the time of an event."""
++    then, now = pair(t - 600, t)
++    if not then or not now:
++        return ("(Bloodwork has no look before this event: it was installed later, or that look has been dropped)" if not then else
++                "(Bloodwork has not looked after this event yet; it does every 3 hours. Then ask: evidence.py disk --at EVENT)")
++    rows = moved(then, now)
++    return "\n".join([f"# From Bloodwork's look at {clock(then[0])} to that at {clock(now[0])}: disk use {(now[1] - then[1]) / 1e9:+.1f} GB",
++                      "# Only places it looks into: caches, logs, temporary folders, and the folders of the home folder.",
++                      *(f"{c / 1e9:+8.2f} GB  {p}" for p, c in rows[:30])] + ([] if rows else ["(no place changed by 50 MB or more)"]))
++
++
++def gb(n):
++    return round(n / 1e9, 2)
++
++
++def _row(ix, k):
++    grew = ix.grew(k)
++    return {"GB": gb(ix.size[k]), "path": ix.path(k), "files": ix.files[k], **({"grew GB": gb(grew)} if grew and abs(grew) >= LEAST else {})}
++
++
++def _counted(ix):
++    return {"index saved": clock(ix.saved), "growth counted since": clock(ix.based) if ix.based > 0 else "not known"}
++
++
++def inside(path, limit=10):
++    """A folder and the largest ones in it, as of the last time the index was saved."""
++    ix, path = index(), os.path.realpath(os.path.expanduser(path))
++    k = ix.find(path)
++    if k is None:
++        raise Unreadable(f"{path} is not in Bloodwork's index: that covers {ix.root}, as of {clock(ix.saved)}")
++    return {**_counted(ix), **_row(ix, k), "its own files GB": gb(ix.size[k] - sum(ix.size[x] for x in ix.kids(k))),
++            "largest folders in it": [_row(ix, x) for x in ix.largest(k, limit)]}
++
++
++def report(span=86400, limit=10, now=None):
++    """What changed over `span` seconds, what coding agents and their tools hold, and what could be made again."""
++    then, last = pair((now or time.time()) - span)
++    if not last:
++        raise Unreadable("Bloodwork has not looked at the places that grow yet: let it run for a while")
++    then = then or looks()[0]
++    out = {"places looked at": clock(last[0]), "changes since": clock(then[0]), "disk use changed GB": gb(last[1] - then[1]),
++           "places that changed": [{"GB": gb(c), "path": p} for p, c in moved(then, last)[:limit]]}
++    ix = index()
++    out.update(_counted(ix))
++    out["Bloodwork's folder"] = _row(ix, 0)
++    agents = [k for k in (ix.find(os.path.join(ix.root, a)) for a in AGENTS) if k is not None]
++    agents += [k for k in ix.kids(0) if ix.name(k).startswith(".claude")]
++    agents = sorted((k for k in agents if ix.size[k] >= LEAST), key=lambda k: -ix.size[k])
++    out["agents and their tools GB"] = gb(sum(ix.size[k] for k in agents))
++    out["agents and their tools"] = [{**_row(ix, k), "most of it in": [f"{gb(ix.size[x])} GB {ix.name(x)}" for x in ix.largest(k, 5) if ix.size[x] >= LEAST]} for k in agents]  # text: a number after the name "sessions" would be redacted
++    logs = ix.find(os.path.join(ix.root, ".claude/projects"))
++    if logs is not None:
++        out["Claude Code transcripts by project"] = [_row(ix, k) for k in ix.largest(logs, limit)]
++    temp = {p: n for p, n in last[3].items() if p.startswith(("/private/tmp/", "/private/var/folders/"))}
++    out["temporary folders of 20 MB or more GB"] = gb(sum(temp.values()))
++    out["largest temporary folders"] = [{"GB": gb(n), "path": p} for p, n in sorted(temp.items(), key=lambda x: -x[1])[:limit]]
++    remade = ix.remade()
++    out["programs can make again GB"] = {kind: gb(sum(ix.size[k] for k in ks)) for kind, ks in remade.items()}
++    out["largest of these (look before deleting: a cache may hold something that was hard to get)"] = [
++        {"kind": kind, **_row(ix, k)} for _n, k, kind in sorted(((ix.size[k], k, kind) for kind, ks in remade.items() for k in ks[:limit]), reverse=True)[:limit]]
++    return out
 diff --git a/over9k/mods/over9k/guardian/event_filter.py b/over9k/mods/over9k/guardian/event_filter.py
 new file mode 100644
 index 0000000..d82be4a
@@ -3513,10 +3793,10 @@ index 0000000..8eb0827
 +    return open_ro(DB, 5)
 diff --git a/over9k/mods/over9k/guardian/evidence.py b/over9k/mods/over9k/guardian/evidence.py
 new file mode 100755
-index 0000000..e9b0dde
+index 0000000..cb0770f
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/evidence.py
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,438 @@
 +#!/usr/bin/env python3
 +"""Read Guardian's events and evidence with secrets redacted: the helper of the guardian-evidence skill.
 +
@@ -3532,6 +3812,9 @@ index 0000000..e9b0dde
 +  evidence.py refresh [--log]       have Guardian look at everything now; it looks by itself only every 10 minutes. The system log
 +                                    can take minutes on a busy Mac: --log waits for it too
 +  evidence.py profile PID           a running process: parents, memory, what it is busy with, open files, connections, events, reports
++  evidence.py disk [--since 1d]     where disk space went: free space, what grew, what agents hold, what can be made again (needs the app Bloodwork)
++  evidence.py disk FOLDER           a folder and the largest ones in it, as Bloodwork last saved them; nothing is scanned
++  evidence.py disk --at ID          which places changed over the time of an event (looks of the last 2 days, then one a day for a month)
 +  evidence.py files ID              the evidence files of an event (collected now if missing)
 +  evidence.py show ID               INDEX.txt and event.json of an event
 +  evidence.py read PATH [--from N] [--to M]   one file under the Guardian state folder, redacted, line range optional
@@ -3551,6 +3834,7 @@ index 0000000..e9b0dde
 +import anomalies as A  # noqa: E402
 +import ledger as P  # noqa: E402
 +import profiler as R  # noqa: E402
++import diskuse as U  # noqa: E402
 +from event_store import RequestError, open_ro  # noqa: E402
 +
 +STATE = os.environ.get("GUARDIAN_STATE") or os.path.join(os.path.expanduser("~"), ".local/state/herdr-guardian")
@@ -3898,7 +4182,32 @@ index 0000000..e9b0dde
 +    print(shield(json.dumps({k: v for k, v in out.items() if v}, indent=1, ensure_ascii=False)))
 +
 +
-+COMMANDS = {"profile": (cmd_profile, 1), "list": (cmd_list, 0), "phrases": (cmd_phrases, 0), "files": (cmd_files, 1), "show": (cmd_show, 1), "read": (cmd_read, 1),
++def cmd_disk(args, shield):
++    """Where disk space went, from the files the app Bloodwork saves: no folder is scanned."""
++    at, since, limit = opt(args, "--at"), opt(args, "--since"), opt(args, "--limit", "10")
++    if not limit.isdigit() or len(args) > 1 or (args and args[0].startswith("-")) or (at and (args or since)) or (args and since):
++        sys.exit("disk takes nothing, one folder, --since T or --at EVENT, and --limit N")
++    try:
++        if at:
++            row = ro().execute("SELECT t FROM events WHERE id=?", (int(at),)).fetchone() if at.isdigit() else None
++            if not row:
++                sys.exit(f"no event {at}")
++            print(shield(U.around(row[0])))
++            return
++        out = U.inside(args[0], int(limit)) if args else U.report(time.time() - since_arg(since or "1d"), int(limit))
++    except U.Unreadable as e:
++        sys.exit(str(e))
++    volumes = {}
++    for on, label in A.volumes():
++        try:
++            s = os.statvfs(on)
++        except OSError:
++            continue
++        volumes[label] = {"free GB": U.gb(s.f_bavail * s.f_frsize), "size GB": U.gb(s.f_blocks * s.f_frsize)}
++    print(shield(json.dumps({"disks": volumes, **out}, indent=1, ensure_ascii=False)))
++
++
++COMMANDS = {"profile": (cmd_profile, 1), "disk": (cmd_disk, 0), "list": (cmd_list, 0), "phrases": (cmd_phrases, 0), "files": (cmd_files, 1), "show": (cmd_show, 1), "read": (cmd_read, 1),
 +            "search": (cmd_search, 1), "sql": (cmd_sql, 1), "dump": (cmd_dump, 0), "refresh": (cmd_refresh, 0)}
 +
 +
@@ -3954,10 +4263,10 @@ index 0000000..a8e8324
 +}
 diff --git a/over9k/mods/over9k/guardian/guardian.py b/over9k/mods/over9k/guardian/guardian.py
 new file mode 100644
-index 0000000..5a5727f
+index 0000000..75dc35b
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/guardian.py
-@@ -0,0 +1,1778 @@
+@@ -0,0 +1,1785 @@
 +#!/usr/bin/env python3
 +"""Guardian engine (macOS): one small process that keeps a searchable record of anomalies on this Mac and of
 +anything installed or configured, with the evidence. It alerts nobody: the tab shows the record when it is opened,
@@ -4016,6 +4325,7 @@ index 0000000..5a5727f
 +import event_rows as V  # noqa: E402
 +import ledger as P  # noqa: E402
 +import profiler as R  # noqa: E402
++import diskuse as U  # noqa: E402
 +
 +HOME = D.HOME
 +STATE = os.environ.get("GUARDIAN_STATE") or os.path.join(HOME, ".local/state/herdr-guardian")  # override: tests
@@ -5495,6 +5805,7 @@ index 0000000..5a5727f
 +              "nearby-events.txt": "other Guardian events within 10 minutes",
 +              "agent-commands.txt": "Claude Code agent commands that install or configure something, 20 minutes either side",
 +              "shell-history.txt": "shell commands that install or configure something, 20 minutes either side",
++              "bloodwork-places.txt": "which folders grew or shrank over that time, by the app Bloodwork",
 +              "log-stream.txt": "the system log lines Guardian read (kernel disk/USB/APFS errors, memory kills, privacy, installers, launchd exits), 10 minutes either side",
 +              "log-sample.txt": "system log sample taken when the event was detected",
 +              "log-show.txt": "system log (errors, faults, kernel, privacy, installers), 5 minutes either side"}
@@ -5554,6 +5865,11 @@ index 0000000..5a5727f
 +                files["agent-commands.txt"] = "\n".join(in_range(agents, t - 1200, t + 1200)) or "(none)"
 +                files["shell-history.txt"] = "\n".join(in_range(shell, t - 1200, t + 1200)) or "(none with time stamps)"
 +                files["log-stream.txt"] = "\n".join(in_range(stream, t - 600, t + 600)) or "(no lines)"
++                if source == "disk space":
++                    try:
++                        files["bloodwork-places.txt"] = U.around(t)
++                    except U.Unreadable as e:  # Bloodwork is optional: without it the event has the other files
++                        files["bloodwork-places.txt"] = f"({e})"
 +                if sample:
 +                    r = con.execute("SELECT t, kind, body FROM samples WHERE id=?", (sample,)).fetchone()
 +                    if r:
@@ -8300,6 +8616,171 @@ index 0000000..ef2ba08
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/over9k/mods/over9k/guardian/tests/test_diskuse.py b/over9k/mods/over9k/guardian/tests/test_diskuse.py
+new file mode 100644
+index 0000000..4d9a126
+--- /dev/null
++++ b/over9k/mods/over9k/guardian/tests/test_diskuse.py
+@@ -0,0 +1,159 @@
++"""Reading Bloodwork's saved files. Synthetic files only, in the format of Bloodwork 1.2.0: the real ones are never opened.
++
++Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_diskuse.py
++"""
++import json
++import os
++import struct
++import sys
++import tempfile
++import time
++import unittest
++from unittest import mock
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from event_base import Base, cli  # noqa: E402
++import diskuse as U  # noqa: E402
++import guardian as G  # noqa: E402
++
++GB = 10**9
++HOME = "/Users/someone"
++
++
++def index_file(root, tree, based=1797930000):
++    """The bytes of an index. tree: {name: (own size, size at the baseline, files, {...})}."""
++    rows = [[0, 0, U.NONE, U.NONE, U.NONE, 0, b""]]
++
++    def add(up, kids):
++        last = None
++        for name, (own, base, files, below) in kids.items():
++            k = len(rows)
++            rows.append([own, base, up, U.NONE, U.NONE, files, name.encode()])
++            rows[up if last is None else last][3 if last is None else 4] = k
++            last = k
++            add(k, below)
++    add(0, tree)
++    names = b"".join(r[6] for r in rows)
++    return (U.INDEX_MAGIC + struct.pack("<8q", 1, 2, 3, based, len(root.encode()), len(rows), len(names), len(rows)) + root.encode()
++            + b"".join(struct.pack("<2q6I", *r[:6], len(r[6]), 0) for r in rows) + names)
++
++
++def places_file(looks):
++    """The bytes of places.bin. looks: [(time, used, [folders looked into], {place: size})]."""
++    names = sorted({n for _t, _u, into, sizes in looks for n in [*into, *sizes]})
++    out = U.PLACES_MAGIC + struct.pack("<2q", 0, len(names)) + b"".join(struct.pack("<q", len(n.encode())) + n.encode() for n in names)
++    out += struct.pack("<q", len(looks))
++    for t, used, into, sizes in looks:
++        out += struct.pack("<4q", int(t), used, len(into), len(sizes)) + b"".join(struct.pack("<q", names.index(n)) for n in into)
++        out += b"".join(struct.pack("<2q", names.index(n), size) for n, size in sizes.items())
++    return out + U.PLACES_MAGIC
++
++
++TREE = {".claude": (GB - GB // 10, 3 * GB, 2, {"sessions": (GB // 10, 0, 0, {}), "projects": (0, 0, 0, {"-a": (3 * GB, 0, 5, {}), "-b": (GB, 0, 1, {})})}),
++        "app": (0, 0, 0, {"node_modules": (GB, 0, 7, {"x": (0, 0, 0, {"dist": (2 * GB, 0, 1, {})})}), "target": (4 * GB, 0, 9, {})}),
++        "été": (7, 0, 1, {})}
++
++
++class Files(Base):
++    def setUp(self):
++        super().setUp()
++        self.dir = tempfile.mkdtemp(dir=G.STATE)
++        env = mock.patch.dict(os.environ, {"BLOODWORK_DATA": self.dir})
++        env.start()
++        self.addCleanup(env.stop)
++        self.t = time.time() - 7200
++
++    def write(self, name, data):
++        with open(os.path.join(self.dir, name), "wb") as f:
++            f.write(data)
++
++    def fill(self):
++        self.write("root.txt", HOME.encode())
++        self.write("index-1.bin", index_file(HOME, TREE))
++        c, h = HOME + "/Library/Caches", "/private/tmp"
++        self.write("places.bin", places_file([
++            (self.t - 9000, 100 * GB, [c, h], {c + "/old": 5 * GB, h + "/same": GB}),
++            (self.t + 60, 103 * GB, [c, h, "/new"], {h + "/same": GB + 1000, h + "/job": 8 * GB, "/new/unknown": 9 * GB})]))
++
++    def test_sizes_are_added_up_and_folders_found(self):
++        self.fill()
++        ix = U.index()
++        self.assertEqual((ix.size[0], ix.files[0]), (12 * GB + 7, 26))
++        k = ix.find(HOME + "/.claude")
++        self.assertEqual((ix.size[k], ix.grew(k), ix.path(k)), (5 * GB, 2 * GB, HOME + "/.claude"))
++        self.assertEqual(ix.path(ix.find(HOME + "/été")), HOME + "/été")
++        for missing in ("/Users/someone2", "/", HOME + "/app/nothing"):
++            self.assertIsNone(ix.find(missing))
++
++    def test_what_programs_make_again_is_counted_once(self):
++        self.fill()
++        ix = U.index()
++        self.assertEqual({kind: [ix.path(k) for k in ks] for kind, ks in ix.remade().items()},
++                         {"packages": [HOME + "/app/node_modules"], "build files": [HOME + "/app/target"]})  # not the dist inside the packages
++
++    def test_what_moved_between_two_looks(self):
++        self.fill()
++        then, now = U.pair(self.t)
++        self.assertEqual(U.moved(then, now), [("/private/tmp/job", 8 * GB), (HOME + "/Library/Caches/old", -5 * GB)])
++        # /new/unknown is absent: nobody looked into /new before, so it may have been as big already.
++
++    def test_an_event_without_looks_on_both_sides(self):
++        self.fill()
++        self.assertIn("+8.00 GB  /private/tmp/job", U.around(self.t))
++        self.assertIn("no look before", U.around(self.t - 86400))
++        self.assertIn("has not looked after", U.around(self.t + 3600))
++
++    def test_the_index_is_that_of_the_folder_bloodwork_is_set_to(self):
++        self.fill()
++        self.write("index-2.bin", index_file("/Users/someone/app", {}))
++        os.utime(os.path.join(self.dir, "index-2.bin"), (time.time() + 60,) * 2)
++        self.assertEqual(U.index().root, HOME)
++
++    def test_other_formats_and_damage_are_refused(self):
++        self.fill()
++        good, places = index_file(HOME, TREE), places_file([])
++        loop = bytearray(good)
++        struct.pack_into("<I", loop, U.HEADER + len(HOME) + U.RECORD + 24, 1)  # the first folder is its own neighbour
++        far = bytearray(good)
++        struct.pack_into("<I", far, U.HEADER + len(HOME) + 20, 9999)
++        for bad in (b"LENSXS02" + good[8:], good[:-1], good[:40], bytes(loop), bytes(far)):
++            self.write("index-1.bin", bad)
++            with self.assertRaises(U.Unreadable):
++                U.Index(os.path.join(self.dir, "index-1.bin"))
++        for bad in (b"", b"LENSWC02" + places[8:], places[:-8], places[:16] + struct.pack("<q", 5) + places[24:]):
++            self.write("places.bin", bad)
++            with self.assertRaises(U.Unreadable):
++                U.looks()
++
++    def test_the_command(self):
++        self.fill()
++        p = cli("disk", "--since", "1h")
++        out = json.loads(p.stdout)
++        self.assertEqual((out["agents and their tools GB"], out["programs can make again GB"]), (5.0, {"packages": 3.0, "build files": 4.0}))
++        self.assertEqual([r["path"][-2:] for r in out["Claude Code transcripts by project"]], ["-a", "-b"])
++        self.assertEqual(out["agents and their tools"][0]["most of it in"], ["4.0 GB projects", "0.1 GB sessions"])
++        out = json.loads(cli("disk", HOME + "/app").stdout)
++        self.assertEqual((out["GB"], [r["GB"] for r in out["largest folders in it"]]), (7.0, [4.0, 3.0]))
++        eid = self.add(source="disk space", t=self.t)
++        self.assertIn("/private/tmp/job", cli("disk", "--at", str(eid)).stdout)
++
++    def test_the_command_without_bloodwork(self):
++        for args in (["disk"], ["disk", "--at", "77"], ["disk", "/x", "/y"]):
++            p = cli(*args)
++            self.assertEqual((p.returncode, p.stdout), (1, ""), args)
++            self.assertNotIn("Traceback", p.stderr)
++
++    def test_the_evidence_of_a_free_space_event(self):
++        self.fill()
++        a, b = self.add(source="disk space", t=self.t), self.add(source="load", t=self.t)
++        with mock.patch.object(G, "agent_commands", lambda *_a, **_k: []), mock.patch.object(G, "shell_history", lambda *_a, **_k: []), \
++                mock.patch.object(G.subprocess, "run", lambda *_a, **_k: mock.Mock(stdout="")):
++            self.assertEqual(sorted(G.collect([a, b])), [a, b])
++        folder = dict(self.con.execute("SELECT id, evidence FROM events"))
++        with open(os.path.join(folder[a], "bloodwork-places.txt")) as f:
++            self.assertIn("+8.00 GB  /private/tmp/job", f.read())
++        self.assertFalse(os.path.exists(os.path.join(folder[b], "bloodwork-places.txt")))
++
++
++if __name__ == "__main__":
++    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_event_filters.py b/over9k/mods/over9k/guardian/tests/test_event_filters.py
 new file mode 100644
 index 0000000..aec2ee8
@@ -8870,7 +9351,7 @@ index 0000000..79605a3
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_ledger.py b/over9k/mods/over9k/guardian/tests/test_ledger.py
 new file mode 100644
-index 0000000..cb64175
+index 0000000..2b15315
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_ledger.py
 @@ -0,0 +1,395 @@
@@ -9075,7 +9556,7 @@ index 0000000..cb64175
 +        self.assertEqual(([r["pid"] for r in led.old], list(led.past)), ([1], [1]))
 +
 +    def test_what_is_known_survives_a_restart(self):
-+        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: e65e7cae-7df9-4ed1-809d-c65902d1cce0]"))
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: 081707a9-2854-44f0-ab1d-c3c0d44926c9]"))
 +        for i, p in enumerate((CLAUDE, SHELL, NODE)):
 +            self.e.ledger.live[p]["start"] = 1000.0 + i
 +        self.e.life.session_above(NODE)
@@ -9213,7 +9694,7 @@ index 0000000..cb64175
 +            self.assertEqual(self.e.crash_facts(self.file("bad.ips", text=bad)), ({}, {}))
 +
 +    def test_a_secret_on_a_command_line_is_masked(self):
-+        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: e65e7cae-7df9-4ed1-809d-c65902d1cce0]"))
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: 081707a9-2854-44f0-ab1d-c3c0d44926c9]"))
 +        self.e.event("warn", "anomaly", "test", "Secret", "", {"pid": NODE})
 +        self.assertNotIn("hunter2", self.everything())
 +

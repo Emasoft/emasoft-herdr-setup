@@ -26,6 +26,9 @@ The files are raw: they can hold passwords, keys and tokens. **Never read them w
 ```bash
 H=~/.config/herdr-app/mods/over9k/guardian/evidence.py
 python3 -I $H refresh                                         # look at everything now and wait for it; --log waits for the system log too (minutes on a busy Mac)
+python3 -I $H disk --since 1d                                 # where disk space went: free space, what grew, what agents hold, what can be made again
+python3 -I $H disk ~/.claude --limit 20                       # one folder and the largest ones in it, without scanning
+python3 -I $H disk --at 42                                    # which places changed over the time of event 42
 python3 -I $H profile 37511                                   # a running process: parents, memory, busy threads and code, open files, connections, reports
 python3 -I $H list --since 2d --sev notice                    # events in an interval, newest first
 python3 -I $H list --since 2026-12-17T19:00 --until 2026-12-17T20:00
@@ -55,6 +58,11 @@ Why the Mac is slow: `refresh`, then `list --tags "system overload" --since 1d` 
 Who killed a process: `list --tags "mass kill" --since 1d` gives events titled like "pkill[7287] sent SIGTERM to 26 processes, including Herdr"; their context has the victims, the sender's parents when known, and the agent Bash calls with kill, pkill or killall in the minute around it (subagent transcripts included). A Claude session's end is in "Claude session ended: <name> — <cause>"; "probably killed by" and "no recorded reason" are inferences, as the event says.
 
 The database `~/.local/state/herdr-guardian/guardian.db` has the tables `events(id, t, sev, kind, source, title, summary, detail, context, sample, evidence, collected, complete, tags, muted, origin)`, `events_fts(tags, body)` (the search index), `snap` (the last inventory of each detector), `samples` (log samples of an earlier version, zlib), `procs(pid, start, kind, body)` (each followed process; `body` is JSON with its argv passed through the redactor, parents, session and gateway hosts, never environment values), `meta`. `t` is Unix time. `sql` opens it read-only.
+## Where disk space went
+
+`disk` reads what the app Bloodwork has saved, so it costs a few seconds and no disk scan; use it instead of `du` or `find`. It covers the home folder only: for a project on another disk it says so. Its times ("index saved", "places looked at") tell how old the sizes are. "Agents and their tools" lists `~/.claude*`, `~/.codex`, `~/.agentlens`, the simulators and the like; "programs can make again" lists build files, packages and caches, but a cache may hold a model that took hours to download. Never delete from this list without asking the user. A free-space event has `bloodwork-places.txt` in its evidence.
+
+For more, use the `bloodwork` command itself when `bloodwork help` works (versions after 1.2.0; in 1.2.0 it answers "Unknown command"): `bloodwork left` (what this session left on the disk), `bloodwork size PATH` (measures any folder now, other disks too), `bloodwork spare`, `bloodwork find WORDS`, `bloodwork changed PATH`. They only read, and take `--json`.
 ## Investigating a pasted event
 
 The Guardian tab's copy button gives a Markdown description (title, time, severity, source, key phrases, summary, event number) and a link to the event's evidence folder. The folder name (time and event hash) identifies the event for good. Guardian keeps adding files to it for about 10 minutes after the event, so list it when you start rather than trusting an older list.
