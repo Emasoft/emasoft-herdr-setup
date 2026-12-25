@@ -41,6 +41,7 @@ python3 -I $H show 42                                                           
 `sql` runs one `SELECT` in plain standard SQL, the kind that every database runs, on these tables (read-only, redacted; `-` instead of the query reads it from standard input):
 
 - `events(id, happened_at, severity, severity_level, kind, source, title, summary, detail, context, muted, evidence_folder, resource_type, folder, app_name, device, process_id, process_name, process_parents, session_id, session_name, session_folder)`: `happened_at` is local time as text, `2026-12-25 08:00:00`; `severity_level` is 0 info, 1 notice, 2 warn, 3 error; `muted` is 1 for known noise; `detail` and `context` are the full text of what was captured; `session_...` is the Claude session.
+- What happened is in `source` (`memory`, `load`, `processes`, `crash or hang report`, `disk space`...) and in the key phrases; `kind` is only the class (`anomaly`, `lifecycle`, `package`...). `detail` and `context` can be very long and print a line break as `\n`: select them for a few events only.
 - `event_phrases(event_id, phrase)`: one row for each key phrase of an event.
 - `processes(process_id, started_at, kind, name, command, launched_by, end_cause)`: Claude sessions, terminals, harnesses and the like that Guardian followed.
 
@@ -51,8 +52,8 @@ python3 -I $H sql "SELECT severity, source, COUNT(*) AS n, MIN(happened_at) AS f
 python3 -I $H sql "SELECT e.id, e.happened_at, e.title FROM events e JOIN event_phrases p ON p.event_id = e.id WHERE p.phrase = 'system overload' ORDER BY e.happened_at DESC" --limit 20
 # a word anywhere in what was captured
 python3 -I $H sql "SELECT id, happened_at, title FROM events WHERE LOWER(title) LIKE '%lokii%' OR LOWER(detail) LIKE '%lokii%' OR LOWER(context) LIKE '%lokii%' ORDER BY happened_at DESC" --limit 20
-# which project had most warnings since a time
-python3 -I $H sql "SELECT session_folder, COUNT(*) AS n FROM events WHERE severity_level >= 2 AND session_folder IS NOT NULL AND happened_at >= '2026-12-25 00:00:00' GROUP BY session_folder HAVING COUNT(*) > 1 ORDER BY n DESC"
+# which project had most warnings since a time; only events about one session have a session_folder: memory and process swarms name the projects in summary
+python3 -I $H sql "SELECT session_folder, COUNT(*) AS n FROM events WHERE severity_level >= 2 AND session_folder IS NOT NULL AND muted = 0 AND happened_at >= '2026-12-25 00:00:00' GROUP BY session_folder HAVING COUNT(*) > 1 ORDER BY n DESC"
 ```
 
 Give the number of rows with `--limit` (1000 unless given; stderr says when there are more), because databases do not agree on how to write it in SQL. Write times as text, and `LOWER(x) LIKE '%word%'` to ignore case. Also fine: `JOIN`, `IN`, `BETWEEN`, `CASE`, `CAST` to a number or text, `COALESCE`, `UNION`, subqueries, `WITH`, window functions. Refused with a reason: `FETCH FIRST`, `TIMESTAMP '...'`, `INTERVAL`, `EXTRACT`, `ANY`/`ALL`, and what SQLite would answer wrongly: `CAST(... AS TIMESTAMP)`, `CURRENT_TIMESTAMP` (it is UTC), `datetime('now')` (UTC too), and a time with a `T`, a zone or a missing zero (`8:00`). The day of an event is `SUBSTRING(happened_at, 1, 10)`.
@@ -118,6 +119,7 @@ The Guardian tab's copy button gives a Markdown description (title, time, severi
 - The macOS unified log keeps kernel lines under about 3 hours here: for older events, and for a warning whose folder is first opened later than that, `log-stream.txt` is what remains.
 - Events from before evidence folders existed get theirs on the first `files` or copy click; their log windows may be gone.
 - `sql` redacts what it prints, not the query: a `WHERE` can still test for hidden text. Do not use it to probe for secrets.
-- Session events from before 2026-12-25 12:04 can hold `"session": <redacted>` in `detail`, which is no valid JSON, and too long a "ran for (s)" when the exit was seen late. About a third of all session events have empty `session_...` columns: a count by session or project leaves them out, so say so.
+- Session events from before 2026-12-25 12:04 can hold `"session": <redacted>` in `detail`, which is no valid JSON, and too long a "ran for (s)" when the exit was seen late. Session events from before 22 December have empty `session_...` columns.
+- A number after a folder name with "secret", "key", "token" or the like can be masked: `.../secrets-shield-core: <redacted> MB`.
 - `show` and `files` build the evidence folder of an event that has none, which writes a few files under the state folder. `sql` on `detail` and `context` only reads.
 - `read` without `--from` and `--to` redacts the whole file, which takes minutes for a system log: give a range, or `search` first.

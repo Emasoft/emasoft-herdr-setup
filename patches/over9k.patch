@@ -1460,7 +1460,7 @@ index 0000000..beec408
 +}
 diff --git a/over9k/mods/over9k/guardian/README.md b/over9k/mods/over9k/guardian/README.md
 new file mode 100644
-index 0000000..92c31f2
+index 0000000..2906368
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/README.md
 @@ -0,0 +1,219 @@
@@ -1609,7 +1609,7 @@ index 0000000..92c31f2
 +- `event_sql.py`: `evidence.py sql`, one SELECT in plain standard SQL. The database keeps Unix times, compressed text and JSON;
 +  temporary views (`events`, `event_phrases`, `processes`) show them as text and numbers, so that a query needs no function that only
 +  SQLite has. The queries of the skill gave the same rows on DuckDB 2.0.1 as on SQLite (synthetic data, order not compared, 2026-12-25). A time written in a way that
-+  SQLite would answer wrongly (a cast to a timestamp, CURRENT_TIMESTAMP, a "T" or a zone) is refused.
++  SQLite would answer wrongly (a date function, a cast to a timestamp, a number, a "T", a zone or a missing zero) is refused.
 +- `lifecycle.py`: process starts and exits, their causes, mass kills (`log show` of launchd), Claude transcripts
 +  (`/restart`, `/exit`), background and Desktop sessions, disk images, docker events. `apps.json`: the apps,
 +  terminals, harnesses (the names come from `Herdr.app`, plus those the user named or that are installed), VMs
@@ -3741,10 +3741,10 @@ index 0000000..9afc0e4
 +    return table(found, fields, limit, shield, ["Details: evidence.py show <id>"])
 diff --git a/over9k/mods/over9k/guardian/event_sql.py b/over9k/mods/over9k/guardian/event_sql.py
 new file mode 100644
-index 0000000..ae9ea5d
+index 0000000..6e2819a
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/event_sql.py
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,127 @@
 +"""`evidence.py sql`: Guardian's events as ordinary tables, for a SELECT in the SQL that every database runs.
 +
 +The database stores what is quick to write: Unix times, compressed text, JSON. To ask for those, a query would need
@@ -3782,12 +3782,17 @@ index 0000000..ae9ea5d
 +               json_extract(body, '$.cmd') AS command, json_extract(body, '$.launcher') AS launched_by, json_extract(body, '$.cause') AS end_cause
 +        FROM main.procs WHERE json_valid(body)""",
 +}
-+# Standard SQL that SQLite accepts and answers wrongly without a word: a cast to a time gives the number 2026, CURRENT_... is UTC,
-+# and times are compared as text, where "T" or a time zone sorts elsewhere. A wrong period must be refused, not answered.
-+TIMES = [(re.compile(rx, re.I), why) for rx, why in (
-+    (r"\bAS\s+(?:DATE|TIME|TIMESTAMP|DATETIME)\b\s*(?:\(\s*\d+\s*\)\s*)?(?:WITH(?:OUT)?\s+TIME\s+ZONE\s*)?\)", "a cast to a date or time is a number in SQLite"),
-+    (r"\bCURRENT_(?:TIMESTAMP|DATE|TIME)\b", "CURRENT_TIMESTAMP, CURRENT_DATE and CURRENT_TIME are UTC in SQLite, and happened_at is local"))]
-+TIME_TEXT = re.compile(r"\d{4}-\d\d-\d\d(?:[Tt]\d.*|.*\d(?:[Zz]|[+-]\d\d:?\d\d))|\s*now\s*|\d{4}-(?!\d\d-\d\d(?: \d\d(?::\d\d){0,2}(?:\.\d+)?)?$)\d{1,2}-\d{1,2}(?: [\d:.]*)?", re.S | re.I)  # also 'now' (UTC) and 8:00 for 08:00
++# What SQLite would answer wrongly without a word: its date functions and CURRENT_... are UTC while happened_at is local, a cast to a
++# time gives the number 2026, and any text is greater than any number. A wrong period must be refused, not answered.
++DATES = {"date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff", "current_date", "current_time", "current_timestamp"}
++COLUMN, SIGN = r"\b(?:happened_at|started_at)\b", r"\s*(?:[<>=]+|!=|\bNOT\s+BETWEEN\b|\bBETWEEN\b|\bIN\s*\()\s*"
++CODE = [(re.compile(rx, re.I), why) for rx, why in (
++    (r"\bAS\s+(?:DATE|TIME|TIMESTAMP|DATETIME)\b\s*(?:\(\s*\d+\s*\)\s*)?(?:WITH(?:OUT)?\s+TIME\s+ZONE\s*)?\)", "a cast to a date or time is only the year in SQLite"),
++    (COLUMN + SIGN + r"[-+]?\.?\d|\d\s*[<>=]+\s*(?:\w+\.)?" + COLUMN, "a time is compared with a number"))]
++TEXT = [(re.compile(rx, re.S | re.I), why) for rx, why in (
++    (r"\d{4}-\d\d-\d\d[Tt]\d.*", "has a T where a space belongs"),
++    (r"\d{4}-\d\d-\d\d.*\d(?:Z|[+-]\d\d:?\d\d)", "has a time zone"),
++    (r"\d{4}-(?!\d\d-\d\d(?: \d\d(?::\d\d){0,2}(?:\.\d+)?)?$)\d{1,2}-\d{1,2}(?: [\d:.]*)?", "lacks a zero, as in 08:00"))]
 +QUOTED = re.compile(r"'((?:[^']|'')*)'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/", re.S)
 +READING = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
 +
@@ -3808,18 +3813,32 @@ index 0000000..ae9ea5d
 +    for statement in VIEWS.values():
 +        con.execute(statement)
 +    tables = {name: [r[0] for r in con.execute("SELECT name FROM pragma_table_info(?, 'temp')", (name,))] for name in VIEWS}
-+    con.set_authorizer(lambda action, *_: sqlite3.SQLITE_OK if action in READING else sqlite3.SQLITE_DENY)
-+    return tables
++    used = []  # the date functions the query itself calls: those of the views come with the name of their view
++
++    def allow(action, _first, name, _database, view):
++        if action == sqlite3.SQLITE_FUNCTION and view is None and (name or "").lower() in DATES:
++            used.append(name)
++            return sqlite3.SQLITE_DENY
++        return sqlite3.SQLITE_OK if action in READING else sqlite3.SQLITE_DENY
++    con.set_authorizer(allow)
++    return tables, used
++
++
++def wrong_time(why):
++    return RequestError(f"{why}: the period would be wrong. Times are local text here: happened_at >= '2026-12-25 08:00:00', "
++                        "and the day is SUBSTRING(happened_at, 1, 10)")
 +
 +
 +def check_times(query):
-+    """Refuse the ways of writing a time that SQLite would answer wrongly."""
-+    why = [f"'{m[1]}' is UTC, has a T or a time zone, or lacks a zero (08:00)" for m in QUOTED.finditer(query) if m[1] and TIME_TEXT.fullmatch(m[1])]
++    """Refuse the ways of writing a time that SQLite would answer wrongly; prepare() refuses its date functions."""
++    for m in QUOTED.finditer(query):
++        for rx, why in TEXT:
++            if m[1] and rx.fullmatch(m[1]):
++                raise wrong_time(f"'{m[1]}' {why}")
 +    code = QUOTED.sub("''", query)
-+    why += [reason for rx, reason in TIMES if rx.search(code)]
-+    if why:
-+        raise RequestError(f"{why[0]}: the period would be wrong. Times are local text here: happened_at >= '2026-12-25 08:00:00', "
-+                           "and the day is SUBSTRING(happened_at, 1, 10)")
++    for rx, why in CODE:
++        if rx.search(code):
++            raise wrong_time(why)
 +
 +
 +def described(tables):
@@ -3828,7 +3847,7 @@ index 0000000..ae9ea5d
 +
 +def run(con, query, limit):
 +    """(column names, at most `limit` rows, whether there were more) of one SELECT."""
-+    tables = prepare(con)
++    tables, used = prepare(con)
 +    if not query.strip():
 +        raise RequestError("sql needs a SELECT. The tables:\n" + described(tables))
 +    check_times(query)
@@ -3843,6 +3862,8 @@ index 0000000..ae9ea5d
 +        why = str(e)
 +        if why == "interrupted":
 +            raise RequestError(f"the query took more than {SECONDS} s: narrow it, for example by happened_at")
++        if used:
++            raise wrong_time(f"{used[0]} gives UTC, and happened_at is local")
 +        if "not authorized" in why or "prohibited" in why:
 +            raise RequestError("sql only reads: SELECT from\n" + described(tables))
 +        if re.match(r"no such (column|table)", why):
@@ -9437,10 +9458,10 @@ index 0000000..d896ec5
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_event_sql.py b/over9k/mods/over9k/guardian/tests/test_event_sql.py
 new file mode 100644
-index 0000000..3e7a743
+index 0000000..f4bfb0c
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_event_sql.py
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,110 @@
 +"""The sql command: plain standard SQL on Guardian's events. Synthetic data only.
 +
 +Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_event_sql.py
@@ -9527,9 +9548,14 @@ index 0000000..3e7a743
 +    def test_a_time_that_would_be_answered_wrongly_is_refused(self):
 +        self.fill()
 +        for bad in ("CAST('2026-12-20 08:00:00' AS TIMESTAMP)", "cast(happened_at as date)", "CAST(happened_at AS TIMESTAMP(0) WITH TIME ZONE)", "CURRENT_TIMESTAMP", "current_date",
-+                    "'2026-12-20T08:00:00'", "'2026-12-20 08:00:00Z'", "'2026-12-20 08:00:00+01:00'", "'2026-12-20 8:00:00'", "'2026-12-5'", "datetime('now', '-1 hour')"):
++                    "'2026-12-20T08:00:00'", "'2026-12-20 08:00:00Z'", "'2026-12-20 08:00:00+01:00'", "'2026-12-20 8:00:00'", "'2026-12-5'", "datetime('now', '-1 hour')",
++                    "datetime()", "DateTime('subsec')", "strftime('%Y', 0, 'unixepoch')", "1798182000", "-1"):
 +            with self.assertRaisesRegex(S.RequestError, "the period would be wrong", msg=bad):
 +                self.rows(f"SELECT id FROM events WHERE happened_at >= {bad}")
++        for bad in ("1798182000 < e.happened_at", "happened_at BETWEEN 1 AND 2", "EXISTS (SELECT 1 FROM processes WHERE started_at = 5)"):
++            with self.assertRaisesRegex(S.RequestError, "with a number", msg=bad):
++                self.rows(f"SELECT id FROM events e WHERE {bad}")
++        self.assertEqual(self.rows("SELECT COUNT(*) FROM events WHERE title <> 'now' AND severity_level = 1 AND id > 0"), [(0,)])
 +        self.assertEqual(len(self.rows("SELECT id FROM events WHERE happened_at >= '2026-12-20 08:30:00' -- not CURRENT_DATE")), 3)
 +        self.assertEqual(self.rows("SELECT SUBSTRING(happened_at, 1, 10) AS day_of_it, COUNT(*) FROM events GROUP BY SUBSTRING(happened_at, 1, 10)"), [("2026-12-20", 5)])
 +        self.assertEqual(self.rows("SELECT CAST(COUNT(*) AS VARCHAR(9)) FROM events WHERE title <> 'CURRENT_DATE' AND title <> 'it''s AS DATE)' AND context IS NULL"), [("4",)])
