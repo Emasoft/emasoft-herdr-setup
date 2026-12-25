@@ -1460,10 +1460,10 @@ index 0000000..beec408
 +}
 diff --git a/over9k/mods/over9k/guardian/README.md b/over9k/mods/over9k/guardian/README.md
 new file mode 100644
-index 0000000..b3972cf
+index 0000000..92c31f2
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/README.md
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,219 @@
 +# Guardian
 +
 +The sidebar's third top tab (Sessions, Prompts, Guardian), macOS only. It keeps a searchable record of anomalies
@@ -1608,7 +1608,8 @@ index 0000000..b3972cf
 +- `evidence.py`: the redacting reader of the skill.
 +- `event_sql.py`: `evidence.py sql`, one SELECT in plain standard SQL. The database keeps Unix times, compressed text and JSON;
 +  temporary views (`events`, `event_phrases`, `processes`) show them as text and numbers, so that a query needs no function that only
-+  SQLite has. The queries of the skill gave the same rows on DuckDB 2.0.1 as on SQLite (synthetic data, 2026-12-25).
++  SQLite has. The queries of the skill gave the same rows on DuckDB 2.0.1 as on SQLite (synthetic data, order not compared, 2026-12-25). A time written in a way that
++  SQLite would answer wrongly (a cast to a timestamp, CURRENT_TIMESTAMP, a "T" or a zone) is refused.
 +- `lifecycle.py`: process starts and exits, their causes, mass kills (`log show` of launchd), Claude transcripts
 +  (`/restart`, `/exit`), background and Desktop sessions, disk images, docker events. `apps.json`: the apps,
 +  terminals, harnesses (the names come from `Herdr.app`, plus those the user named or that are installed), VMs
@@ -3740,10 +3741,10 @@ index 0000000..9afc0e4
 +    return table(found, fields, limit, shield, ["Details: evidence.py show <id>"])
 diff --git a/over9k/mods/over9k/guardian/event_sql.py b/over9k/mods/over9k/guardian/event_sql.py
 new file mode 100644
-index 0000000..8333923
+index 0000000..ae9ea5d
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/event_sql.py
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,106 @@
 +"""`evidence.py sql`: Guardian's events as ordinary tables, for a SELECT in the SQL that every database runs.
 +
 +The database stores what is quick to write: Unix times, compressed text, JSON. To ask for those, a query would need
@@ -3759,6 +3760,7 @@ index 0000000..8333923
 +        "UNION, subqueries, WITH, window functions. Write a time as text ('2026-12-25 08:00:00') and give the number of rows with --limit")
 +VIEWS = {
 +    "events": r"""
++        CREATE TEMP VIEW events AS
 +        SELECT id, datetime(t, 'unixepoch', 'localtime') AS happened_at, sev AS severity,
 +               CASE sev WHEN 'error' THEN 3 WHEN 'warn' THEN 2 WHEN 'notice' THEN 1 ELSE 0 END AS severity_level,
 +               kind, source, title, summary, detail, guardian_plain(context) AS context, coalesce(muted, 0) AS muted, evidence AS evidence_folder,
@@ -3770,14 +3772,23 @@ index 0000000..8333923
 +               json_extract(o, '$.claude.cwd') AS session_folder
 +        FROM (SELECT *, CASE WHEN json_valid(origin) THEN origin ELSE '{}' END AS o FROM main.events)""",
 +    "event_phrases": r"""
++        CREATE TEMP VIEW event_phrases AS
 +        SELECT e.id AS event_id, p.value AS phrase
 +        FROM main.events e, json_each('["' || replace(replace(replace(e.tags, '\', '\\'), '"', '\"'), ', ', '","') || '"]') p
 +        WHERE e.tags <> ''""",
 +    "processes": r"""
++        CREATE TEMP VIEW processes AS
 +        SELECT pid AS process_id, datetime(start, 'unixepoch', 'localtime') AS started_at, kind, json_extract(body, '$.name') AS name,
 +               json_extract(body, '$.cmd') AS command, json_extract(body, '$.launcher') AS launched_by, json_extract(body, '$.cause') AS end_cause
 +        FROM main.procs WHERE json_valid(body)""",
 +}
++# Standard SQL that SQLite accepts and answers wrongly without a word: a cast to a time gives the number 2026, CURRENT_... is UTC,
++# and times are compared as text, where "T" or a time zone sorts elsewhere. A wrong period must be refused, not answered.
++TIMES = [(re.compile(rx, re.I), why) for rx, why in (
++    (r"\bAS\s+(?:DATE|TIME|TIMESTAMP|DATETIME)\b\s*(?:\(\s*\d+\s*\)\s*)?(?:WITH(?:OUT)?\s+TIME\s+ZONE\s*)?\)", "a cast to a date or time is a number in SQLite"),
++    (r"\bCURRENT_(?:TIMESTAMP|DATE|TIME)\b", "CURRENT_TIMESTAMP, CURRENT_DATE and CURRENT_TIME are UTC in SQLite, and happened_at is local"))]
++TIME_TEXT = re.compile(r"\d{4}-\d\d-\d\d(?:[Tt]\d.*|.*\d(?:[Zz]|[+-]\d\d:?\d\d))|\s*now\s*|\d{4}-(?!\d\d-\d\d(?: \d\d(?::\d\d){0,2}(?:\.\d+)?)?$)\d{1,2}-\d{1,2}(?: [\d:.]*)?", re.S | re.I)  # also 'now' (UTC) and 8:00 for 08:00
++QUOTED = re.compile(r"'((?:[^']|'')*)'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/", re.S)
 +READING = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
 +
 +
@@ -3791,18 +3802,24 @@ index 0000000..8333923
 +        return f"<{len(v)} bytes>"
 +
 +
-+def columns(con, table):
-+    return [c[0] for c in con.execute(f"SELECT * FROM {table} LIMIT 0").description]
-+
-+
 +def prepare(con):
 +    """Add the tables to a read-only connection, then allow nothing on it but reading."""
 +    con.create_function("guardian_plain", 1, plain)
-+    for name, select in VIEWS.items():
-+        con.execute(f"CREATE TEMP VIEW {name} AS {select}")
-+    tables = {name: columns(con, name) for name in VIEWS}
++    for statement in VIEWS.values():
++        con.execute(statement)
++    tables = {name: [r[0] for r in con.execute("SELECT name FROM pragma_table_info(?, 'temp')", (name,))] for name in VIEWS}
 +    con.set_authorizer(lambda action, *_: sqlite3.SQLITE_OK if action in READING else sqlite3.SQLITE_DENY)
 +    return tables
++
++
++def check_times(query):
++    """Refuse the ways of writing a time that SQLite would answer wrongly."""
++    why = [f"'{m[1]}' is UTC, has a T or a time zone, or lacks a zero (08:00)" for m in QUOTED.finditer(query) if m[1] and TIME_TEXT.fullmatch(m[1])]
++    code = QUOTED.sub("''", query)
++    why += [reason for rx, reason in TIMES if rx.search(code)]
++    if why:
++        raise RequestError(f"{why[0]}: the period would be wrong. Times are local text here: happened_at >= '2026-12-25 08:00:00', "
++                           "and the day is SUBSTRING(happened_at, 1, 10)")
 +
 +
 +def described(tables):
@@ -3814,6 +3831,9 @@ index 0000000..8333923
 +    tables = prepare(con)
 +    if not query.strip():
 +        raise RequestError("sql needs a SELECT. The tables:\n" + described(tables))
++    check_times(query)
++    if hasattr(con, "setconfig"):  # Python 3.12: a misspelt "column" is an error then, not a text that matches nothing
++        con.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False)
 +    end = time.time() + SECONDS
 +    con.set_progress_handler(lambda: time.time() > end, 100000)
 +    try:
@@ -8372,7 +8392,7 @@ index 0000000..d8cea46
 +        return out
 diff --git a/over9k/mods/over9k/guardian/search.py b/over9k/mods/over9k/guardian/search.py
 new file mode 100644
-index 0000000..038ae0d
+index 0000000..4db00ba
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/search.py
 @@ -0,0 +1,206 @@
@@ -8409,7 +8429,7 @@ index 0000000..038ae0d
 +    (r"\bkernel\b", ["kernel log"]),
 +    (r"apfs|i/o error|\busb\b|disk\d|purgeable|inode", ["disk error"]),
 +    (r"eintr|getcwd|interrupted system call|os error 4", ["EINTR", "getcwd failure"]),
-+    (r"privacy|\btcc\b|permission", ["permission change"]),
++    (r"privacy|\btcc\b|(?<!-)permission", ["permission change"]),  # not the option --permission-mode
 +    (r"gatekeeper|xprotect|malware|notariz|quarantin|blocked", ["security block"]),
 +    (r"password|\bsudo\b|authenticat|authoriz", ["authentication failure"]),
 +    (r"system setting", ["system setting change"]),
@@ -8422,7 +8442,7 @@ index 0000000..038ae0d
 +    (r"Claude Code plugin|marketplace", ["claude code plugin"]),
 +    (r"\bskills?/|\bskill\b", ["claude code skill"]),
 +    (r"^(extension|persistence) .*\bhooks?\b|git hook", ["hook"]),
-+    (r"\bMCP\b|\.mcp\.json", ["mcp server"]),
++    (r"\bMCP\b(?!-config)|\.mcp\.json", ["mcp server"]),  # not the option --strict-mcp-config
 +    (r"Herdr mod|Herdr \| .*\bmod\b", ["herdr mod"]),
 +    (r"Herdr layout|layouts?/", ["herdr layout"]),
 +    (r"launch (agent|daemon|item)|LaunchAgents|LaunchDaemons|login item", ["launch item"]),
@@ -9092,10 +9112,10 @@ index 0000000..f0bad58
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_event_index.py b/over9k/mods/over9k/guardian/tests/test_event_index.py
 new file mode 100644
-index 0000000..5cf859a
+index 0000000..38f1e0f
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_event_index.py
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,166 @@
 +"""Every event the engine stores can be found by the search, and a period is answered whole. Synthetic data only.
 +
 +The helper Base.add writes the index entry itself, so the tests of the index store events through the engine instead.
@@ -9132,6 +9152,12 @@ index 0000000..5cf859a
 +                               "no crash report, no /exit · claude --permission-mode auto · in /w/memory-split").split(", ")
 +        self.assertIn("unexplained exit", tags)
 +        self.assertFalse({"crash", "permission change", "memory pressure"} & set(tags), tags)
++        # A summary that is only the command line still tells what ran; its options tell nothing.
++        tags = G.SR.keyphrases("anomaly", "listening port", "Installed listening port claude on port 1", "claude -p --permission-mode auto --strict-mcp-config --allow-dangerously-skip-permissions").split(", ")
++        self.assertIn("print run", tags)
++        self.assertFalse({"permission change", "mcp server"} & set(tags), tags)
++        for title, phrase in (("Permission granted: x", "permission change"), ("Installed npm package docs-mcp", "mcp server")):
++            self.assertIn(phrase, G.SR.keyphrases("anomaly", "test", title, "").split(", "))
 +        self.assertIn("crash", G.SR.keyphrases("anomaly", "crashes", "x crashed 3 times in an hour", "").split(", "))
 +
 +    def test_masking_keeps_the_json_and_hides_the_values(self):
@@ -9411,10 +9437,10 @@ index 0000000..d896ec5
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_event_sql.py b/over9k/mods/over9k/guardian/tests/test_event_sql.py
 new file mode 100644
-index 0000000..184bc37
+index 0000000..3e7a743
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_event_sql.py
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,105 @@
 +"""The sql command: plain standard SQL on Guardian's events. Synthetic data only.
 +
 +Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_event_sql.py
@@ -9497,6 +9523,21 @@ index 0000000..184bc37
 +        self.assertEqual(self.con.execute("SELECT count(*) FROM events").fetchone(), (5,))
 +        p = cli("sql", "DELETE FROM events")
 +        self.assertEqual((p.returncode, p.stdout, "Traceback" in p.stderr), (2, "", False))
++
++    def test_a_time_that_would_be_answered_wrongly_is_refused(self):
++        self.fill()
++        for bad in ("CAST('2026-12-20 08:00:00' AS TIMESTAMP)", "cast(happened_at as date)", "CAST(happened_at AS TIMESTAMP(0) WITH TIME ZONE)", "CURRENT_TIMESTAMP", "current_date",
++                    "'2026-12-20T08:00:00'", "'2026-12-20 08:00:00Z'", "'2026-12-20 08:00:00+01:00'", "'2026-12-20 8:00:00'", "'2026-12-5'", "datetime('now', '-1 hour')"):
++            with self.assertRaisesRegex(S.RequestError, "the period would be wrong", msg=bad):
++                self.rows(f"SELECT id FROM events WHERE happened_at >= {bad}")
++        self.assertEqual(len(self.rows("SELECT id FROM events WHERE happened_at >= '2026-12-20 08:30:00' -- not CURRENT_DATE")), 3)
++        self.assertEqual(self.rows("SELECT SUBSTRING(happened_at, 1, 10) AS day_of_it, COUNT(*) FROM events GROUP BY SUBSTRING(happened_at, 1, 10)"), [("2026-12-20", 5)])
++        self.assertEqual(self.rows("SELECT CAST(COUNT(*) AS VARCHAR(9)) FROM events WHERE title <> 'CURRENT_DATE' AND title <> 'it''s AS DATE)' AND context IS NULL"), [("4",)])
++
++    @unittest.skipUnless(hasattr(S.sqlite3.Connection, "setconfig"), "needs Python 3.12")
++    def test_a_misspelt_column_in_double_quotes_is_an_error(self):
++        with self.assertRaisesRegex(S.RequestError, "no such column"):
++            self.rows("SELECT id FROM events WHERE \"severty\" = 'error'")
 +
 +    def test_a_query_without_end_is_stopped(self):
 +        with mock.patch.object(Q, "SECONDS", 0.3), self.assertRaisesRegex(S.RequestError, "took more than"):

@@ -55,7 +55,7 @@ python3 -I $H sql "SELECT id, happened_at, title FROM events WHERE LOWER(title) 
 python3 -I $H sql "SELECT session_folder, COUNT(*) AS n FROM events WHERE severity_level >= 2 AND session_folder IS NOT NULL AND happened_at >= '2026-12-25 00:00:00' GROUP BY session_folder HAVING COUNT(*) > 1 ORDER BY n DESC"
 ```
 
-Give the number of rows with `--limit` (1000 unless given; stderr says when there are more), because databases do not agree on how to write it in SQL. Write times as text, and `LOWER(x) LIKE '%word%'` to ignore case. Also fine: `JOIN`, `IN`, `BETWEEN`, `CASE`, `CAST`, `COALESCE`, `UNION`, subqueries, `WITH`, window functions. Refused with a reason: `FETCH FIRST`, `TIMESTAMP '...'`, `INTERVAL`, `EXTRACT`, `ANY`/`ALL`.
+Give the number of rows with `--limit` (1000 unless given; stderr says when there are more), because databases do not agree on how to write it in SQL. Write times as text, and `LOWER(x) LIKE '%word%'` to ignore case. Also fine: `JOIN`, `IN`, `BETWEEN`, `CASE`, `CAST` to a number or text, `COALESCE`, `UNION`, subqueries, `WITH`, window functions. Refused with a reason: `FETCH FIRST`, `TIMESTAMP '...'`, `INTERVAL`, `EXTRACT`, `ANY`/`ALL`, and what SQLite would answer wrongly: `CAST(... AS TIMESTAMP)`, `CURRENT_TIMESTAMP` (it is UTC), `datetime('now')` (UTC too), and a time with a `T`, a zone or a missing zero (`8:00`). The day of an event is `SUBSTRING(happened_at, 1, 10)`.
 
 ## Helper
 
@@ -118,5 +118,6 @@ The Guardian tab's copy button gives a Markdown description (title, time, severi
 - The macOS unified log keeps kernel lines under about 3 hours here: for older events, and for a warning whose folder is first opened later than that, `log-stream.txt` is what remains.
 - Events from before evidence folders existed get theirs on the first `files` or copy click; their log windows may be gone.
 - `sql` redacts what it prints, not the query: a `WHERE` can still test for hidden text. Do not use it to probe for secrets.
+- Session events from before 2026-12-25 12:04 can hold `"session": <redacted>` in `detail`, which is no valid JSON, and too long a "ran for (s)" when the exit was seen late. About a third of all session events have empty `session_...` columns: a count by session or project leaves them out, so say so.
 - `show` and `files` build the evidence folder of an event that has none, which writes a few files under the state folder. `sql` on `detail` and `context` only reads.
 - `read` without `--from` and `--to` redacts the whole file, which takes minutes for a system log: give a range, or `search` first.
