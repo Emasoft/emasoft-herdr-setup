@@ -1460,10 +1460,10 @@ index 0000000..beec408
 +}
 diff --git a/over9k/mods/over9k/guardian/README.md b/over9k/mods/over9k/guardian/README.md
 new file mode 100644
-index 0000000..6ce3232
+index 0000000..245db5e
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/README.md
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,206 @@
 +# Guardian
 +
 +The sidebar's third top tab (Sessions, Prompts, Guardian), macOS only. It keeps a searchable record of anomalies
@@ -1497,7 +1497,8 @@ index 0000000..6ce3232
 +| slow | 30 minutes | packages, system settings, MCP servers, evidence folders of errors |
 +
 +Opening the tab asks for a full look at once, and again every 5 minutes while it stays open in the active window.
-+`evidence.py refresh` does the same for an agent and waits for it. A changed folder is read again after 10 seconds,
++`evidence.py refresh` does the same for an agent and waits for it, for the system log only with `--log`: reading it takes minutes on a
++busy Mac (71 of 78 seconds at a load of 300). A changed folder is read again after 10 seconds,
 +at most every 5 minutes; the end of a followed program is explained within about half a minute. An event found in
 +the system log carries the time of its log line, not the time of the look. What starts and ends between two `ps` is
 +not seen by it; Claude sessions are, through their session files.
@@ -1550,6 +1551,22 @@ index 0000000..6ce3232
 +settings file, or command line) is inferred: Herdr starts its shells with an empty environment, and a settings
 +`env` block is applied inside Claude, so neither shows in the process.
 +
++## Overloads and busy programs
++
++- **Overload** (load over 3 per core, until it is under 2): one event. Its title and text follow the highest load. When it
++  starts, and again when the load is half as high again (at most every 15 minutes, 6 times), a child counts for 10 seconds who
++  uses the CPU, by program and by Claude session, how many threads want a core and at which priority, and who starts
++  programs. A count costs about 1 s of CPU. The load average alone misleads: on 2026-12-24 it was 540 while 313 of the 479
++  waiting threads belonged to one booted iOS Simulator, at a priority that gives way to everything else. Services of root count
++  through `ps`, at the start and the end; "not seen" is what neither saw, mostly programs that ended within half a second.
++- **Busy program** (90% of a core or more for 9 minutes): one stack sample of a second, with the busy threads by name and
++  the busiest code. Threads that wait are only counted. macOS lets a user sample only their own processes.
++- **Performance report**: what macOS writes itself when a program passes a limit for CPU, disk writes or wakeups (`.diag`), also
++  for services of root. The daily statistic of disk writes is left out.
++- **Memory growth**: at least twice as much and 1 GB more than within the last 6 hours, once a day per process. The first
++  hour of a process does not count.
++- `evidence.py profile PID` gives the same picture of any running process at once.
++
 +## Evidence folders
 +
 +`~/.local/state/herdr-guardian/evidence/<YYYYMMDD_HHMMSS±zzzz>-<event hash>-<source>/`, one per event:
@@ -1565,7 +1582,7 @@ index 0000000..6ce3232
 +`log-show.txt` text; everything else is there. The files are raw text in a
 +private folder (mode 700); folders are kept for good.
 +
-+Reading them: `evidence.py` (`list`, `show`, `files`, `read`, `search`, `sql`, `dump`, `refresh`) prints everything
++Reading them: `evidence.py` (`list`, `show`, `files`, `read`, `search`, `sql`, `dump`, `refresh`, `profile`) prints everything
 +through secrets-shield-core and then Guardian's own patterns, and prints nothing (exit 3) when redaction
 +cannot run. The user skill `~/.claude/skills/guardian-evidence` tells agents how to use it.
 +
@@ -1582,6 +1599,7 @@ index 0000000..6ce3232
 +- `anomalies.py`: behaviour monitors (process swarms, duplicate inference servers, crash loops,
 +  disk-wearing writes, free-space changes over 1 GB with the writing processes and their parents, stuck
 +  processes, resources, agent tool-call errors, network, sleep and restarts, stale git locks).
++- `profiler.py`: the count of an overload, stack samples, macOS performance reports, memory growth.
 +- `evidence.py`: the redacting reader of the skill.
 +- `lifecycle.py`: process starts and exits, their causes, mass kills (`log show` of launchd), Claude transcripts
 +  (`/restart`, `/exit`), background and Desktop sessions, disk images, docker events. `apps.json`: the apps,
@@ -1609,6 +1627,9 @@ index 0000000..6ce3232
 +of one core, memory about 40 MB. Half of it is the one `log show` of each full look. The version before it, which
 +followed the log live, looked every 5 to 120 seconds and built a folder for every event, used 5% plus about
 +4% for the log stream over an hour on the same machine. `status.json` breaks the children's cost down by job (`job_cpu`).
++
++Measured again on 2026-12-24, with the overload counts and memory growth added, in the first 22 minutes after a start at a load of about 300:
++34 s of CPU, about 2.6% of one core, memory 45 to 75 MB. 15 s of it were three `log show`, 1 s the one count.
 +
 +Anything that reads megabytes (agent transcripts, ~/.claude.json, the log, evidence) runs in a short-lived child at a low
 +priority, so the engine's own memory stays small. A folder is read again only when its mtime changed.
@@ -3492,10 +3513,10 @@ index 0000000..8eb0827
 +    return open_ro(DB, 5)
 diff --git a/over9k/mods/over9k/guardian/evidence.py b/over9k/mods/over9k/guardian/evidence.py
 new file mode 100755
-index 0000000..e380b1c
+index 0000000..e9b0dde
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/evidence.py
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,409 @@
 +#!/usr/bin/env python3
 +"""Read Guardian's events and evidence with secrets redacted: the helper of the guardian-evidence skill.
 +
@@ -3508,7 +3529,9 @@ index 0000000..e380b1c
 +                                    events the noise filter muted are left out (counted on stderr): --muted shows them
 +  evidence.py list --filter - [--since 24h] [--until T] [--limit 50] [--fields id,time,...] [--session ID]
 +                                    events matching a filter (keywords, regex, origin...), read as JSON from standard input
-+  evidence.py refresh               have Guardian look at everything now; it looks by itself only every 10 minutes
++  evidence.py refresh [--log]       have Guardian look at everything now; it looks by itself only every 10 minutes. The system log
++                                    can take minutes on a busy Mac: --log waits for it too
++  evidence.py profile PID           a running process: parents, memory, what it is busy with, open files, connections, events, reports
 +  evidence.py files ID              the evidence files of an event (collected now if missing)
 +  evidence.py show ID               INDEX.txt and event.json of an event
 +  evidence.py read PATH [--from N] [--to M]   one file under the Guardian state folder, redacted, line range optional
@@ -3525,6 +3548,9 @@ index 0000000..e380b1c
 +import detectors as D  # noqa: E402
 +import search as SR  # noqa: E402
 +import event_search as ES  # noqa: E402
++import anomalies as A  # noqa: E402
++import ledger as P  # noqa: E402
++import profiler as R  # noqa: E402
 +from event_store import RequestError, open_ro  # noqa: E402
 +
 +STATE = os.environ.get("GUARDIAN_STATE") or os.path.join(os.path.expanduser("~"), ".local/state/herdr-guardian")
@@ -3628,13 +3654,13 @@ index 0000000..e380b1c
 +    return raw.decode("utf-8", "replace")
 +
 +
-+def last_look():
-+    """When the last finished full look of the running engine began; None when no engine runs."""
++def last_look(which="swept"):
++    """When the last finished full look of the running engine began; None when no engine runs. "looked": the system log aside."""
 +    try:
 +        with open(os.path.join(STATE, "status.json"), encoding="utf-8") as f:
 +            st = json.load(f)
 +        os.kill(int(st["pid"]), 0)
-+        return float(st.get("swept") or 0) if st.get("beat") else None
++        return float(st.get(which) or 0) if st.get("beat") else None
 +    except (OSError, ValueError, KeyError, TypeError):
 +        return None
 +
@@ -3810,9 +3836,9 @@ index 0000000..e380b1c
 +    say_last_look()
 +
 +
-+def cmd_refresh(_args, _shield):
-+    """Ask Guardian for a full look now and wait until it is over."""
-+    asked = time.time()
++def cmd_refresh(args, _shield):
++    """Ask Guardian for a full look now and wait until it is over; for the system log only with --log, or if it is quick."""
++    asked, log = time.time(), flag(args, "--log")
 +    swept = last_look()
 +    if swept is None:
 +        sys.exit("Guardian is not running: it starts with Herdr. The events stored so far can still be searched")
@@ -3822,11 +3848,57 @@ index 0000000..e380b1c
 +        if (last_look() or 0) >= asked - 45:
 +            print("Guardian has looked at everything: list shows what it found.")
 +            return
++        if not log and time.time() - asked >= 10 and (last_look("looked") or 0) >= asked - 45:
++            print("Guardian has looked at everything but the system log, which it still reads: list shows what it found. Kills, installs, "
++                  "privacy, security and kernel messages of the last minutes may be missing; refresh --log waits for them.")
++            return
 +        time.sleep(1)
 +    sys.exit("Guardian has not finished looking after 3 minutes (a busy Mac, or the system log could not be read): what it has found so far is in list")
 +
 +
-+COMMANDS = {"list": (cmd_list, 0), "phrases": (cmd_phrases, 0), "files": (cmd_files, 1), "show": (cmd_show, 1), "read": (cmd_read, 1),
++def cmd_profile(args, shield):
++    """A running process: who it is, what it is busy with, what it has open, and what Guardian and macOS wrote about it."""
++    if not args[0].isdigit():
++        sys.exit("profile takes a process number")
++    pid, led = int(args[0]), P.Ledger()
++    led.scan()
++    rec = led.find(pid)
++    if not rec:
++        sys.exit(f"no process {pid} is running; what is known of an earlier one: list --any \"pid {pid}\"")
++    out = {"process": led.full(rec), "memory MB": round(A.footprint(pid) / 2**20) or None}
++    run = lambda *argv: subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=60)
++    p = run("/usr/bin/sample", str(pid), "1", "10", "-file", "/dev/stdout")
++    out["stack sample of 1 second"] = R.stack(p.stdout) or f"none: {(p.stderr or p.stdout).strip()[:200]}"
++    kinds, links, fd = {}, [], ""
++    for line in run("/usr/sbin/lsof", "-nP", "-p", str(pid), "-F", "ftn").stdout.splitlines():
++        if line[:1] == "f":
++            fd = line[1:]
++        elif line[:1] == "t":
++            kind = "the program and its libraries" if fd == "txt" else line[1:]
++            kinds[kind] = kinds.get(kind, 0) + 1
++        elif line[:1] == "n" and kind in ("IPv4", "IPv6"):
++            links.append(line[1:])
++    out["open files by type"], out["connections"] = kinds, links[:30]
++    name, reports = os.path.basename(rec["exe"] or rec["name"] or ""), []
++    for d in ("/Library/Logs/DiagnosticReports", os.path.expanduser("~/Library/Logs/DiagnosticReports")):
++        for n in sorted(os.listdir(d), reverse=True) if os.path.isdir(d) else []:
++            if name and n.startswith(name + "_") and n.endswith((".diag", ".spin")) and len(reports) < 5:
++                try:
++                    with open(os.path.join(d, n), errors="replace") as f:
++                        r = R.report(f.read(4 << 20))
++                except OSError:
++                    continue
++                if r:
++                    reports.append({"file": os.path.join(d, n), **r})
++    out["performance reports of macOS about this program"] = reports
++    if os.path.exists(DB):
++        out["Guardian events"] = [f"#{i} {stamp(t)} {title}" for i, t, title in ro().execute(
++            "SELECT id, t, title FROM events WHERE t >= ? AND (title LIKE ? OR json_extract(origin, '$.process.pid') = ?) ORDER BY t DESC LIMIT 20",
++            (rec["start"] or 0, f"%(pid {pid})%", pid))]
++    print(shield(json.dumps({k: v for k, v in out.items() if v}, indent=1, ensure_ascii=False)))
++
++
++COMMANDS = {"profile": (cmd_profile, 1), "list": (cmd_list, 0), "phrases": (cmd_phrases, 0), "files": (cmd_files, 1), "show": (cmd_show, 1), "read": (cmd_read, 1),
 +            "search": (cmd_search, 1), "sql": (cmd_sql, 1), "dump": (cmd_dump, 0), "refresh": (cmd_refresh, 0)}
 +
 +
@@ -3856,10 +3928,10 @@ index 0000000..e380b1c
 +    main(sys.argv[1:])
 diff --git a/over9k/mods/over9k/guardian/filters.json b/over9k/mods/over9k/guardian/filters.json
 new file mode 100644
-index 0000000..9ebea1a
+index 0000000..a8e8324
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/filters.json
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,20 @@
 +{
 +  "// what": "Guardian default noise filter. An event matching a rule is still stored and searchable (evidence.py list --muted) but muted: not in the tab, no evidence folder. Fields: source (exact), title / summary (regex, case-insensitive), every (seconds: keep one event per window, mute the repeats; per_title keys the window by title). Add your own rules under \"mute\" in checks.json; they run after these.",
 +  "// learned": "From the first day on a machine that runs many agents: mostly listening ports, load, process swarms, simulator app installs, and Neural Engine statistics lines reported as memory kills.",
@@ -3873,6 +3945,7 @@ index 0000000..9ebea1a
 +    {"source": "macOS installer", "summary": "MIClientConnection _doInstallationForURL", "why": "apps installed into simulators and devices by Xcode test runs"},
 +    {"source": "processes", "title": "copies of \\(?(python[0-9.]*|bash|zsh|sh|uv|uvx|node|ps|git|rg|grep|sleep|cat|jq|tldr|fastedit)\\)? running", "why": "agents run many shells and interpreters at once"},
 +    {"source": "disk images", "summary": "^simulator runtime image", "why": "simulator runtime images that Xcode attaches and detaches by itself"},
++    {"summary": "^Wrong: the process was still running", "why": "false ends and starts recorded 18 to 25 December 2026 from incomplete process lists, fixed since; kept in the database"},
 +    {"source": "sandbox", "title": "^Sandbox started", "why": "Claude's Bash sandbox runs sandbox-exec for many commands: stored, not shown"},
 +    {"source": "processes: claude", "title": "^Print run", "enabled": false, "why": "example, off: set enabled to true (or copy the rule into checks.json) to silence claude -p and SDK runs"}
 +  ],
@@ -3881,10 +3954,10 @@ index 0000000..9ebea1a
 +}
 diff --git a/over9k/mods/over9k/guardian/guardian.py b/over9k/mods/over9k/guardian/guardian.py
 new file mode 100644
-index 0000000..324062a
+index 0000000..5a5727f
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/guardian.py
-@@ -0,0 +1,1650 @@
+@@ -0,0 +1,1778 @@
 +#!/usr/bin/env python3
 +"""Guardian engine (macOS): one small process that keeps a searchable record of anomalies on this Mac and of
 +anything installed or configured, with the evidence. It alerts nobody: the tab shows the record when it is opened,
@@ -3896,6 +3969,7 @@ index 0000000..324062a
 +  guardian.py refresh       ask the engine for a full look now (the tab when it is opened; evidence.py refresh)
 +  guardian.py clip ID       event ID described in Markdown, with a link to its evidence folder (for the clipboard)
 +  guardian.py status        print the status file the tab reads
++  guardian.py count [S]     who uses the CPU, waits for it and starts programs, for S seconds (10), as JSON
 +
 +What it watches (all detected on its own, nothing machine-specific is written here):
 +  - checks: getcwd in one project folder per disk, run fresh and also held by a long-lived process (the hooks
@@ -3907,7 +3981,7 @@ index 0000000..324062a
 +    MCP servers (user and each project), Herdr mods, git hooks;
 +  - persistence and config: launch agents and daemons, shell startup files, /etc/hosts, ssh keys, sudoers;
 +  - anomalies: load, memory pressure, low disk, disks mounted or gone, crash and hang reports, runaway
-+    processes, new listening ports (see anomalies.py for the behaviour monitors);
++    processes, new listening ports (see anomalies.py for the behaviour monitors, profiler.py for what keeps the Mac busy);
 +  - the macOS unified log, read back with one narrow `log show` per look: kernel disk/USB/APFS errors,
 +    memory kills (jetsam), services that keep exiting abnormally, signals and who sent them, Gatekeeper/XProtect
 +    blocks, sudo and password failures, privacy grants and prompts (tccd), installers; plus /var/log/install.log;
@@ -3941,6 +4015,7 @@ index 0000000..324062a
 +import event_origin as O  # noqa: E402
 +import event_rows as V  # noqa: E402
 +import ledger as P  # noqa: E402
++import profiler as R  # noqa: E402
 +
 +HOME = D.HOME
 +STATE = os.environ.get("GUARDIAN_STATE") or os.path.join(HOME, ".local/state/herdr-guardian")  # override: tests
@@ -4049,13 +4124,17 @@ index 0000000..324062a
 +# ---------------------------------------------------------------- the engine
 +
 +class Engine:
++    looked = 0   # like swept, but once all of the look is over except the log, which takes minutes on a busy Mac
++    over = None  # the overload that goes on, see overload()
++
 +    def __init__(self):
 +        self.ledger = P.Ledger(D.redact)  # every process, also those that have ended. First: what starts meanwhile is seen
 +        self.ledger.scan()
 +        self.ledger.load(LEDGER)
 +        self.ledger.start()
 +        self.con = db()
-+        SR.backfill(self.con)  # key phrases and index entries for events stored before they existed
++        while SR.backfill(self.con):  # key phrases and index entries for events stored without them
++            pass
 +        V.backfill(self.con)  # and origins
 +        self.g = D.Gate()
 +        self.cfg = self.load_config()
@@ -4073,6 +4152,7 @@ index 0000000..324062a
 +        self.rev = 0
 +        self.started = now()
 +        self.sweep_at = self.swept = 0  # when the last full look began; the same, once it is over and the log was read
++        self.growth = R.Growth()
 +        self.log_ok = 0        # when the last log read that succeeded began
 +        self.kpat = {}         # message pattern -> when it was last reported
 +        self.respawns = {}     # launchd service -> times it exited abnormally in the last hour
@@ -4179,9 +4259,30 @@ index 0000000..324062a
 +        cur = self.con.execute(
 +            "INSERT INTO events(t, sev, kind, source, title, summary, detail, context, tags, muted, origin) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
 +            (t, sev, kind, source, title, summary, det, pack(context) if context else None, tags, int(muted), org))
++        # search() joins the index: without its entry an event is stored but found by no search
++        SR.index_event(self.con, cur.lastrowid, tags, SR.description(title, summary, det))
 +        self.con.commit()
 +        self.rev += 1
 +        return cur.lastrowid
++    def amend(self, eid, more, title=None, summary=None):
++        """What became known later about an event: into its detail, and its text when given. The search finds the new text."""
++        row = self.con.execute("SELECT kind, source, title, summary, detail FROM events WHERE id=?", (eid,)).fetchone()
++        if not row:
++            return
++        kind, source, was_title, was_summary, was = row
++        try:
++            detail = json.loads(was) if was else {}
++        except ValueError:  # cut at the size limit
++            detail = {"earlier": was}
++        det = D.redact(json.dumps({**detail, **more}, indent=1, default=str))[:200000]
++        title = was_title if title is None else D.redact(title)[:500]
++        summary = was_summary if summary is None else D.redact(summary)[:500]
++        tags = SR.keyphrases(kind, source, title, summary)
++        self.con.execute("UPDATE events SET title=?, summary=?, detail=?, tags=? WHERE id=?", (title, summary, det, tags, eid))
++        SR.index_event(self.con, eid, tags, SR.description(title, summary, det))
++        self.con.commit()
++        self.rev += 1
++
 +    def add_context(self, eid, extra):
 +        row = self.con.execute("SELECT context FROM events WHERE id=?", (eid,)).fetchone()
 +        ctx = unpack(row[0]) if row and row[0] else {}
@@ -4478,7 +4579,12 @@ index 0000000..324062a
 +                if j["kind"] == "check":
 +                    self.check_result(j["id"], rc == 0 and not timed_out, ms, text if rc else (f"timed out after {j['timeout']} s" if timed_out else ""))
 +                elif j["kind"] == "ps":
-+                    self.on_ps(text)
++                    # Only a whole list: a ps that hung and was killed names few processes or none, and every other one
++                    # would be recorded as ended, then as started at the next look (2026-12-25: 26 sessions at once).
++                    if rc == 0 and not timed_out:
++                        self.on_ps(text)
++                    else:
++                        print(f"{stamp()} the process list was not used: " + (f"timed out after {j['timeout']} s" if timed_out else f"exit {rc}"), file=sys.stderr)
 +                elif j["kind"] == "lsof":
 +                    self.on_lsof(text)
 +                elif j["kind"] == "agents":
@@ -4512,6 +4618,10 @@ index 0000000..324062a
 +                    self.diff("sys.settings", "system setting", "permission", "notice", items or None)
 +                elif j["kind"] == "files":
 +                    self.mon.on_files(text, j["eid"])
++                elif j["kind"] == "count":
++                    self.on_count(j["over"], j["t0"], json.loads(text))
++                elif j["kind"] == "stack":
++                    self.on_stack(j["eid"], text)
 +                elif j["kind"] == "therm":
 +                    self.mon.on_therm(text)
 +                elif j["kind"] == "snaps":
@@ -4545,14 +4655,14 @@ index 0000000..324062a
 +
 +    def episode(self, key, bad, sev, title, summary="", detail=None, ok_title=None, by=None):
 +        """One event when a condition starts, one when it ends, nothing in between. `by`: name who uses the most CPU (2) or
-+        memory (3), see Monitors.busiest."""
++        memory (3), see Monitors.busiest. Returns the number of the event of a start."""
 +        was = self.anom.get(key)
 +        if bad and not was:
 +            self.anom[key] = now()
 +            if by:
 +                who, largest = self.mon.busiest(by)
 +                summary, detail = " ".join(x for x in (summary, who and f"Most used by {who}.") if x), {**(detail or {}), **largest}
-+            self.event(sev, "anomaly", key, title, summary, detail, {"top processes": self.top_ps})
++            return self.event(sev, "anomaly", key, title, summary, detail, {"top processes": self.top_ps})
 +        elif not bad and was:
 +            del self.anom[key]
 +            self.event("info", "anomaly", key, ok_title or f"{key}: back to normal", f"after {int((now() - was) / 60)} min")
@@ -4562,10 +4672,7 @@ index 0000000..324062a
 +    def anomalies(self):
 +        if not self.rows:
 +            return  # just started: on_ps comes back here once there is a process list, so that an event can say who
-+        load = os.getloadavg()[0]
-+        hi = self.anom.get("load")
-+        self.episode("load", load > NCPU * (2 if hi else 3), "warn", f"Load average {load:.0f} on {NCPU} cores",
-+                     "The machine is overloaded: tools slow down and hooks can time out.", {"loadavg": os.getloadavg()}, "Load back to normal", by=2)
++        self.overload(os.getloadavg()[0])
 +        for d in {"/", *["/".join(os.path.realpath(p).split("/")[:3]) for p in self.projects if os.path.realpath(p).startswith("/Volumes/")]}:
 +            try:
 +                s = os.statvfs(d)
@@ -4578,6 +4685,64 @@ index 0000000..324062a
 +        if level is not None:
 +            self.episode("memory", level >= 2, "error" if level >= 4 else "warn", f"Memory pressure {'critical' if level >= 4 else 'high'}",
 +                         "", {"level": level}, "Memory pressure back to normal", by=3)
++
++    COUNT_EVERY, COUNT_MOST = 900, 6  # a count costs about 1 s of CPU: seldom, and not without end in one overload
++
++    def overload(self, load):
++        """One event per overload. It follows the highest load, and says what used the CPU, who waited and who started
++        programs: counted when it starts, and again when the load is half as high again."""
++        hi = self.anom.get("load")
++        eid = self.episode("load", load > NCPU * (2 if hi else 3), "warn", f"Load average {load:.0f} on {NCPU} cores",
++                           "The machine is overloaded: tools slow down and hooks can time out.", {"loadavg": os.getloadavg()}, "Load back to normal", by=2)
++        if eid:
++            self.over = {"eid": eid, "since": now(), "first": load, "peak": load, "peak_at": now(), "said": load, "counted": 0, "count_at": 0, "asked": 0, "counts": []}
++        o = self.over
++        if not o:
++            return
++        if load > o["peak"]:
++            o["peak"], o["peak_at"] = load, now()
++        ended = "load" not in self.anom
++        if ended:
++            self.over = None
++        elif load >= 1.5 * o["counted"] and now() - o["count_at"] >= self.COUNT_EVERY and o["asked"] < self.COUNT_MOST:
++            o["counted"], o["count_at"], o["asked"] = load, now(), o["asked"] + 1
++            self.spawn("count", [sys.executable, "-I", "-B", os.path.abspath(__file__), "count"], timeout=60, over=o)
++        if o["peak"] >= 1.25 * o["said"] or ended and o["peak"] > o["said"]:
++            self.tell_overload(o)
++
++    def tell_overload(self, o):
++        o["said"] = o["peak"]
++        clock = lambda t: time.strftime("%H:%M", time.localtime(t))
++        text = f"The machine is overloaded: load {o['first']:.0f} at {clock(o['since'])}, highest {o['peak']:.0f} at {clock(o['peak_at'])}."
++        if o["counts"]:
++            text += f" At {o['counts'][-1]['at'][11:16]}, {R.told(o['counts'][-1])}"
++        self.amend(o["eid"], {"highest load": round(o["peak"]), "at": stamp(o["peak_at"]), "what used the Mac": o["counts"]},
++                   f"Load average {o['peak']:.0f} on {NCPU} cores", text)
++
++    def on_count(self, o, t0, c):
++        o["counts"].append({"at": stamp(t0), **c})
++        self.tell_overload(o)
++
++    def on_stack(self, eid, text):
++        """The stack sample of a busy process: what it was busy with. macOS lets a user sample only their own processes."""
++        s = R.stack(text)
++        row = self.con.execute("SELECT summary FROM events WHERE id=?", (eid,)).fetchone()
++        busy = ", ".join(f"{name} {p}%" for name, p in s.get("busy threads, % of the time", [])[:3])
++        self.amend(eid, {"stack sample": s or {"none": text.strip()[:300] or "it had ended"}},
++                   summary=f"{row[0]} · busy threads: {busy}" if row and busy else None)
++
++    def on_growth(self, full):
++        """Memory that keeps growing. Of this user's processes what they hold, compressed memory included; of others what ps shows."""
++        sizes, names = {}, {}
++        for pid, _pp, _cpu, rss, _state, name in full:
++            rec = self.ledger.find(pid)
++            key = (pid, (rec["start"] or rec.get("seen") or 0) if rec else 0)
++            sizes[key], names[pid] = A.footprint(pid) or rss * 1024, rec and rec["name"] or name.split(" ")[0]
++        size = lambda b: f"{b / 2**30:.1f} GB" if b >= 2**30 else f"{b / 2**20:.0f} MB"
++        for pid, was, is_, since in self.growth.feed(now(), sizes):
++            name = os.path.basename(names[pid])
++            self.event("warn", "anomaly", "process", f"{name} (pid {pid}) grew from {size(was)} to {size(is_)} of memory in {(now() - since) / 3600:.1f} hours",
++                       names[pid][:300], None, {"top processes": self.top_ps}, self.mon.origin(pid, names[pid], resource="memory"))
 +
 +    def on_ps(self, text):
 +        full = []
@@ -4598,6 +4763,7 @@ index 0000000..324062a
 +            self.anomalies()
 +        self.mon.on_ps(full, self.top_ps)
 +        self.life.on_ps(full)
++        self.on_growth(full)
 +        rows = [(p, c, r, (self.ledger.find(p) or {}).get("name") or n.split(" ")[0]) for p, _pp, c, r, _s, n in full]
 +        seen = set()
 +        for pid, cpu, rss, name in rows:
@@ -4605,8 +4771,10 @@ index 0000000..324062a
 +            if cpu >= 90:
 +                since, told = self.ps_hist.get(pid, (now(), False))
 +                if not told and now() - since >= 540:  # timed, not counted: looks come sooner while the tab is open
-+                    self.event("warn", "anomaly", "process", f"{os.path.basename(name)} (pid {pid}) at {cpu:.0f}% CPU for {int((now() - since) / 60)} minutes",
-+                               name[:300], None, {"top processes": self.top_ps}, self.mon.origin(pid, name, resource="cpu"))
++                    eid = self.event("warn", "anomaly", "process", f"{os.path.basename(name)} (pid {pid}) at {cpu:.0f}% CPU for {int((now() - since) / 60)} minutes",
++                                     name[:300], None, {"top processes": self.top_ps}, self.mon.origin(pid, name, resource="cpu"))
++                    # one second, every 10 ms: about 1 s of CPU
++                    self.spawn("stack", ["/usr/bin/sample", str(pid), "1", "10", "-file", "/dev/stdout"], timeout=60, cap=8000000, eid=eid)
 +                    told = True
 +                self.ps_hist[pid] = (since, told)
 +            else:
@@ -4787,7 +4955,32 @@ index 0000000..324062a
 +            self.crash_due = True
 +            self.later.append((now() + 5, look))
 +
++    def perf_reports(self):
++        """What macOS writes when a program passes a limit for CPU, disk writes or wakeups (.diag). It is the only view into a
++        busy service of root. The first look is the baseline; macOS clears old reports away by itself, which is no news."""
++        new = {os.path.join(d, n) for d in self.CRASH_DIRS for n in self.g.ls(d) or [] if n.endswith(".diag") and not n.startswith(".")}
++        if not new:
++            return
++        old, first = set(self.snapshot("sys.perf")), not self.con.execute("SELECT 1 FROM meta WHERE k='seen:sys.perf'").fetchone()
++        with self.con:
++            self.con.executemany("INSERT OR REPLACE INTO snap(det, key, fp, body) VALUES('sys.perf',?,'',NULL)", [(p,) for p in new - old])
++            self.con.executemany("DELETE FROM snap WHERE det='sys.perf' AND key=?", [(p,) for p in old - new])
++            self.con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('seen:sys.perf', ?)", (str(int(now())),))
++        for p in sorted(new - old) if not first else []:
++            try:
++                with open(p, errors="replace") as f:
++                    text = f.read(4 << 20)
++            except OSError as e:
++                self.perm_note("performance reports", e)
++                continue
++            r = R.report(text)
++            if r:
++                pid = int(r["PID"]) if r.get("PID", "").isdigit() else None
++                self.event("notice", "anomaly", "performance report", R.headline(r), f"memory {r['Footprint']}" if r.get("Footprint") else "",
++                           {**r, "file": p}, origin={"process": {k: v for k, v in (("name", r["Command"]), ("pid", pid)) if v}}, at=R.report_time(text))
++
 +    def crash_reports(self):
++        self.perf_reports()
 +        new = {}
 +        for d in self.CRASH_DIRS:
 +            for n in self.g.ls(d) or []:
@@ -4825,8 +5018,11 @@ index 0000000..324062a
 +            with open(path, errors="replace") as f:
 +                text = f.read(8 << 20)
 +            d = json.loads(text.split("\n", 1)[1])
-+        except (OSError, ValueError, IndexError):
++        except OSError:
 +            return {}, {}
++        except (ValueError, IndexError):  # not a crash report: a hang (.spin) is written like a performance report
++            r = R.report(text)
++            return ({"process": {"name": r["Command"]}}, {**r, "summary": R.headline(r)}) if r else ({}, {})
 +        if not isinstance(d, dict) or not isinstance(d.get("pid"), int):
 +            return {}, {}
 +        try:
@@ -4881,7 +5077,7 @@ index 0000000..324062a
 +        ru = __import__("resource")
 +        me, kids = ru.getrusage(ru.RUSAGE_SELF), ru.getrusage(ru.RUSAGE_CHILDREN)
 +        st = {
-+            "v": VERSION, "rev": self.rev, "beat": int(now()) if beat is None else beat, "swept": int(self.swept), "pid": os.getpid(),
++            "v": VERSION, "rev": self.rev, "beat": int(now()) if beat is None else beat, "swept": int(self.swept), "looked": int(self.looked), "pid": os.getpid(),
 +            "started": int(self.started),
 +            "cpu_s": round(me.ru_utime + me.ru_stime, 1), "children_cpu_s": round(kids.ru_utime + kids.ru_stime, 1),
 +            "job_cpu": {k: {"runs": n, "cpu_s": round(s, 1)} for k, (n, s) in sorted(self.job_cpu.items(), key=lambda x: -x[1][1])},
@@ -5090,6 +5286,9 @@ index 0000000..324062a
 +            if now() >= self.due.get("life", 0):
 +                self.life.tick()
 +                self.due["life"] = now() + (5 if self.life.busy() else SWEEP)
++            if self.sweep_at > self.looked and not any(j["kind"] in SWEEP_JOBS - {"logs"} for j in self.jobs):
++                self.looked = self.sweep_at
++                self.rev += 1
 +            if self.log_ok >= self.sweep_at > self.swept and not any(j["kind"] in SWEEP_JOBS for j in self.jobs):
 +                self.swept = self.sweep_at
 +                self.rev += 1
@@ -5512,6 +5711,8 @@ index 0000000..324062a
 +        open(os.path.join(REQ, "run-" + argv[1].replace("/", "%2F")), "w").close()
 +    elif cmd == "refresh":
 +        open(os.path.join(REQ, "refresh"), "w").close()
++    elif cmd == "count":
++        print(json.dumps(R.count(float(argv[1]) if len(argv) > 1 else 10)))
 +    elif cmd == "agents":
 +        print(json.dumps({"stats": A.agent_stats(), "new_runs": A.new_runs()}))
 +    elif cmd == "kills" and len(argv) == 3:
@@ -5915,10 +6116,10 @@ index 0000000..05d4677
 +        return " · ".join(x for x in (cmd[:140], (self.where(rec) or "") and f"in {self.where(rec)}", up and f"started by {up}") if x)
 diff --git a/over9k/mods/over9k/guardian/lifecycle.py b/over9k/mods/over9k/guardian/lifecycle.py
 new file mode 100644
-index 0000000..9954e6e
+index 0000000..93cb44f
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/lifecycle.py
-@@ -0,0 +1,1343 @@
+@@ -0,0 +1,1354 @@
 +"""Guardian lifecycle: when programs start and end, and why.
 +
 +Followed from start to exit: Claude Code sessions (CLI, background, print runs, Desktop sessions), Herdr, Claude
@@ -6331,6 +6532,16 @@ index 0000000..9954e6e
 +
 +# ---------------------------------------------------------------- the stateful part
 +
++def running(pid):
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except OSError:  # it runs, as another user
++        pass
++    return True
++
++
 +class Lifecycle:
 +    def __init__(self, eng):
 +        self.e = eng
@@ -6488,7 +6699,8 @@ index 0000000..9954e6e
 +                    self.track(pid, ppid, a["kind"], a["name"], argv, cmd)
 +        # An exit whose NOTE_EXIT watch failed: classify it now, late.
 +        for pid in [p for p in self.procs if p not in alive]:
-+            self.on_exit(pid, late=True)
++            if not running(pid):  # missing from the list is not proof: the list can be incomplete
++                self.on_exit(pid, late=True)
 +        self.baseline = False
 +
 +    def chain(self, pid):
@@ -7364,12 +7576,321 @@ index 0000000..ae76e58
 +p "Time Machine" /usr/bin/tmutil destinationinfo
 +p "Bluetooth power" /usr/bin/defaults read /Library/Preferences/com.apple.Bluetooth ControllerPowerState
 +p "Remote login (ssh) and screen sharing" /bin/sh -c '/bin/launchctl print system/com.openssh.sshd >/dev/null 2>&1 && echo "ssh: on" || echo "ssh: off"; /bin/launchctl print system/com.apple.screensharing >/dev/null 2>&1 && echo "screen sharing: on" || echo "screen sharing: off"'
+diff --git a/over9k/mods/over9k/guardian/profiler.py b/over9k/mods/over9k/guardian/profiler.py
+new file mode 100644
+index 0000000..d8cea46
+--- /dev/null
++++ b/over9k/mods/over9k/guardian/profiler.py
+@@ -0,0 +1,303 @@
++"""What keeps the Mac, or one process, busy: the numbers behind an overload, a stack sample, a macOS performance report and
++slow memory growth. No administrator rights are needed.
++
++  count(seconds)   who uses the CPU, who waits for a core, who starts programs. Runs as a child: guardian.py count
++  stack(text)      the output of /usr/bin/sample: busy threads apart from waiting ones
++  report(text)     a .diag or .spin file macOS wrote: the limit that was passed, memory growth, the busiest code
++  Growth           programs whose memory keeps growing
++
++The idea of sampling a busy process and naming its busy code comes from joemccann/claude-trace; the code and the rules are
++Guardian's own. Its rules count words in the sample ("CFRunLoop" more than 100 times: spinning), which is also true of an
++idle program with many threads, so here only the time a thread does not wait counts.
++"""
++import collections, ctypes, datetime, json, os, re, subprocess, time
++
++import ledger as P
++
++SESSIONS = os.environ.get("GUARDIAN_SESSIONS_DIR") or os.path.expanduser("~/.claude/sessions")
++RUNNERS = re.compile(r"(node|bun|deno|python[\d.]*|bash|sh|zsh|uv|perl|ruby|env)$", re.I)  # they run a script: its name says more
++SIMULATOR = re.compile(r"SimulatorRuntime|RuntimeRoot|/CoreSimulator/")
++SHORT = "ended too soon to be read"
++PATIENCE = 15  # seconds for one ps: a count must be over before the engine stops waiting for it (60 s)
++BACKGROUND = 4  # macOS runs threads of this priority only when nothing else wants the core
++
++
++class _Task(ctypes.Structure):  # struct proc_taskinfo
++    _fields_ = [(n, ctypes.c_uint64) for n in ("virtual", "resident", "user", "system", "threads_user", "threads_system")] + \
++               [(n, ctypes.c_int32) for n in ("policy", "faults", "pageins", "cow", "sent", "received", "calls_mach", "calls_unix", "switches",
++                                              "threads", "running", "priority")]
++
++
++class _Base(ctypes.Structure):
++    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
++
++
++_sys = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
++
++
++def tick():
++    """Seconds in one unit of the kernel's CPU times."""
++    b = _Base()
++    _sys.mach_timebase_info(ctypes.byref(b))
++    return b.numer / b.denom / 1e9
++
++
++def cores_used():
++    """(programs, macOS itself, idle) since the Mac started, in ticks of all cores together."""
++    v, n = (ctypes.c_uint32 * 4)(), ctypes.c_uint32(4)
++    _sys.host_statistics(_sys.mach_host_self(), 3, v, ctypes.byref(n))
++    return v[0] + v[3], v[1], v[2]
++
++
++class People:
++    """Names for processes: the program, and who it belongs to."""
++
++    def __init__(self):
++        self.known = {}
++
++    def look(self, pid):
++        """(program, parent, is it a Claude session) of a process, read once."""
++        if pid not in self.known:
++            b = P._Bsd()
++            up = b.ppid if P._pidinfo(pid, 3, b) else 0
++            c = P.command(pid)
++            exe, args = (c[0] or "", c[1]) if c else (P.program(pid) or "", [])
++            name = os.path.basename(args[0] if args else exe).lstrip("-") or (b.name or b.comm).decode("utf-8", "replace") or SHORT
++            claude = bool(args) and os.path.basename(args[0]) == "claude"
++            if SIMULATOR.search(exe):
++                name = "iOS Simulator"
++            elif RUNNERS.match(name):
++                own = args[1:next((i for i, a in enumerate(args) if a in ("-c", "-e")), None)]  # after -c comes a text, not a file
++                script = next((a for a in own if "/" in a and a[0] != "-" and len(a) < 300), "")
++                name += " " + "/".join(script.split("/")[-2:])[:60] if script else ""
++            self.known[pid] = (name, up, claude)
++        return self.known[pid]
++
++    def owner(self, pid):
++        """The Claude session above a process, else the outermost program that started it."""
++        top = SHORT
++        for _ in range(40):
++            if pid <= 1:
++                break
++            name, up, claude = self.look(pid)
++            if claude:
++                try:
++                    with open(os.path.join(SESSIONS, f"{pid}.json")) as f:
++                        name = os.path.basename(json.load(f).get("cwd") or "") or "?"
++                except (OSError, ValueError):
++                    name = "?"
++                return f"Claude session {name} ({pid})"
++            top, pid = name, up
++        return top
++
++
++def others(text):
++    """pid -> (CPU seconds, program) from ps, which also sees the processes of root and of other users."""
++    out = {}
++    for line in text.splitlines():
++        f = line.split(None, 2)
++        try:
++            days, _, clock = f[1].rpartition("-")
++            s = 0.0
++            for x in clock.split(":"):
++                s = s * 60 + float(x)
++            out[int(f[0])] = s + 86400 * int(days or 0), os.path.basename(f[2])
++        except (IndexError, ValueError):
++            continue
++    return out
++
++
++def ps():
++    """others() now, and how long ps took. On an overloaded Mac it sometimes hangs (76 s on 2026-12-24): then nothing."""
++    t = time.time()
++    try:
++        p = subprocess.run(["/bin/ps", "-axo", "pid=,time=,comm="], capture_output=True, text=True, errors="replace", timeout=PATIENCE)
++    except subprocess.TimeoutExpired:
++        return {}, time.time() - t
++    return others(p.stdout), time.time() - t
++
++
++def ranked(counter, over, least, most=10):
++    return [[k, round(v / over, 2)] for k, v in counter.most_common(most) if v / over >= least]
++
++
++def count(seconds=10):
++    """Who uses the CPU, who waits for a core and who starts programs, for some seconds.
++
++    Processes of this user are read every half second, so that programs that end meanwhile count too. Those of root and of
++    other users can only be read through ps, at the start and at the end. What neither sees is said as "not seen"."""
++    who, unit, t, me = People(), tick(), _Task(), os.getpid()
++    used, waits, owners, starts, started, last = (collections.Counter() for _ in range(6))
++    behind = looks = due = 0
++    before, slow = ps()
++    h0, t0 = cores_used(), time.time()
++    seen, mine = set(P.pids() or ()), set()
++    while True:
++        at = time.time()
++        there = set(P.pids() or ())
++        for pid in there - seen:
++            if pid != me:
++                starts[who.owner(pid)] += 1
++                started[who.look(pid)[0]] += 1
++        seen |= there
++        if at >= due or at - t0 >= seconds:
++            due, looks = at + 0.5, looks + 1
++            for pid in there:
++                if not P._pidinfo(pid, 4, t):
++                    continue
++                mine.add(pid)
++                total = t.user + t.system
++                if looks > 1 and total > last[pid]:  # the first look is what they had used before
++                    used[who.look(pid)[0]] += (total - last[pid]) * unit
++                    owners[who.owner(pid)] += (total - last[pid]) * unit
++                last[pid] = total
++                if t.running > 0:
++                    waits[who.look(pid)[0]] += t.running
++                    behind += t.running if t.priority <= BACKGROUND else 0
++        if at - t0 >= seconds:
++            break
++        time.sleep(0.01)
++    took, h1 = time.time() - t0, cores_used()
++    after, slower = ps()
++    for pid, (s, name) in after.items():
++        if pid not in mine and pid in before and s > before[pid][0]:
++            used[name] += s - before[pid][0]
++            owners["macOS and other users"] += s - before[pid][0]
++    ticks = sum(h1) - sum(h0) or 1
++    busy, kernel, idle = ((b - a) * (os.cpu_count() or 1) / ticks for a, b in zip(h0, h1))
++    queue, looks = sum(waits.values()), max(looks, 1)
++    return {"seconds": round(took, 1), "load": round(os.getloadavg()[0]), "a list of all processes took, in seconds": round(max(slow, slower), 1),
++            "cores": {"programs": round(busy, 1), "macOS itself": round(kernel, 1), "idle": round(idle, 1),
++                      "not seen": round(max(0, busy + kernel - sum(used.values()) / took), 1)},
++            "CPU by program, in cores": ranked(used, took, 0.05, 14), "CPU by owner, in cores": ranked(owners, took, 0.05, 14),
++            "threads that run or wait for a core": round(queue / looks),
++            "of these at background priority, %": round(100 * behind / queue) if queue else 0,
++            "waiting threads by program": ranked(waits, looks, 0.5),
++            "programs started per second": round(sum(starts.values()) / took), "started by, per second": ranked(starts, took, 0.1),
++            "programs started, per second": ranked(started, took, 0.1)}
++
++
++def told(c):
++    """A count in a few sentences."""
++    def top(key, n=3):
++        return ", ".join(f"{k} {v:g}" for k, v in c[key][:n]) or "nothing"
++    k = c["cores"]
++    return (f"CPU: {k['programs']} cores in programs, {k['macOS itself']} in macOS itself, {k['idle']} idle; most {top('CPU by program, in cores')}. "
++            f"{c['threads that run or wait for a core']} threads want a core, {c['of these at background priority, %']}% at background priority; "
++            f"most {top('waiting threads by program', 1)}. {c['programs started per second']} programs start per second.")
++
++
++# ---- one process
++
++LINE = re.compile(r"^([ +!:|]*)(\d+) (.*)")
++WAIT = re.compile(r"mach_msg|kevent|psynch_|ulock_wait|semaphore_|__select|workq_kernreturn|semwait|syscall_thread_switch|sigwait|__accept|start_wqthread"
++                  r"|(^|_)(read|poll)(_nocancel)?  \(in libsystem_kernel|__recvfrom|__wait4|nanosleep")
++WATCHER = re.compile(r"fsevents|file.?watch", re.I)
++
++
++def stack(text):
++    """What a stack sample says: which threads were busy and in which code. A thread that waits is not busy, whatever it is
++    called. Empty when the text is not a sample."""
++    if "Call graph:" not in text:
++        return {}
++    tree = text.split("Call graph:", 1)[1]
++    for end in ("\nBinary Images:", "\nTotal number in stack", "\nSort by top of stack"):
++        tree = tree.split(end, 1)[0]
++    threads, code, inside, samples = [], collections.Counter(), [], 0
++
++    def close(depth):
++        while inside and inside[-1][0] >= depth:
++            _, n, below, label = inside.pop()
++            if n > below and not WAIT.search(label):
++                threads[-1][1] += n - below
++                code[re.sub(r"\s+load address.*|\s+\+ [\d,.]+.*|\s+\[0x.*", "", label)[:90]] += n - below
++
++    for line in tree.splitlines():
++        m = LINE.match(line)
++        if not m:
++            continue
++        depth, n, label = len(m[1]), int(m[2]), m[3]
++        close(depth)
++        if label.startswith("Thread_"):
++            threads.append([re.sub(r"^Thread_\S+\s*(DispatchQueue_\d+: )?", "", label).strip(" :") or "unnamed", 0])
++            samples = max(samples, n)
++        elif threads:
++            if inside:
++                inside[-1][2] += n
++            inside.append([depth, n, 0, label])
++    close(0)
++    if not samples:
++        return {}
++    busy = sorted(((min(100, round(100 * n / samples)), name) for name, n in threads), reverse=True)
++    out = {"threads": len(threads), "threads that only waited": sum(p < 1 for p, _ in busy),
++           "busy threads, % of the time": [[name, p] for p, name in busy if p >= 1][:8],
++           "busiest code, samples": [[k, n] for k, n in code.most_common(8)]}
++    watchers = sum(bool(WATCHER.search(name)) for name, _ in threads)
++    if watchers:
++        out["threads that watch files"] = watchers
++    for key in ("Physical footprint", "Physical footprint (peak)"):
++        m = re.search(rf"^{re.escape(key)}:\s+(\S+)", text, re.M)
++        if m:
++            out[key.lower()] = m[1]
++    return out
++
++
++REPORT_KEYS = ("Command", "Path", "PID", "Event", "Reason", "Action taken", "CPU", "Writes", "Wakeups", "Duration", "Footprint")
++
++
++def report(text):
++    """The facts of a performance report macOS wrote (.diag, .spin). It covers services of root, which no user can sample.
++    Empty when the text is not one, or is the daily statistic of disk writes, which is about no single program."""
++    out = {}
++    for key in REPORT_KEYS:
++        m = re.search(rf"^{key}: +(\S.*)$", text, re.M)
++        if m:
++            out[key] = m[1].strip()[:400]
++    if not (out.get("Command") and (out.get("Event") or out.get("Reason"))):
++        return {}
++    m = re.search(r"^Heaviest stack[^\n]*\n((?:[ \t]+\S[^\n]*\n)+)", text, re.M)
++    if m:
++        out["busiest code"] = [x.strip()[:200] for x in m[1].splitlines()[:25]]
++    return out
++
++
++def report_time(text):
++    """When what a report is about began."""
++    m = re.search(r"^Date/Time: +(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)? ([+-]\d{4})$", text, re.M)
++    return datetime.datetime.strptime(m[1] + m[2], "%Y-%m-%d %H:%M:%S%z").timestamp() if m else None
++
++
++def headline(r):
++    """A report in one line."""
++    amount = next((r[k] for k in ("CPU", "Writes", "Wakeups") if "over" in r.get(k, "")), "") or r.get("Reason", "")
++    return f"{r['Command']}: {r.get('Event', 'report')}" + (f", {amount}" if amount else "")
++
++
++class Growth:
++    """Programs whose memory keeps growing: at least twice as much and 1 GB more than within the last 6 hours, told once a day.
++
++    What a program takes in its first hour is its normal size, not growth: a compiler or a new Claude session would be told
++    about each time. (fseventsd went from 72 MB to 7.7 GB on 2026-12-23 and 24, just under the fixed limit of 8 GB.)"""
++    YOUNG, WINDOW, EVERY, MORE, AGAIN = 3600, 6 * 3600, 1800, 2**30, 86400
++
++    def __init__(self):
++        self.points, self.said = {}, {}  # (pid, start) -> [(time, bytes)], and -> when it was told
++
++    def feed(self, t, sizes):
++        """`sizes`: (pid, start) -> bytes, of every running process. Returns [(pid, bytes then, bytes now, since when)]."""
++        out = []
++        for key in [k for k in self.points if k not in sizes]:
++            self.points.pop(key)
++            self.said.pop(key, None)
++        for key, size in sizes.items():
++            if not key[1] or t - key[1] < self.YOUNG:
++                continue
++            points = self.points.setdefault(key, [])
++            points[:] = [p for p in points if t - p[0] <= self.WINDOW]
++            low = min(points, key=lambda p: p[1], default=None)
++            if low and size >= 2 * low[1] and size - low[1] >= self.MORE and (key not in self.said or t - self.said[key] >= self.AGAIN):
++                self.said[key] = t
++                out.append((key[0], low[1], size, low[0]))
++            if not points or t - points[-1][0] >= self.EVERY:
++                points.append((t, size))
++        return out
 diff --git a/over9k/mods/over9k/guardian/search.py b/over9k/mods/over9k/guardian/search.py
 new file mode 100644
-index 0000000..d872edd
+index 0000000..c4ca450
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/search.py
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,205 @@
 +"""Guardian event search: key phrases, the full-text index, and one search used by the tab and the skill.
 +
 +Every event gets key phrases (`tags`, comma-separated) naming its type in plain words ("disk space change",
@@ -7390,6 +7911,8 @@ index 0000000..d872edd
 +    (r"load average|overloaded", ["system overload"]),
 +    (r"\bswap\b|memory|jetsam", ["memory pressure"]),
 +    (r"crash|hang report", ["crash"]),
++    (r"performance report", ["performance report"]),
++    (r"\) grew from .* of memory", ["memory growth"]),
 +    (r"abnormal|exited due to|respawn|keeps? (exiting|restarting)", ["service restart loop"]),
 +    (r"inference server|llama|ollama|mlx|vllm|LM Studio", ["local llm server"]),
 +    (r"copies of .* running|swarm", ["process swarm"]),
@@ -7478,8 +8001,11 @@ index 0000000..d872edd
 +
 +
 +def backfill(con, limit=5000):
-+    """Key phrases and index entries for events stored before they existed. Returns how many were done."""
-+    rows = con.execute("SELECT id, kind, source, title, summary, detail FROM events WHERE tags IS NULL LIMIT ?", (limit,)).fetchall()
++    """Key phrases and index entries for events stored without them. Returns how many were done: call it until it says 0.
++
++    Both are looked for: the events of 2026-12-22 to 24 have key phrases and no index entry, and no search found them."""
++    rows = con.execute("SELECT id, kind, source, title, summary, detail FROM events "
++                       "WHERE tags IS NULL OR id NOT IN (SELECT rowid FROM events_fts) LIMIT ?", (limit,)).fetchall()
 +    for i, kind, source, title, summary, detail in rows:
 +        tags = keyphrases(kind, source, title, summary)
 +        con.execute("UPDATE events SET tags=? WHERE id=?", (tags, i))
@@ -7624,10 +8150,10 @@ index 0000000..a9647b3
 +        return cur.lastrowid
 diff --git a/over9k/mods/over9k/guardian/tests/origin_base.py b/over9k/mods/over9k/guardian/tests/origin_base.py
 new file mode 100644
-index 0000000..ba72e41
+index 0000000..1e23e9c
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/origin_base.py
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,73 @@
 +"""Shared by the origin tests: the real engine without its start-up, which would watch this Mac. Synthetic data only:
 +process numbers above 99999 exist on no Mac, and every folder is a temporary one."""
 +import collections
@@ -7643,6 +8169,7 @@ index 0000000..ba72e41
 +import guardian as G
 +import ledger
 +import lifecycle as L
++import profiler
 +
 +TOKEN = "gh" + "p_" + "A1b2C3d4E5f6" * 3  # built from pieces, so that secret scanners do not take it for a real one
 +CLAUDE, SHELL, NODE, CHILD = 200001, 200002, 200003, 200004
@@ -7672,7 +8199,7 @@ index 0000000..ba72e41
 +        e.spawn = mock.Mock()
 +        e.ledger = ledger.Ledger(D.redact)
 +        e.rows = [(0, 0, 0.0, 0, "S", "x")]  # not the first ps: that one looks at this Mac's real load
-+        e.mon = anomalies.Monitors(e)
++        e.mon, e.growth = anomalies.Monitors(e), profiler.Growth()
 +        life = e.life = L.Lifecycle.__new__(L.Lifecycle)
 +        life.e, life.apps, life.procs, life.pending, life.ended_sessions, life.seen_launchd, life.roll = e, [], {}, [], {}, {}, {}
 +        life.last_exit, life.restored, life.baseline, life.desktop_quit_at, life.jobs_waiting = {}, set(), False, 0, {}
@@ -7888,6 +8415,55 @@ index 0000000..aec2ee8
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/over9k/mods/over9k/guardian/tests/test_event_index.py b/over9k/mods/over9k/guardian/tests/test_event_index.py
+new file mode 100644
+index 0000000..ae55ef2
+--- /dev/null
++++ b/over9k/mods/over9k/guardian/tests/test_event_index.py
+@@ -0,0 +1,43 @@
++"""Every event the engine stores can be found by the search. Synthetic data only.
++
++The helper Base.add writes the index entry itself, so these tests store events through the engine instead.
++
++Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_event_index.py
++"""
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from event_base import cli  # noqa: E402
++from origin_base import Case  # noqa: E402
++import guardian as G  # noqa: E402
++
++
++class Index(Case):
++    def found(self, *args):
++        p = cli("list", "--since", "1h", *args)
++        self.assertEqual(p.returncode, 0, p.stderr)
++        return p.stdout
++
++    def test_a_new_event_is_found_at_once(self):
++        i = self.e.event("warn", "anomaly", "load", "Load average 410 on 14 cores", "The machine is overloaded")
++        for args in ((), ("--sev", "warn"), ("--tags", "system overload"), ("--any", "overloaded")):
++            self.assertIn(f"#{i}\t", self.found(*args), args)
++
++    def test_events_without_an_entry_get_one(self):
++        ids = [self.e.event("warn", "anomaly", "load", f"Load average {n} on 14 cores") for n in range(50, 55)]
++        self.con.execute("DELETE FROM events_fts")
++        self.con.commit()
++        self.assertIn("no events", self.found())
++        done = []
++        while n := G.SR.backfill(self.con, limit=2):
++            done.append(n)
++        self.assertEqual(done, [2, 2, 1])
++        out = self.found("--tags", "system overload")
++        for i in ids:
++            self.assertIn(f"#{i}\t", out)
++
++
++if __name__ == "__main__":
++    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_event_origin.py b/over9k/mods/over9k/guardian/tests/test_event_origin.py
 new file mode 100644
 index 0000000..2ef076d
@@ -8043,10 +8619,10 @@ index 0000000..d35912d
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_lazy.py b/over9k/mods/over9k/guardian/tests/test_lazy.py
 new file mode 100644
-index 0000000..9ca005a
+index 0000000..79605a3
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_lazy.py
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,245 @@
 +"""The lazy engine: when it wakes, what a request does, and how it reads the system log back. Synthetic data only.
 +
 +Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_lazy.py
@@ -8138,6 +8714,28 @@ index 0000000..9ca005a
 +            with mock.patch.object(e, "read_logs") as read:
 +                e.reap()
 +            self.assertEqual([c.kwargs for c in read.call_args_list], [{"again": True}] * reads)
++
++    def test_only_a_whole_process_list_is_used(self):
++        e = self.lazy()
++        for cmd, limit, used in ((["/bin/sleep", "5"], 0, 0), (["/usr/bin/false"], 9, 0), (["/usr/bin/true"], 9, 1)):
++            out = os.path.join(G.STATE, "job")
++            open(out, "w").close()
++            p = subprocess.Popen(cmd, start_new_session=True)
++            if limit:
++                p.wait()
++            e.jobs = [{"kind": "ps", "proc": p, "out": out, "t0": time.time() - 1, "timeout": limit, "cap": 99, "watched": True}]
++            with mock.patch.object(e, "on_ps") as look, mock.patch("sys.stderr"):
++                e.reap()
++            self.assertEqual((look.call_count, e.jobs), (used, []), cmd)
++
++    def test_a_running_process_missing_from_the_list_has_not_ended(self):
++        e = self.lazy()
++        gone = subprocess.Popen(["/usr/bin/true"])
++        gone.wait()
++        e.life.procs = {n: {"pid": n, "kind": "claude", "name": "Claude"} for n in (os.getpid(), 1, gone.pid)}
++        with mock.patch.object(e.life, "on_exit") as ended:
++            e.life.on_ps([])
++        ended.assert_called_once_with(gone.pid, late=True)
 +
 +    def test_waits_for_the_next_thing(self):
 +        e = self.lazy()
@@ -8272,7 +8870,7 @@ index 0000000..9ca005a
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_ledger.py b/over9k/mods/over9k/guardian/tests/test_ledger.py
 new file mode 100644
-index 0000000..6c31d1a
+index 0000000..cb64175
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_ledger.py
 @@ -0,0 +1,395 @@
@@ -8477,7 +9075,7 @@ index 0000000..6c31d1a
 +        self.assertEqual(([r["pid"] for r in led.old], list(led.past)), ([1], [1]))
 +
 +    def test_what_is_known_survives_a_restart(self):
-+        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: 7bbe197b-c867-4bb2-ba4e-f78b73e37494]"))
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: e65e7cae-7df9-4ed1-809d-c65902d1cce0]"))
 +        for i, p in enumerate((CLAUDE, SHELL, NODE)):
 +            self.e.ledger.live[p]["start"] = 1000.0 + i
 +        self.e.life.session_above(NODE)
@@ -8615,7 +9213,7 @@ index 0000000..6c31d1a
 +            self.assertEqual(self.e.crash_facts(self.file("bad.ips", text=bad)), ({}, {}))
 +
 +    def test_a_secret_on_a_command_line_is_masked(self):
-+        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: 7bbe197b-c867-4bb2-ba4e-f78b73e37494]"))
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: e65e7cae-7df9-4ed1-809d-c65902d1cce0]"))
 +        self.e.event("warn", "anomaly", "test", "Secret", "", {"pid": NODE})
 +        self.assertNotIn("hunter2", self.everything())
 +
@@ -9194,6 +9792,267 @@ index 0000000..8338a56
 +        self.ps((200070, SHELL, 0.0, 10, "S", "/usr/bin/killer -9 x"))
 +        self.ps()  # it has ended
 +        self.assertEqual(self.burst(200070, "killer"), {"process": {"pid": 200070, "name": "killer", "parents": ["zsh", "claude"]}, "claude": TOP})
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/over9k/mods/over9k/guardian/tests/test_profiler.py b/over9k/mods/over9k/guardian/tests/test_profiler.py
+new file mode 100644
+index 0000000..c725249
+--- /dev/null
++++ b/over9k/mods/over9k/guardian/tests/test_profiler.py
+@@ -0,0 +1,255 @@
++"""Overloads, stack samples, macOS performance reports and memory growth. Synthetic data only.
++
++Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_profiler.py
++"""
++import json
++import os
++import subprocess
++import sys
++import time
++import unittest
++from unittest import mock
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from event_base import STATE, cli  # noqa: E402
++from origin_base import Case  # noqa: E402
++import guardian as G  # noqa: E402
++import profiler as R  # noqa: E402
++
++GB = 2**30
++SAMPLE = """Analysis of sampling demo (pid 200001) every 10 milliseconds
++Physical footprint:         1.5G
++Physical footprint (peak):  2.0G
++----
++
++Call graph:
++    100 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)
++    + 100 start  (in dyld) + 8  [0x1]
++    +   70 mach_msg2_trap  (in libsystem_kernel.dylib) + 8  [0x2]
++    +   30 work  (in demo) + 12  [0x3]
++    +     20 memmove  (in libsystem_platform.dylib) + 4  [0x4]
++    100 Thread_2: notify-rs fsevents loop
++    + 100 CFRunLoopRun  (in CoreFoundation) + 64  [0x5]
++    +   100 mach_msg2_trap  (in libsystem_kernel.dylib) + 8  [0x2]
++    100 Thread_3
++      100 __read_nocancel  (in libsystem_kernel.dylib) + 8  [0x6]
++
++Total number in stack (recursive counted multiple, when >=5):
++
++Binary Images:
++       0x1000 -        0x2000  com.apple.CoreServices.FSEvents (1) <X> /System/FSEvents
++"""
++DIAG = """Date/Time:        2026-12-23 11:20:00.299 +0100
++End time:         2026-12-23 11:21:30.820 +0100
++Command:          demod
++Path:             /usr/libexec/demod
++PID:              200009
++Event:            cpu usage
++Action taken:     none
++CPU:              90 seconds cpu time over 91 seconds (99% cpu average), exceeding limit of 50% cpu over 180 seconds
++CPU limit:        90s
++Duration:         90.52s
++
++Heaviest stack for the target process:
++  18  thread_start + 8 (libsystem_pthread.dylib + 7376) [0x1]
++  17  match_paths + 40 (demod + 22128) [0x2]
++
++
++Footprint:        71.50 MB -> 111.78 MB (+40.28 MB)
++"""
++
++
++def counted(load, **more):
++    return {"seconds": 10, "load": load, "cores": {"programs": 9.9, "macOS itself": 3.5, "idle": 0.5, "not seen": 1.0},
++            "CPU by program, in cores": [["claude", 3.2], ["ssh", 2.4]], "CPU by owner, in cores": [["Claude session app (200001)", 2.1]],
++            "threads that run or wait for a core": 479, "of these at background priority, %": 63, "waiting threads by program": [["iOS Simulator", 313.0]],
++            "programs started per second": 129, "started by, per second": [["Claude session app (200001)", 30.0]], "programs started, per second": [["git", 21.0]], **more}
++
++
++class Parsers(unittest.TestCase):
++    def test_a_waiting_thread_is_not_busy(self):
++        s = R.stack(SAMPLE)
++        self.assertEqual((s["threads"], s["threads that only waited"]), (3, 2))
++        self.assertEqual(s["busy threads, % of the time"], [["com.apple.main-thread  (serial)", 30]])
++        self.assertEqual(s["busiest code, samples"], [["memmove  (in libsystem_platform.dylib)", 20], ["work  (in demo)", 10]])
++        self.assertEqual(s["threads that watch files"], 1)
++        self.assertEqual(s["physical footprint"], "1.5G")
++
++    def test_a_library_in_the_list_is_no_file_watcher(self):
++        self.assertNotIn("threads that watch files", R.stack(SAMPLE.replace("notify-rs fsevents loop", "worker")))
++
++    def test_other_text_is_no_sample(self):
++        self.assertEqual(R.stack("sample cannot examine process 1 because it is owned by root"), {})
++
++    def test_report(self):
++        r = R.report(DIAG)
++        self.assertEqual((r["Command"], r["PID"], r["Footprint"]), ("demod", "200009", "71.50 MB -> 111.78 MB (+40.28 MB)"))
++        self.assertEqual(len(r["busiest code"]), 2)
++        self.assertEqual(R.headline(r), "demod: cpu usage, 90 seconds cpu time over 91 seconds (99% cpu average), exceeding limit of 50% cpu over 180 seconds")
++        self.assertEqual(R.report_time(DIAG), 1798021200)
++        self.assertEqual(R.report("Date/Time: 2026-12-23 11:20:00 +0100\nEvent:            disk writes\n"), {})  # the daily statistic
++
++    def test_ps_times(self):
++        self.assertEqual(R.others("  620 1066:06.38 /x/fseventsd\n7 2-01:00:00 a b\nbad\n"), {620: (63966.38, "fseventsd"), 7: (176400.0, "a b")})
++
++    def test_the_file_a_program_runs_names_it_not_a_text(self):
++        for argv, want in ((["/bin/sh", "-c", "head -c 9 /dev/null; true"], "sh"), (["node", "--x", "/a/b/c/server.js"], "node c/server.js"),
++                           (["-zsh"], "zsh"), (["/a/git", "status"], "git")):
++            with mock.patch.object(R.P, "command", lambda pid, a=argv: (a[0], a)), mock.patch.object(R.P, "_pidinfo", lambda *a: False):
++                self.assertEqual(R.People().look(200005)[0], want, argv)
++
++
++class Counting(unittest.TestCase):
++    def test_a_busy_program_and_what_it_starts_are_seen(self):
++        script = os.path.join(STATE, "busy_one.py")
++        with open(script, "w") as f:  # it works all the time, and starts a program every 0.3 s
++            f.write("import subprocess, time\nt = last = time.time()\nwhile time.time() - t < 30:\n"
++                    "    if time.time() - last > 0.3:\n        last = time.time(); subprocess.Popen(['/bin/sleep', '0.2'])\n")
++        busy = subprocess.Popen([sys.executable, "-I", script])
++        self.addCleanup(busy.wait)
++        self.addCleanup(busy.kill)
++        with mock.patch.object(R, "ranked", lambda counter, over, least, most=10: [[k, v / over] for k, v in counter.items()]):  # all of them
++            c = R.count(3)
++        used, waits, started = (dict(c[k]) for k in ("CPU by program, in cores", "waiting threads by program", "programs started, per second"))
++        name = next((k for k in used if k.endswith("/busy_one.py")), None)
++        self.assertIsNotNone(name, "the busy program is missing")
++        self.assertTrue(0.02 < used[name] < 1.2, used[name])  # on an overloaded Mac it gets only a part of a core
++        self.assertGreater(waits.get(name, 0), 0.5)
++        self.assertGreater(started.get("sleep", 0), 0.3)
++        self.assertEqual(json.loads(json.dumps(c)), c)
++        self.assertIn("cores in programs", R.told(c))
++
++    def test_a_ps_that_hangs_costs_only_its_part(self):
++        def hangs(argv, **more):
++            raise subprocess.TimeoutExpired(argv, more["timeout"])
++        with mock.patch.object(R.subprocess, "run", hangs):
++            c = R.count(0.2)
++        self.assertGreater(sum(c["cores"].values()), 0)
++        self.assertNotIn("macOS and other users", dict(c["CPU by owner, in cores"]))
++
++
++class Grows(unittest.TestCase):
++    def grown(self, steps, start=-10):
++        """What is told when a process has these sizes, in GB, every 30 minutes from one hour after its start."""
++        g, out = R.Growth(), []
++        for i, gb in enumerate(steps):
++            out += [(i, round(now_ / GB, 1)) for _pid, _was, now_, _since in g.feed(3600 + i * 1800, {(7, start): int(gb * GB)})]
++        return out
++
++    def test_twice_as_much_and_one_gb_more(self):
++        self.assertEqual(self.grown([0.07, 0.3, 0.9, 1.2, 3, 7]), [(3, 1.2)])  # once, not at every step
++
++    def test_not_growth(self):
++        self.assertEqual(self.grown([0.1, 0.5, 1.0]), [])  # under 1 GB more
++        self.assertEqual(self.grown([4, 5, 6, 7]), [])  # not twice as much
++        self.assertEqual(self.grown([1 + i * 0.05 for i in range(60)]), [])  # slower than twice in 6 hours
++
++    def test_the_first_hour_is_its_normal_size(self):
++        g = R.Growth()
++        self.assertEqual([g.feed(t, {(7, 1000): s * GB}) for t, s in ((1100, 0), (3000, 2), (4700, 3), (8000, 4))], [[]] * 4)
++
++    def test_a_number_used_again_is_another_process(self):
++        g = R.Growth()
++        g.feed(10000, {(7, 1): GB // 10})
++        self.assertEqual(g.feed(12000, {(7, 5): 3 * GB}), [])
++        self.assertNotIn((7, 1), g.points)
++
++
++class Engine(Case):
++    def setUp(self):
++        super().setUp()
++        self.high = 3 * G.NCPU + 10
++        self.t = time.time()
++        p = mock.patch.object(G, "now", lambda: self.t)
++        p.start()
++        self.addCleanup(p.stop)
++
++    def loads(self, *steps):
++        for seconds, load in steps:
++            self.t += seconds
++            self.e.overload(load)
++
++    def row(self, title="Load average%"):
++        i, t, s, d = self.con.execute("SELECT id, title, summary, detail FROM events WHERE title LIKE ? ORDER BY id DESC LIMIT 1", (title,)).fetchone()
++        return i, t, s, json.loads(d)
++
++    def counts(self):
++        return [c for c in self.e.spawn.call_args_list if c.args[0] == "count"]
++
++    def test_the_event_follows_the_highest_load(self):
++        h = self.high
++        self.loads((0, h), (120, h * 1.1), (120, h * 4), (120, h * 2))
++        i, title, summary, detail = self.row()
++        self.assertEqual(title, f"Load average {h * 4:.0f} on {G.NCPU} cores")
++        self.assertIn(f"load {h} at", summary)
++        self.assertEqual(detail["highest load"], h * 4)
++        self.loads((120, 1))
++        self.assertIsNone(self.e.over)
++        self.assertEqual(self.con.execute("SELECT count(*) FROM events WHERE title LIKE 'Load average%'").fetchone()[0], 1)
++        self.assertIn(f"#{i}\t", cli("list", "--any", f"highest {h * 4:.0f}", "--since", "1h").stdout)  # the new text is found
++
++    def test_what_used_the_mac_is_counted_seldom(self):
++        h = self.high
++        self.loads((0, h), (60, h * 2), (60, h * 3))
++        self.assertEqual(len(self.counts()), 1)  # the load is much higher, but the last count is 2 minutes old
++        self.loads((900, h * 3), (900, h * 3.5))
++        self.assertEqual(len(self.counts()), 2)  # not half as high again
++        for n in range(4, 20):
++            self.loads((900, h * 2 ** n))
++        self.assertEqual(len(self.counts()), self.e.COUNT_MOST)
++
++    def test_a_count_is_told_in_the_event(self):
++        self.loads((0, self.high))
++        self.e.on_count(self.counts()[0].kwargs["over"], self.t, counted(410))
++        _i, _t, summary, detail = self.row()
++        self.assertIn("claude 3.2, ssh 2.4", summary)
++        self.assertIn("129 programs start per second", summary)
++        self.assertEqual(detail["what used the Mac"][0]["waiting threads by program"], [["iOS Simulator", 313.0]])
++        self.assertLess(len(summary), 500)
++
++    def test_stack_of_a_busy_program(self):
++        i = self.e.event("warn", "anomaly", "process", "demo (pid 200001) at 99% CPU for 9 minutes", "demo", {"kept": 1})
++        self.e.on_stack(i, SAMPLE)
++        _i, _t, summary, detail = self.row("demo%")
++        self.assertTrue(summary.startswith("demo"))
++        self.assertIn("busy threads: com.apple.main-thread  (serial) 30%", summary)
++        self.assertEqual((detail["kept"], detail["stack sample"]["threads"]), (1, 3))
++        self.e.on_stack(i, "sample cannot examine process")
++        self.assertIn("cannot examine", self.row("demo%")[3]["stack sample"]["none"])
++
++    def test_nine_busy_minutes_start_a_sample(self):
++        for _ in range(6):
++            self.ps((200009, 1, 99.0, 1000, "R", "/x/demo --all"))
++            self.t += 120
++        self.assertEqual([c.args[1][:2] for c in self.e.spawn.call_args_list if c.args[0] == "stack"], [["/usr/bin/sample", "200009"]])
++
++    def test_growth_is_an_event(self):
++        for mb in (72, 700, 1900):  # 72 MB is in its first hour, so it does not count
++            self.ps((200009, 1, 0.0, mb * 1024, "S", "/usr/libexec/demod"))
++            self.t += 3700
++        _i, title, _s, _d = self.row("demod%")
++        self.assertEqual(title, "demod (pid 200009) grew from 700 MB to 1.9 GB of memory in 1.0 hours")
++
++    def test_performance_reports(self):
++        d = os.path.join(self.home, "reports")
++        self.file("reports", "old_1.diag", text=DIAG)
++        with mock.patch.object(G.Engine, "CRASH_DIRS", (d,)):
++            self.e.perf_reports()
++            self.assertEqual(self.con.execute("SELECT count(*) FROM events").fetchone()[0], 0)  # the baseline
++            self.file("reports", ".new_2.diag", text="")  # still being written
++            self.file("reports", "new_3.diag", text=DIAG)
++            self.file("reports", "disk writes_4.diag", text="Event:            disk writes\n")
++            os.unlink(os.path.join(d, "old_1.diag"))
++            for _ in range(2):
++                self.e.perf_reports()
++        rows = self.con.execute("SELECT title, summary, t, source FROM events").fetchall()
++        self.assertEqual(rows, [(R.headline(R.report(DIAG)), "memory 71.50 MB -> 111.78 MB (+40.28 MB)", 1798021200, "performance report")])
++
++    def test_a_hang_report_says_what_hung(self):
++        path = self.file("reports", "demod_2026.spin", text=DIAG)
++        self.assertEqual(self.e.crash_facts(path)[1]["PID"], "200009")
++        self.assertEqual(self.e.crash_facts(self.file("reports", "x.spin", text="nothing\nknown")), ({}, {}))
 +
 +
 +if __name__ == "__main__":
