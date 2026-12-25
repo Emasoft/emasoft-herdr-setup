@@ -1460,10 +1460,10 @@ index 0000000..beec408
 +}
 diff --git a/over9k/mods/over9k/guardian/README.md b/over9k/mods/over9k/guardian/README.md
 new file mode 100644
-index 0000000..6157841
+index 0000000..b3972cf
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/README.md
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,218 @@
 +# Guardian
 +
 +The sidebar's third top tab (Sessions, Prompts, Guardian), macOS only. It keeps a searchable record of anomalies
@@ -1603,9 +1603,12 @@ index 0000000..6157841
 +- `diskuse.py`: where disk space went, read from the two files the app Bloodwork saves (`~/Library/Application Support/Bloodwork`,
 +  or `BLOODWORK_DATA`): sizes of all folders below its root, and the places that tend to grow at every look. For
 +  `evidence.py disk`, and `bloodwork-places.txt` in the evidence of a free-space event. No folder is scanned, and the
-+  engine does nothing for it: about 2.5 s of CPU per `disk` on 2 million folders, only when someone asks. Bloodwork is
-+  optional; a file in a format other than that of version 1.2.0 is refused.
++  engine does nothing for it. One `disk` on 2 million folders costs about 2.5 s of CPU and 530 MB of memory while it runs, and
++  took 30 to 56 s on an overloaded machine; only when someone asks. Bloodwork is optional; a file in a format other than that of version 1.2.0 is refused.
 +- `evidence.py`: the redacting reader of the skill.
++- `event_sql.py`: `evidence.py sql`, one SELECT in plain standard SQL. The database keeps Unix times, compressed text and JSON;
++  temporary views (`events`, `event_phrases`, `processes`) show them as text and numbers, so that a query needs no function that only
++  SQLite has. The queries of the skill gave the same rows on DuckDB 2.0.1 as on SQLite (synthetic data, 2026-12-25).
 +- `lifecycle.py`: process starts and exits, their causes, mass kills (`log show` of launchd), Claude transcripts
 +  (`/restart`, `/exit`), background and Desktop sessions, disk images, docker events. `apps.json`: the apps,
 +  terminals, harnesses (the names come from `Herdr.app`, plus those the user named or that are installed), VMs
@@ -1649,7 +1652,9 @@ index 0000000..6157841
 +  and `.claude` folders of other projects are not watched. uvx and `uv run --script` environments live in the
 +  uv cache and are not reported.
 +- `evidence.py disk` knows only what Bloodwork indexes: one folder, the home folder unless set otherwise, so nothing on other
-+  disks. The sizes are as old as its last save (3 hours seen; "index saved" tells), and it must be running to keep them current.
++  disks. The sizes are as old as its last save (3 hours seen; "index saved" tells), and it must be running to keep them current: about 20% of one core over 4 hours here.
++- `bloodwork-places.txt` of a free-space event first says that Bloodwork has not looked yet: its next look comes up to 3 hours
++  later. It is filled in when the event's files are listed again after that (the copy button or `evidence.py files`).
 +- Evidence folders are never deleted: they grow with the number of events (up to about 1 MB each).
 +- A user-level tool cannot receive Endpoint Security events (permission changes, login items added, every
 +  exec and file write): Endpoint Security needs root and an entitlement Apple grants on request.
@@ -2359,10 +2364,10 @@ index 0000000..4939ce1
 +}
 diff --git a/over9k/mods/over9k/guardian/detectors.py b/over9k/mods/over9k/guardian/detectors.py
 new file mode 100644
-index 0000000..a567efa
+index 0000000..0355da8
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/detectors.py
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,638 @@
 +"""Guardian detectors: what is installed or configured on this machine, as inventories.
 +
 +Each inventory function returns {key: (fingerprint, body)} or None when its source is missing (then the
@@ -2388,6 +2393,7 @@ index 0000000..a567efa
 +    r"xox[abpr]-[A-Za-z0-9\-]{10,}", r"AKIA[0-9A-Z]{16}", r"AIza[0-9A-Za-z_\-]{30,}",
 +    r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")]
 +ASSIGN = re.compile(r"""(?P<name>[A-Za-z_][A-Za-z0-9_.\-]*)(?P<sep>"?\s*[:=]\s*"?)(?P<val>[^"\s,;]+)""")
++NO_SECRET = {"{", "[", "{}", "[]", "null", "true", "false"}  # JSON after a name like "session": masking it hides nothing and breaks the JSON
 +
 +
 +def redact(text):
@@ -2397,7 +2403,8 @@ index 0000000..a567efa
 +    text = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", "<private key redacted>", text)
 +    for rx in SECRET_VALUE:
 +        text = rx.sub("<redacted>", text)
-+    return ASSIGN.sub(lambda m: m.group("name") + m.group("sep") + "<redacted>" if SECRET_NAME.search(m.group("name")) else m.group(0), text)
++    return ASSIGN.sub(lambda m: m.group("name") + m.group("sep") + "<redacted>"
++                      if SECRET_NAME.search(m.group("name")) and m.group("val") not in NO_SECRET else m.group(0), text)
 +
 +
 +def h(s):
@@ -3001,7 +3008,7 @@ index 0000000..a567efa
 +        print(json.dumps(mcp_servers(Gate()) or {}))
 diff --git a/over9k/mods/over9k/guardian/diskuse.py b/over9k/mods/over9k/guardian/diskuse.py
 new file mode 100644
-index 0000000..02213ad
+index 0000000..efdb990
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/diskuse.py
 @@ -0,0 +1,267 @@
@@ -3215,7 +3222,7 @@ index 0000000..02213ad
 +    then, now = pair(t - 600, t)
 +    if not then or not now:
 +        return ("(Bloodwork has no look before this event: it was installed later, or that look has been dropped)" if not then else
-+                "(Bloodwork has not looked after this event yet; it does every 3 hours. Then ask: evidence.py disk --at EVENT)")
++                "(Bloodwork has not looked after this event yet; it does every 3 hours. Ask again then: evidence.py files or disk --at with the event number)")
 +    rows = moved(then, now)
 +    return "\n".join([f"# From Bloodwork's look at {clock(then[0])} to that at {clock(now[0])}: disk use {(now[1] - then[1]) / 1e9:+.1f} GB",
 +                      "# Only places it looks into: caches, logs, temporary folders, and the folders of the home folder.",
@@ -3731,6 +3738,99 @@ index 0000000..9afc0e4
 +    limit, fields = whole(limit, "limit", 1, 1000), check_fields(fields)
 +    found = F.select(S.ro(), filters, parse_time(since, "since"), parse_time(until, "until"))
 +    return table(found, fields, limit, shield, ["Details: evidence.py show <id>"])
+diff --git a/over9k/mods/over9k/guardian/event_sql.py b/over9k/mods/over9k/guardian/event_sql.py
+new file mode 100644
+index 0000000..8333923
+--- /dev/null
++++ b/over9k/mods/over9k/guardian/event_sql.py
+@@ -0,0 +1,87 @@
++"""`evidence.py sql`: Guardian's events as ordinary tables, for a SELECT in the SQL that every database runs.
++
++The database stores what is quick to write: Unix times, compressed text, JSON. To ask for those, a query would need
++functions that only SQLite has. The views below hold plain text and numbers instead, so that core SQL is enough. They are
++temporary: they live in the connection of one command, and the file is only read.
++"""
++import re, sqlite3, time, zlib
++
++from event_store import RequestError
++
++SECONDS = 120  # a join without its condition would run for hours
++CORE = ("core SQL runs here, as on every database: SELECT, JOIN, WHERE, LIKE, IN, BETWEEN, CASE, CAST, COALESCE, GROUP BY, HAVING, ORDER BY, "
++        "UNION, subqueries, WITH, window functions. Write a time as text ('2026-12-25 08:00:00') and give the number of rows with --limit")
++VIEWS = {
++    "events": r"""
++        SELECT id, datetime(t, 'unixepoch', 'localtime') AS happened_at, sev AS severity,
++               CASE sev WHEN 'error' THEN 3 WHEN 'warn' THEN 2 WHEN 'notice' THEN 1 ELSE 0 END AS severity_level,
++               kind, source, title, summary, detail, guardian_plain(context) AS context, coalesce(muted, 0) AS muted, evidence AS evidence_folder,
++               json_extract(o, '$.resource') AS resource_type, json_extract(o, '$.folder') AS folder,
++               json_extract(o, '$.app') AS app_name, json_extract(o, '$.device') AS device,
++               json_extract(o, '$.process.pid') AS process_id, json_extract(o, '$.process.name') AS process_name,
++               json_extract(o, '$.process.parents') AS process_parents,
++               json_extract(o, '$.claude.session_id') AS session_id, json_extract(o, '$.claude.name') AS session_name,
++               json_extract(o, '$.claude.cwd') AS session_folder
++        FROM (SELECT *, CASE WHEN json_valid(origin) THEN origin ELSE '{}' END AS o FROM main.events)""",
++    "event_phrases": r"""
++        SELECT e.id AS event_id, p.value AS phrase
++        FROM main.events e, json_each('["' || replace(replace(replace(e.tags, '\', '\\'), '"', '\"'), ', ', '","') || '"]') p
++        WHERE e.tags <> ''""",
++    "processes": r"""
++        SELECT pid AS process_id, datetime(start, 'unixepoch', 'localtime') AS started_at, kind, json_extract(body, '$.name') AS name,
++               json_extract(body, '$.cmd') AS command, json_extract(body, '$.launcher') AS launched_by, json_extract(body, '$.cause') AS end_cause
++        FROM main.procs WHERE json_valid(body)""",
++}
++READING = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
++
++
++def plain(v):
++    """A stored value as text: the context of an event is compressed."""
++    if not isinstance(v, bytes):
++        return v
++    try:
++        return zlib.decompress(v).decode("utf-8", "replace")
++    except zlib.error:
++        return f"<{len(v)} bytes>"
++
++
++def columns(con, table):
++    return [c[0] for c in con.execute(f"SELECT * FROM {table} LIMIT 0").description]
++
++
++def prepare(con):
++    """Add the tables to a read-only connection, then allow nothing on it but reading."""
++    con.create_function("guardian_plain", 1, plain)
++    for name, select in VIEWS.items():
++        con.execute(f"CREATE TEMP VIEW {name} AS {select}")
++    tables = {name: columns(con, name) for name in VIEWS}
++    con.set_authorizer(lambda action, *_: sqlite3.SQLITE_OK if action in READING else sqlite3.SQLITE_DENY)
++    return tables
++
++
++def described(tables):
++    return "\n".join(f"{name}({', '.join(cols)})" for name, cols in tables.items())
++
++
++def run(con, query, limit):
++    """(column names, at most `limit` rows, whether there were more) of one SELECT."""
++    tables = prepare(con)
++    if not query.strip():
++        raise RequestError("sql needs a SELECT. The tables:\n" + described(tables))
++    end = time.time() + SECONDS
++    con.set_progress_handler(lambda: time.time() > end, 100000)
++    try:
++        cur = con.execute(query)
++        rows = cur.fetchmany(limit + 1)
++    except (sqlite3.Error, sqlite3.Warning) as e:  # Python 3.9 gives a Warning for a second statement
++        why = str(e)
++        if why == "interrupted":
++            raise RequestError(f"the query took more than {SECONDS} s: narrow it, for example by happened_at")
++        if "not authorized" in why or "prohibited" in why:
++            raise RequestError("sql only reads: SELECT from\n" + described(tables))
++        if re.match(r"no such (column|table)", why):
++            raise RequestError(f"{why}. The tables:\n" + described(tables))
++        raise RequestError(f"{why}. " + CORE)
++    if not cur.description:
++        raise RequestError("sql needs a SELECT. The tables:\n" + described(tables))
++    return [c[0] for c in cur.description], rows[:limit], len(rows) > limit
 diff --git a/over9k/mods/over9k/guardian/event_store.py b/over9k/mods/over9k/guardian/event_store.py
 new file mode 100644
 index 0000000..8eb0827
@@ -3793,10 +3893,10 @@ index 0000000..8eb0827
 +    return open_ro(DB, 5)
 diff --git a/over9k/mods/over9k/guardian/evidence.py b/over9k/mods/over9k/guardian/evidence.py
 new file mode 100755
-index 0000000..cb0770f
+index 0000000..9bed5b7
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/evidence.py
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,484 @@
 +#!/usr/bin/env python3
 +"""Read Guardian's events and evidence with secrets redacted: the helper of the guardian-evidence skill.
 +
@@ -3805,7 +3905,7 @@ index 0000000..cb0770f
 +own patterns (detectors.redact: secret-named assignments and token shapes the shield leaves). If the
 +shield cannot run, nothing is printed and the exit status is 3: a skipped redaction would show secrets.
 +
-+  evidence.py list [--since 2d] [--sev notice] [--source TEXT] [--grep TEXT] [--limit 50] [--muted]
++  evidence.py list [--since 2d] [--until T] [--sev notice] [--source TEXT] [--grep TEXT] [--limit 50] [--muted]
 +                                    events the noise filter muted are left out (counted on stderr): --muted shows them
 +  evidence.py list --filter - [--since 24h] [--until T] [--limit 50] [--fields id,time,...] [--session ID]
 +                                    events matching a filter (keywords, regex, origin...), read as JSON from standard input
@@ -3818,13 +3918,15 @@ index 0000000..cb0770f
 +  evidence.py files ID              the evidence files of an event (collected now if missing)
 +  evidence.py show ID               INDEX.txt and event.json of an event
 +  evidence.py read PATH [--from N] [--to M]   one file under the Guardian state folder, redacted, line range optional
-+  evidence.py search TEXT [--since 7d] [--regex] [--ignore-case]   matching lines in evidence files, as path:line: text
-+  evidence.py sql "SELECT ..."      a read-only query on guardian.db, tab-separated
-+  evidence.py dump                  every event as one JSON object per line (context included)
++  evidence.py search TEXT [--since 7d] [--until T] [--limit 200] [--regex] [--ignore-case]   matching lines in evidence files, as path:line: text
++  evidence.py sql "SELECT ..." [--limit 1000]   one SELECT in plain standard SQL; - reads it from standard input. Tables: events, event_phrases,
++                                    processes; an empty query lists their columns. Times are local text: '2026-12-25 08:00:00'
++  evidence.py dump [--since T] [--until T]   every event of the period, muted ones too, as one JSON object per line with its context
++                                    (without a period: the whole history, 65 MB and 5 minutes on 2026-12-25)
 +
-+Times for --since: 30m, 12h, 2d. Severity: info < notice < warn < error (--sev keeps that level and above).
++Times for --since and --until: 30m, 12h, 2d (ago), 2026-12-17 (its 00:00) or 2026-12-17T19:00, local. Severity: info < notice < warn < error (--sev keeps that level and above).
 +"""
-+import gzip, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, time, zlib
++import gzip, hashlib, itertools, json, os, re, shutil, sqlite3, subprocess, sys, time, zlib
 +
 +MOD = os.path.dirname(os.path.abspath(__file__))
 +sys.path.insert(0, MOD)
@@ -3835,11 +3937,11 @@ index 0000000..cb0770f
 +import ledger as P  # noqa: E402
 +import profiler as R  # noqa: E402
 +import diskuse as U  # noqa: E402
++import event_sql as Q  # noqa: E402
 +from event_store import RequestError, open_ro  # noqa: E402
 +
 +STATE = os.environ.get("GUARDIAN_STATE") or os.path.join(os.path.expanduser("~"), ".local/state/herdr-guardian")
 +DB = os.path.join(STATE, "guardian.db")
-+EVIDENCE = os.path.join(STATE, "evidence")
 +VENDOR = os.path.join(MOD, "vendor", "secrets-shield-core")
 +SEV = {"info": 0, "notice": 1, "warn": 2, "error": 3}
 +
@@ -3902,6 +4004,23 @@ index 0000000..cb0770f
 +    return default
 +
 +
++def period(args, default=None):
++    """The times of --since (or the default) and --until, as Unix times; None for one that is not given."""
++    try:
++        since, until = SR.parse_time(opt(args, "--since", default)), SR.parse_time(opt(args, "--until"))
++    except ValueError as e:
++        refuse(e)
++    if None not in (since, until) and until <= since:
++        refuse(f"the period is empty: --until {stamp(until)} is not after --since {stamp(since)}")
++    return since, until
++
++
++def number(text, what):
++    if not text.isdigit():
++        refuse(f"{what} is a whole number, not {text!r}")
++    return int(text)
++
++
 +def flag(args, name):
 +    if name in args:
 +        args.remove(name)
@@ -3961,11 +4080,12 @@ index 0000000..cb0770f
 +    """Events in a time interval, newest first, optionally matching a query (see search.py)."""
 +    if "--filter" in args:
 +        return cmd_filter(args, shield)
-+    since = SR.parse_time(opt(args, "--since", "2d"))
-+    until = SR.parse_time(opt(args, "--until"))
-+    floor = SEV.get(opt(args, "--sev", "info"), 0)
++    since, until = period(args, "2d")
++    sev = opt(args, "--sev", "info")
++    if sev not in SEV:
++        refuse(f"--sev is one of {', '.join(SEV)}, not {sev!r}")
 +    source = (opt(args, "--source") or "").lower()
-+    limit = int(opt(args, "--limit", "50"))
++    limit = number(opt(args, "--limit", "50"), "--limit")
 +    mode = "regex" if flag(args, "--regex") else "fuzzy" if flag(args, "--fuzzy") else "plain"
 +    case, muted = flag(args, "--case-sensitive"), flag(args, "--muted")
 +    query, scope = "", "both"
@@ -3973,22 +4093,21 @@ index 0000000..cb0770f
 +        val = opt(args, name)
 +        if val is not None:
 +            query, scope = val, sc
++    if args:  # a misspelt --until must not answer for another period
++        refuse(f"list does not know {args[0]!r}" + (" without --filter -" if args[0] in ("--fields", "--session") else ""))
 +    con, hidden = ro(), set()
 +    if not muted:
 +        hidden = {r[0] for r in con.execute("SELECT id FROM events WHERE muted = 1 AND t >= ? AND t <= ?", (since or 0, until or 1e12))}
-+    try:  # the limit leaves room for the muted ones dropped below
-+        rows = SR.search(con, query, scope, mode, since, until, floor, (limit * 4 if source else limit) + len(hidden), ignore_case=not case)
++    try:  # room for the muted ones dropped below and for one more, which tells that there are more; no limit where the source decides
++        rows = SR.search(con, query, scope, mode, since, until, SEV[sev], float("inf") if source else limit + len(hidden) + 1, ignore_case=not case)
 +    except re.error as e:
 +        sys.exit(f"bad regex: {e}")
-+    out = []
-+    for r in rows:
-+        if r["id"] in hidden or source and source not in (r["source"] or "").lower():
-+            continue
-+        out.append("\t".join(["#" + str(r["id"]), stamp(r["t"]), r["sev"], r["source"] or "", r["title"] or "", r["summary"] or "",
-+                              r["tags"] or "", r["evidence"] or "(evidence not collected yet)"]))
-+        if len(out) >= limit:
-+            break
++    rows = [r for r in rows if r["id"] not in hidden and source in (r["source"] or "").lower()]
++    out = ["\t".join(["#" + str(r["id"]), stamp(r["t"]), r["sev"], r["source"] or "", r["title"] or "", r["summary"] or "",
++                      r["tags"] or "", r["evidence"] or "(evidence not collected yet)"]) for r in rows[:limit]]
 +    print(shield("id\ttime\tseverity\tsource\ttitle\tsummary\tkey phrases\tevidence folder\n" + "\n".join(out)) if out else "no events")
++    if len(rows) > limit:
++        print(f"there are more: these are the newest {limit}, back to {stamp(rows[limit - 1]['t']) if limit else 'none'}. Give --limit a larger number, or --until that time", file=sys.stderr)
 +    if hidden:  # on stderr, so the table stays a table; said at all, so nobody takes the list for complete
 +        print(f"before other filters, {len(hidden)} muted events in this period are left out; --muted includes them", file=sys.stderr)
 +    say_last_look()
@@ -4003,7 +4122,7 @@ index 0000000..cb0770f
 +    print(shield("\n".join(f"{n}\t{tg}" for tg, n in sorted(counts.items(), key=lambda x: -x[1]))) if counts else "no key phrases yet")
 +
 +def cmd_files(args, shield):
-+    p = subprocess.run([sys.executable, "-I", "-B", os.path.join(MOD, "guardian.py"), "paths", str(int(args[0]))],
++    p = subprocess.run([sys.executable, "-I", "-B", os.path.join(MOD, "guardian.py"), "paths", str(number(args[0], "the event"))],
 +                       capture_output=True, text=True, timeout=300)
 +    if p.returncode:
 +        sys.exit(p.stderr.strip() or "guardian.py paths failed")
@@ -4011,7 +4130,7 @@ index 0000000..cb0770f
 +
 +
 +def cmd_show(args, shield):
-+    row = ro().execute("SELECT evidence FROM events WHERE id=?", (int(args[0]),)).fetchone()
++    row = ro().execute("SELECT evidence FROM events WHERE id=?", (number(args[0], "the event"),)).fetchone()
 +    if not row:
 +        sys.exit(f"no event {args[0]}")
 +    if not row[0] or not os.path.isdir(row[0]):
@@ -4029,62 +4148,89 @@ index 0000000..cb0770f
 +    path = inside_state(args[0])
 +    if path == os.path.realpath(DB) or path.endswith((".db", ".db-wal", ".db-shm")):
 +        sys.exit("read the database with the sql or dump commands")
-+    lines = shield(read_text(path)).split("\n")
-+    a = max(1, int(a or 1))
-+    b = min(len(lines), int(b or len(lines)))
++    lines = read_text(path).split("\n")
++    a = max(1, number(a or "1", "--from"))
++    b = min(len(lines), number(b or str(len(lines)), "--to"))
++    # Only the lines asked for, with the lines around them that a long secret needs: a whole system log takes minutes.
++    lo, hi = max(0, a - 1 - MARGIN), min(len(lines), b + MARGIN)
++    part = shield("\n".join(lines[lo:hi])).split("\n")
++    if len(part) == hi - lo:
++        lines[lo:hi] = part
++    else:  # a secret of several lines became fewer: number the lines of the whole redacted file
++        lines = shield("\n".join(lines)).split("\n")
++        b = min(b, len(lines))
 +    print(f"== {path} lines {a}-{b} of {len(lines)} (redacted)")
 +    print("\n".join(lines[a - 1: b]))
 +
 +
++MARGIN = 150  # lines read around a match: enough for the longest private key, so redaction sees any secret whole
++
++
++def stretches(hits, size):
++    """The parts of a file to redact for these matching lines: (first, last + 1), MARGIN lines either side, joined where they meet."""
++    out = []
++    for k in hits:
++        a, b = max(0, k - MARGIN), min(size, k + MARGIN + 1)
++        if out and a <= out[-1][1]:
++            out[-1][1] = b
++        else:
++            out.append([a, b])
++    return out
++
++
 +def cmd_search(args, shield):
-+    since = since_arg(opt(args, "--since", "7d"))
++    """Matching lines inside the evidence of the events of a period, newest event first."""
++    since, until = period(args, "7d")
++    limit = number(opt(args, "--limit", "200"), "--limit")
 +    rx, ic = flag(args, "--regex"), flag(args, "--ignore-case")
-+    if not args:
-+        sys.exit("search needs a text")
-+    pat = re.compile(args[0] if rx else re.escape(args[0]), re.I if ic else 0)
-+    hits = 0
-+    for d in sorted(os.listdir(EVIDENCE)) if os.path.isdir(EVIDENCE) else []:
-+        folder = os.path.join(EVIDENCE, d)
-+        if not os.path.isdir(folder) or os.path.getmtime(folder) < since:
-+            continue
-+        for n in sorted(os.listdir(folder)):
++    if len(args) != 1:
++        refuse(f"search takes one text, not {len(args)}: put it in quotes")
++    try:
++        pat = re.compile(args[0] if rx else re.escape(args[0]), re.I if ic else 0)
++    except re.error as e:
++        refuse(f"bad regex: {e}")
++    found = 0
++    for (folder,) in ro().execute("SELECT evidence FROM events WHERE evidence IS NOT NULL AND t >= ? AND t <= ? ORDER BY t DESC", (since, until or 1e12)).fetchall():
++        for n in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
 +            p = os.path.join(folder, n)
 +            if n.startswith(".") or not os.path.isfile(p):
 +                continue
-+            raw = read_text(p)
-+            if not pat.search(raw):
-+                continue
-+            # Matched in the raw text: redact the whole file, then match again, so a hit inside a secret
-+            # never prints the secret, and a secret spread over several lines is still found whole.
-+            for k, line in enumerate(shield(raw).split("\n"), 1):
-+                if pat.search(line):
-+                    print(f"{p}:{k}: {line}")
-+                    hits += 1
-+    if not hits:
++            lines = read_text(p).split("\n")
++            room = limit - found
++            hits = list(itertools.islice((k for k, line in enumerate(lines) if pat.search(line)), room + 1))
++            # Matched in the raw text: redact it with the lines around it, then match again, so a hit inside a secret
++            # never prints the secret, and a secret spread over several lines is still found whole. Not the whole file:
++            # a day of system logs is about 1 GB, and took hours.
++            for a, b in stretches(hits, len(lines)):
++                for k, line in enumerate(shield("\n".join(lines[a:b])).split("\n"), a + 1):
++                    if found < limit and pat.search(line):
++                        print(f"{p}:{k}: {line}")
++                        found += 1
++            if len(hits) > room:  # counted before redaction: also when some of them were inside secrets
++                print(f"there are more: stopped after {found} lines. Give a larger --limit, a shorter period or a longer text", file=sys.stderr)
++                return
++    if not found:
 +        print("no matches")
++    print("only events whose evidence has been collected are searched: errors, and any other once it was opened (files ID)", file=sys.stderr)
 +
 +
 +def cmd_sql(args, shield):
-+    if not args:
-+        sys.exit("sql needs a query")
-+    cur = ro().execute(args[0])
-+    cols = [c[0] for c in cur.description or []]
-+    rows = []
-+    for r in cur:
-+        cells = []
-+        for v in r:
-+            if isinstance(v, bytes):
-+                try:
-+                    v = zlib.decompress(v).decode("utf-8", "replace")
-+                except zlib.error:
-+                    v = f"<{len(v)} bytes>"
-+            cells.append("" if v is None else str(v).replace("\t", " ").replace("\n", "\\n"))
-+        rows.append("\t".join(cells))
-+    print(shield("\t".join(cols) + "\n" + "\n".join(rows)))
++    """One SELECT in core SQL on the tables of event_sql.py."""
++    limit = number(opt(args, "--limit", "1000"), "--limit")
++    if len(args) != 1:
++        refuse(f"sql takes one query, not {len(args)}: put it in quotes, or give - and write it on standard input")
++    cols, rows, more = Q.run(ro(), sys.stdin.read() if args[0] == "-" else args[0], limit)
++    print(shield("\n".join("\t".join("" if v is None else str(v).replace("\t", " ").replace("\n", "\\n") for v in r) for r in [cols, *rows])))
++    if more:
++        print(f"there are more: these are the first {limit} rows. Give --limit a larger number, or narrow the query", file=sys.stderr)
 +
 +
 +def cmd_dump(args, shield):
-+    for row in ro().execute("SELECT id, t, sev, kind, source, title, summary, detail, context, evidence, complete FROM events ORDER BY id"):
++    since, until = period(args)
++    if args:
++        refuse(f"dump takes only --since and --until, not {args[0]!r}")
++    for row in ro().execute("SELECT id, t, sev, kind, source, title, summary, detail, context, evidence, complete FROM events "
++                            "WHERE t >= ? AND t <= ? ORDER BY id", (since or 0, until or 1e12)):
 +        i, t, sev, kind, source, title, summary, detail, context, folder, complete = row
 +        ctx = json.loads(zlib.decompress(context)) if context else {}
 +        print(shield(json.dumps({"id": i, "time": stamp(t), "severity": sev, "kind": kind, "source": source, "title": title,
@@ -4263,10 +4409,10 @@ index 0000000..a8e8324
 +}
 diff --git a/over9k/mods/over9k/guardian/guardian.py b/over9k/mods/over9k/guardian/guardian.py
 new file mode 100644
-index 0000000..75dc35b
+index 0000000..06dccff
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/guardian.py
-@@ -0,0 +1,1785 @@
+@@ -0,0 +1,1807 @@
 +#!/usr/bin/env python3
 +"""Guardian engine (macOS): one small process that keeps a searchable record of anomalies on this Mac and of
 +anything installed or configured, with the evidence. It alerts nobody: the tab shows the record when it is opened,
@@ -5811,6 +5957,29 @@ index 0000000..75dc35b
 +              "log-show.txt": "system log (errors, faults, kernel, privacy, installers), 5 minutes either side"}
 +
 +
++def places(t):
++    """What Bloodwork says changed over the time of an event, or in brackets why it says nothing."""
++    try:
++        return U.around(t)
++    except U.Unreadable as e:  # Bloodwork is optional: without it the event has the other files
++        return f"({e})"
++
++
++def put_places(folder, t):
++    """Ask Bloodwork again for an event collected before its next look, which comes up to 3 hours later. Only this one
++    file: to collect the whole folder again would lose the lines the unified log has dropped since."""
++    path = os.path.join(folder, "bloodwork-places.txt")
++    try:
++        with open(path, encoding="utf-8") as f:
++            if f.read(1) != "(":
++                return
++    except OSError:
++        return  # not there: collected before Guardian knew Bloodwork, or so large that it is a .gz, which is an answer
++    text = places(t)
++    if not text.startswith("("):
++        put(folder, "bloodwork-places.txt", text)
++
++
 +def collect(eids):
 +    """Write the evidence folder of each event: everything Guardian has about it, one file per source.
 +
@@ -5866,10 +6035,7 @@ index 0000000..75dc35b
 +                files["shell-history.txt"] = "\n".join(in_range(shell, t - 1200, t + 1200)) or "(none with time stamps)"
 +                files["log-stream.txt"] = "\n".join(in_range(stream, t - 600, t + 600)) or "(no lines)"
 +                if source == "disk space":
-+                    try:
-+                        files["bloodwork-places.txt"] = U.around(t)
-+                    except U.Unreadable as e:  # Bloodwork is optional: without it the event has the other files
-+                        files["bloodwork-places.txt"] = f"({e})"
++                    files["bloodwork-places.txt"] = places(t)
 +                if sample:
 +                    r = con.execute("SELECT t, kind, body FROM samples WHERE id=?", (sample,)).fetchone()
 +                    if r:
@@ -5907,6 +6073,8 @@ index 0000000..75dc35b
 +    t, sev, source, title, folder, complete = row
 +    if complete == -1 or not folder or not os.path.isdir(folder):
 +        return f"Guardian event #{eid} ({stamp(t)}, {sev}, {source}): {title}\nIts evidence could not be collected (the reason is in {STATE}/collect.err)."
++    if source == "disk space":
++        put_places(folder, t)
 +    names = sorted(n for n in os.listdir(folder) if not n.startswith("."))
 +    return "\n".join([f"Guardian event #{eid} ({stamp(t)}, {sev}, {source}): {title}",
 +                      "Evidence files" + ("" if complete else " (partial: the 10 minutes after the event are not over yet)") + ", "
@@ -6432,10 +6600,10 @@ index 0000000..05d4677
 +        return " · ".join(x for x in (cmd[:140], (self.where(rec) or "") and f"in {self.where(rec)}", up and f"started by {up}") if x)
 diff --git a/over9k/mods/over9k/guardian/lifecycle.py b/over9k/mods/over9k/guardian/lifecycle.py
 new file mode 100644
-index 0000000..93cb44f
+index 0000000..34ab724
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/lifecycle.py
-@@ -0,0 +1,1354 @@
+@@ -0,0 +1,1355 @@
 +"""Guardian lifecycle: when programs start and end, and why.
 +
 +Followed from start to exit: Claude Code sessions (CLI, background, print runs, Desktop sessions), Herdr, Claude
@@ -7287,9 +7455,10 @@ index 0000000..93cb44f
 +            self.read_transcript(rec)  # the last lines written before the exit
 +        facts = self.facts_for(p)
 +        cause, sev, why = classify_exit(rec, facts)
-+        began = rec.get("began") or (self.e.ledger.find(rec["pid"], p["t_exit"]) or {}).get("start")
++        seen = self.e.ledger.find(rec["pid"], p["t_exit"]) or {}
++        began, over = rec.get("began") or seen.get("start"), min(p["t_exit"], seen.get("end") or p["t_exit"])  # an exit seen late ended earlier
 +        detail = {"pid": rec["pid"], "cause": cause, "how decided": why,
-+                  "ran for (s)": int(p["t_exit"] - began) if began else "unknown (started before Guardian)" if rec.get("restored") else int(p["t_exit"] - rec["start"]),
++                  "ran for (s)": max(0, int(over - began)) if began else "unknown (started before Guardian)" if rec.get("restored") else int(p["t_exit"] - rec["start"]),
 +                  "argv": rec.get("argv"), "launcher": rec.get("launcher"), "parents": rec.get("chain"), "seen late": p.get("late")}
 +        name = rec["name"]
 +        eid = None
@@ -8203,10 +8372,10 @@ index 0000000..d8cea46
 +        return out
 diff --git a/over9k/mods/over9k/guardian/search.py b/over9k/mods/over9k/guardian/search.py
 new file mode 100644
-index 0000000..c4ca450
+index 0000000..038ae0d
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/search.py
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,206 @@
 +"""Guardian event search: key phrases, the full-text index, and one search used by the tab and the skill.
 +
 +Every event gets key phrases (`tags`, comma-separated) naming its type in plain words ("disk space change",
@@ -8226,7 +8395,7 @@ index 0000000..c4ca450
 +    (r"disk writes|\bwrites? \d|MB/s|GB/h", ["heavy disk writes", "ssd wear"]),
 +    (r"load average|overloaded", ["system overload"]),
 +    (r"\bswap\b|memory|jetsam", ["memory pressure"]),
-+    (r"crash|hang report", ["crash"]),
++    (r"(?<!no )crash|hang report", ["crash"]),
 +    (r"performance report", ["performance report"]),
 +    (r"\) grew from .* of memory", ["memory growth"]),
 +    (r"abnormal|exited due to|respawn|keeps? (exiting|restarting)", ["service restart loop"]),
@@ -8286,7 +8455,8 @@ index 0000000..c4ca450
 +
 +
 +def keyphrases(kind, source, title, summary=""):
-+    text = f"{kind} | {source} | {title} | {summary}"
++    # Not what follows " · ": the command line and folder of the process, where --permission-mode is no permission change.
++    text = f"{kind} | {source} | {title} | {(summary or '').split(' · ')[0]}"
 +    out = [KIND_TAGS.get(kind, kind or "event")]
 +    verb = (title or "").split(" ", 1)[0]
 +    if kind in ("package", "extension", "persistence") and verb in VERB_TAGS:
@@ -8618,10 +8788,10 @@ index 0000000..ef2ba08
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_diskuse.py b/over9k/mods/over9k/guardian/tests/test_diskuse.py
 new file mode 100644
-index 0000000..4d9a126
+index 0000000..b8d37e4
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_diskuse.py
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,183 @@
 +"""Reading Bloodwork's saved files. Synthetic files only, in the format of Bloodwork 1.2.0: the real ones are never opened.
 +
 +Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_diskuse.py
@@ -8778,12 +8948,36 @@ index 0000000..4d9a126
 +            self.assertIn("+8.00 GB  /private/tmp/job", f.read())
 +        self.assertFalse(os.path.exists(os.path.join(folder[b], "bloodwork-places.txt")))
 +
++    def test_a_look_that_comes_later_is_added_and_the_rest_kept(self):
++        self.fill()
++        eid = self.add(source="disk space", t=self.t + 120)
++        with mock.patch.object(G, "agent_commands", lambda *_a, **_k: []), mock.patch.object(G, "shell_history", lambda *_a, **_k: []), \
++                mock.patch.object(G.subprocess, "run", lambda *_a, **_k: mock.Mock(stdout="")):
++            G.collect([eid])
++        folder, complete = self.con.execute("SELECT evidence, complete FROM events WHERE id=?", (eid,)).fetchone()
++        self.assertEqual(complete, 1)
++
++        def text(name):
++            with open(os.path.join(folder, name)) as f:
++                return f.read()
++        self.assertIn("has not looked after", text("bloodwork-places.txt"))
++        with open(os.path.join(folder, "log-show.txt"), "w") as f:
++            f.write("lines the log has dropped since\n")
++        look = {"/private/tmp/late": 2 * GB}
++        self.write("places.bin", places_file([(self.t - 9000, 100 * GB, ["/private/tmp"], {}), (self.t + 3600, 102 * GB, ["/private/tmp"], look)]))
++        self.assertIn("bloodwork-places.txt", G.paths(eid))
++        self.assertIn("+2.00 GB  /private/tmp/late", text("bloodwork-places.txt"))
++        self.assertEqual(text("log-show.txt"), "lines the log has dropped since\n")
++        self.write("places.bin", b"damaged")  # an answer that is there is never replaced by a reason
++        G.paths(eid)
++        self.assertIn("/private/tmp/late", text("bloodwork-places.txt"))
++
 +
 +if __name__ == "__main__":
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_event_filters.py b/over9k/mods/over9k/guardian/tests/test_event_filters.py
 new file mode 100644
-index 0000000..aec2ee8
+index 0000000..f0bad58
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_event_filters.py
 @@ -0,0 +1,109 @@
@@ -8888,9 +9082,9 @@ index 0000000..aec2ee8
 +        self.assertEqual(O.origin_of("something else", {"a": 1}), {})
 +
 +    def test_masked_detail_gives_no_false_id(self):
-+        # detectors.redact hides what follows "session", which also breaks the JSON of a stored detail.
++        # detectors.redact hides the id, and only the id: the rest of a stored detail stays readable.
 +        stored = V.parse_detail(D.redact(json.dumps(self.DETAIL, indent=1)))
-+        self.assertEqual(O.origin_of("processes: claude", stored), {})
++        self.assertEqual(O.origin_of("processes: claude", stored)["claude"], {"pid": 7, "name": "Blue", "cwd": "/w/app"})
 +        self.assertNotIn("claude", O.origin_of("processes: claude", {"session": {"sessionId": "<redacted>"}}))
 +
 +
@@ -8898,22 +9092,26 @@ index 0000000..aec2ee8
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_event_index.py b/over9k/mods/over9k/guardian/tests/test_event_index.py
 new file mode 100644
-index 0000000..ae55ef2
+index 0000000..5cf859a
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_event_index.py
-@@ -0,0 +1,43 @@
-+"""Every event the engine stores can be found by the search. Synthetic data only.
+@@ -0,0 +1,160 @@
++"""Every event the engine stores can be found by the search, and a period is answered whole. Synthetic data only.
 +
-+The helper Base.add writes the index entry itself, so these tests store events through the engine instead.
++The helper Base.add writes the index entry itself, so the tests of the index store events through the engine instead.
 +
 +Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_event_index.py
 +"""
++import json
 +import os
 +import sys
++import tempfile
++import time
 +import unittest
++from concurrent.futures import ThreadPoolExecutor
 +
 +sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-+from event_base import cli  # noqa: E402
++from event_base import Base, cli  # noqa: E402
 +from origin_base import Case  # noqa: E402
 +import guardian as G  # noqa: E402
 +
@@ -8929,6 +9127,25 @@ index 0000000..ae55ef2
 +        for args in ((), ("--sev", "warn"), ("--tags", "system overload"), ("--any", "overloaded")):
 +            self.assertIn(f"#{i}\t", self.found(*args), args)
 +
++    def test_key_phrases_come_from_the_event_not_from_the_command_line(self):
++        tags = G.SR.keyphrases("lifecycle", "processes: claude", "Claude session ended: x — ended with no recorded reason",
++                               "no crash report, no /exit · claude --permission-mode auto · in /w/memory-split").split(", ")
++        self.assertIn("unexplained exit", tags)
++        self.assertFalse({"crash", "permission change", "memory pressure"} & set(tags), tags)
++        self.assertIn("crash", G.SR.keyphrases("anomaly", "crashes", "x crashed 3 times in an hour", "").split(", "))
++
++    def test_masking_keeps_the_json_and_hides_the_values(self):
++        word = "hunter" + "2"  # in two parts, and the names apart from it: a secret scanner would rewrite this file
++        stored = {"session": {"name": "one", "sessionId": "abc-123"}, "keys": [], "token": None, "private": True, "password": "{" + word + "}", "auth": ["zzz"]}
++        for indent in (None, 1):
++            text = G.D.redact(json.dumps(stored, indent=indent))
++            self.assertNotIn(word, text)
++            self.assertNotIn("abc-123", text)
++            if indent:  # as Guardian stores a detail
++                self.assertEqual(json.loads(text)["session"], {"name": "one", "sessionId": "<redacted>"})
++        for name, value in (("password=", "{%s}"), ("token=", "[%s"), ("secret: ", "{}%s"), ("API_KEY=", "null%s")):
++            self.assertNotIn(word, G.D.redact(name + value % word), name)
++
 +    def test_events_without_an_entry_get_one(self):
 +        ids = [self.e.event("warn", "anomaly", "load", f"Load average {n} on 14 cores") for n in range(50, 55)]
 +        self.con.execute("DELETE FROM events_fts")
@@ -8941,6 +9158,100 @@ index 0000000..ae55ef2
 +        out = self.found("--tags", "system overload")
 +        for i in ids:
 +            self.assertIn(f"#{i}\t", out)
++
++
++
++class Interval(Base):
++    """What an agent reads for a period must be all of it, or say that it is not."""
++
++    def setUp(self):
++        super().setUp()
++        self.t = int(time.time()) - 7200
++        self.ids = [self.add(title=f"event {k}", t=self.t + k * 60) for k in range(10)]
++
++    def at(self, k):
++        return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.t + k * 60))
++
++    def titles(self, p):
++        return [line.split("\t")[4] for line in p.stdout.splitlines()[1:]]
++
++    def test_only_the_events_of_the_period_newest_first(self):
++        p = cli("list", "--since", self.at(3), "--until", self.at(6))
++        self.assertEqual(self.titles(p), ["event 6", "event 5", "event 4", "event 3"])
++        self.assertNotIn("there are more", p.stderr)
++
++    def test_a_list_cut_by_the_limit_says_so(self):
++        p = cli("list", "--since", self.at(0), "--limit", "4")
++        self.assertEqual(self.titles(p), ["event 9", "event 8", "event 7", "event 6"])
++        self.assertIn("there are more: these are the newest 4", p.stderr)
++        self.assertNotIn("there are more", cli("list", "--since", "3h", "--limit", "10").stderr)
++
++    def test_a_dump_of_the_period(self):
++        def dumped(*args):
++            return [json.loads(line)["title"] for line in cli("dump", *args).stdout.splitlines()]
++        self.assertEqual(dumped("--since", self.at(3), "--until", self.at(4)), ["event 3", "event 4"])
++        self.assertEqual(dumped("--until", self.at(1)), ["event 0", "event 1"])
++        self.assertEqual(len(dumped()), 10)
++
++    def test_a_rare_source_is_found_behind_many_others(self):
++        self.add(title="the rare one", source="rare", t=self.t - 60)
++        self.assertEqual(self.titles(cli("list", "--since", "3h", "--source", "rare", "--limit", "1")), ["the rare one"])
++
++    def test_wrong_requests_are_refused_not_answered(self):
++        wrong = (["list", "--untill", "1h"], ["list", "--since", "soon"], ["list", "--sev", "bad"], ["list", "--limit", "x"], ["list", "--fields", "id"],
++                 ["list", "--since", self.at(5), "--until", self.at(4)], ["show", "x"], ["files", "x"], ["search", "a", "b"], ["search", "(", "--regex"],
++                 ["sql", "DELETE FROM events"], ["sql", "SELECT nothing"], ["dump", "all"])
++        with ThreadPoolExecutor(4) as pool:  # each starts Python and node: one after another they take minutes on a busy Mac
++            answers = list(pool.map(lambda args: cli(*args), wrong))
++        for args, p in zip(wrong, answers):
++            self.assertEqual((p.returncode, p.stdout), (2, ""), args)
++            self.assertNotIn("Traceback", p.stderr, args)
++
++
++class Inside(Base):
++    """The search in the text of evidence files."""
++
++    def evidence(self, t, lines):
++        folder = tempfile.mkdtemp(dir=G.STATE)
++        with open(os.path.join(folder, "log.txt"), "w") as f:
++            f.write("\n".join(lines))
++        self.con.execute("UPDATE events SET evidence=? WHERE id=?", (folder, self.add(t=t)))
++        self.con.commit()
++        return folder
++
++    def test_period_limit_and_line_numbers(self):
++        now = time.time()
++        new = self.evidence(now - 60, ["x"] * 999 + ["Needle one"] + ["x"] * 999 + ["needle two"])
++        old = self.evidence(now - 7200, ["needle old"])
++        p = cli("search", "needle", "--ignore-case", "--since", "3h")
++        self.assertEqual(p.stdout.splitlines(), [f"{new}/log.txt:1000: Needle one", f"{new}/log.txt:2000: needle two", f"{old}/log.txt:1: needle old"])
++        self.assertNotIn("there are more", p.stderr)
++        self.assertEqual(cli("search", "needle", "--since", "3h", "--until", "1h").stdout, f"{old}/log.txt:1: needle old\n")
++        p = cli("search", "needle", "--ignore-case", "--since", "3h", "--limit", "2")
++        self.assertEqual(len(p.stdout.splitlines()), 2)
++        self.assertIn("there are more", p.stderr)
++        self.assertEqual(cli("search", "absent").stdout, "no matches\n")
++
++    def test_a_range_of_lines(self):
++        folder = self.evidence(time.time() - 60, [f"line {k}" for k in range(1, 1001)])
++        p = cli("read", folder + "/log.txt", "--from", "400", "--to", "402")
++        self.assertEqual(p.stdout.splitlines()[1:], ["line 400", "line 401", "line 402"])
++        self.assertIn("of 1000", p.stdout)
++        folder = self.evidence(time.time() - 60, ["x"] * 300 + ["-----BEGIN RSA PRIVATE " + "KEY-----"] + ["Zq7" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7dE9fG1hJ3kL5mN7pQ9r"] * 50 + ["-----END RSA PRIVATE " + "KEY-----"] + ["y"] * 300)
++        for first, last in (("320", "330"), ("290", "310"), ("340", "360"), ("1", "9999")):
++            p = cli("read", folder + "/log.txt", "--from", first, "--to", last)
++            self.assertEqual(p.returncode, 0, p.stderr)
++            self.assertNotIn("Zq7", p.stdout, (first, last))
++
++    def test_a_match_inside_a_secret_of_many_lines_is_not_shown(self):
++        body = [("Zq7" + f"{k:03d}" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7dE9fG1hJ3kL5mN7pQ9rS")[:64] for k in range(50)]
++        self.evidence(time.time() - 60, ["x"] * 500 + ["-----BEGIN RSA PRIVATE " + "KEY-----", *body, "-----END RSA PRIVATE " + "KEY-----"] + ["x"] * 500)
++        for text in ("Zq7000", "Zq7025", "Zq7049"):
++            p = cli("search", text)
++            self.assertEqual((p.returncode, p.stdout), (0, "no matches\n"), text)
++        p = cli("search", "Zq70", "--limit", "3")  # more matches than the limit, all inside the secret
++        self.assertEqual(p.stdout, "")
++        self.assertIn("there are more", p.stderr)
 +
 +
 +if __name__ == "__main__":
@@ -9035,7 +9346,7 @@ index 0000000..2ef076d
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_event_readonly.py b/over9k/mods/over9k/guardian/tests/test_event_readonly.py
 new file mode 100644
-index 0000000..d35912d
+index 0000000..d896ec5
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_event_readonly.py
 @@ -0,0 +1,59 @@
@@ -9076,7 +9387,7 @@ index 0000000..d35912d
 +    def test_commands_work(self):
 +        i = self.add(title="disk full")
 +        for args, stdin, want in [
-+                (("list", "--fields", "id"), None, f"#{i}"),
++                (("list", "--since", "1h"), None, f"#{i}"),
 +                (("list", "--filter", "-", "--fields", "id"), "{}", f"#{i}"),
 +                (("sql", "SELECT count(*) FROM events"), None, "1")]:
 +            self.close_cleanly()
@@ -9094,6 +9405,102 @@ index 0000000..d35912d
 +        with self.assertRaisesRegex(S.RequestError, "no Guardian database"):
 +            S.ro()
 +        self.assertFalse(os.path.exists(S.DB))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/over9k/mods/over9k/guardian/tests/test_event_sql.py b/over9k/mods/over9k/guardian/tests/test_event_sql.py
+new file mode 100644
+index 0000000..184bc37
+--- /dev/null
++++ b/over9k/mods/over9k/guardian/tests/test_event_sql.py
+@@ -0,0 +1,90 @@
++"""The sql command: plain standard SQL on Guardian's events. Synthetic data only.
++
++Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_event_sql.py
++"""
++import json
++import os
++import sys
++import time
++import unittest
++import zlib
++from unittest import mock
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from event_base import Base, cli  # noqa: E402
++import event_sql as Q  # noqa: E402
++import event_store as S  # noqa: E402
++
++DAY = "2026-12-20 "
++
++
++class Sql(Base):
++    def at(self, clock):
++        return time.mktime(time.strptime(DAY + clock, "%Y-%m-%d %H:%M:%S"))
++
++    def fill(self):
++        claude = {"process": {"pid": 7, "name": "node", "parents": ["zsh", "claude"]}, "claude": {"session_id": "s", "name": "one", "cwd": "/w/app"}, "folder": "/w/app"}
++        for clock, sev, source, title, tags, origin in (
++                ("07:59:59", "warn", "load", "before", "anomaly, system overload", {}), ("08:00:00", "warn", "load", "Load average 90", "anomaly, system overload", claude),
++                ("08:30:00", "error", "crash", "x crashed", "anomaly, crash", claude), ("08:59:59", "info", "load", "quiet", "", {}), ("09:00:00", "error", "late", "after", "crash", {})):
++            self.add(title=title, sev=sev, source=source, tags=tags, origin=origin, t=self.at(clock))
++        self.con.execute("UPDATE events SET context=? WHERE title='x crashed'", (zlib.compress(json.dumps({"who": "node build.js"}).encode()),))
++        self.con.commit()
++
++    def rows(self, query, limit=1000):
++        con = S.ro()
++        self.addCleanup(con.close)
++        return Q.run(con, query, limit)[1]
++
++    def test_a_period_joins_groups_and_plain_columns(self):
++        self.fill()
++        period = f"happened_at >= '{DAY}08:00:00' AND happened_at < '{DAY}09:00:00'"
++        self.assertEqual(self.rows(f"SELECT title FROM events WHERE {period} ORDER BY happened_at DESC"), [("quiet",), ("x crashed",), ("Load average 90",)])
++        self.assertEqual(self.rows(f"SELECT source, COUNT(*) AS n, MIN(happened_at) FROM events WHERE {period} GROUP BY source HAVING COUNT(*) > 1"), [("load", 2, DAY + "08:00:00")])
++        self.assertEqual(self.rows("SELECT e.title FROM events e JOIN event_phrases p ON p.event_id = e.id WHERE p.phrase = 'crash' AND e.severity_level >= 3 ORDER BY e.id"),
++                         [("x crashed",), ("after",)])
++        self.assertEqual(self.rows("SELECT title, process_id, process_name, session_name, folder FROM events WHERE LOWER(context) LIKE '%build.js%'"), [("x crashed", 7, "node", "one", "/w/app")])
++        self.assertEqual(self.rows("WITH s AS (SELECT session_folder AS f, ROW_NUMBER() OVER (ORDER BY id) AS k FROM events WHERE session_id IS NOT NULL) SELECT MAX(k), f FROM s GROUP BY f"), [(2, "/w/app")])
++
++    def test_odd_rows_do_not_break_a_query(self):
++        i = self.add(title="odd", tags='a "b", c\\d')
++        self.con.execute("UPDATE events SET origin='not json', context=? WHERE id=?", (b"raw", i))
++        self.con.execute("INSERT INTO events(t, title) VALUES(0, 'bare')")
++        self.con.commit()
++        self.assertEqual(self.rows("SELECT context, folder FROM events WHERE title = 'odd'"), [("<3 bytes>", None)])
++        self.assertEqual(self.rows("SELECT phrase FROM event_phrases ORDER BY phrase"), [('a "b"',), ("c\\d",)])
++        self.assertEqual(self.rows("SELECT muted, severity_level FROM events WHERE title = 'bare'"), [(0, 0)])
++
++    def test_the_limit_is_told(self):
++        self.fill()
++        p = cli("sql", "SELECT title FROM events ORDER BY id", "--limit", "2")
++        self.assertEqual(p.stdout.splitlines(), ["title", "before", "Load average 90"])
++        self.assertIn("there are more", p.stderr)
++        p = cli("sql", "-", "--limit", "5", stdin="SELECT title\nFROM events")
++        self.assertEqual((len(p.stdout.splitlines()), p.stderr), (6, ""))
++
++    def test_secrets_are_hidden(self):
++        self.add(title="token ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
++        p = cli("sql", "SELECT title FROM events")
++        self.assertEqual(p.returncode, 0, p.stderr)
++        self.assertNotIn("a1B2c3", p.stdout)
++
++    def test_only_reading_and_a_reason_for_every_refusal(self):
++        self.fill()
++        for query, why in (("DROP TABLE events", "only reads"), ("DELETE FROM main.events", "only reads"), ("CREATE TABLE x(a INTEGER)", "only reads"), ("ATTACH 'x' AS x", "only reads"),
++                           ("PRAGMA journal_mode=DELETE", "only reads"), ("SELECT 1; SELECT 2", "one statement"), ("", "happened_at"), ("SELECT t FROM events", "happened_at"),
++                           ("SELECT * FROM event", "event_phrases(event_id"), ("SELECT id FROM events FETCH FIRST 1 ROWS ONLY", "--limit")):
++            with self.assertRaises(S.RequestError, msg=query) as c:
++                self.rows(query)
++            self.assertIn(why, str(c.exception), query)
++        self.assertEqual(self.con.execute("SELECT count(*) FROM events").fetchone(), (5,))
++        p = cli("sql", "DELETE FROM events")
++        self.assertEqual((p.returncode, p.stdout, "Traceback" in p.stderr), (2, "", False))
++
++    def test_a_query_without_end_is_stopped(self):
++        with mock.patch.object(Q, "SECONDS", 0.3), self.assertRaisesRegex(S.RequestError, "took more than"):
++            self.rows("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT COUNT(*) FROM r")
 +
 +
 +if __name__ == "__main__":
@@ -9351,10 +9758,10 @@ index 0000000..79605a3
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_ledger.py b/over9k/mods/over9k/guardian/tests/test_ledger.py
 new file mode 100644
-index 0000000..2b15315
+index 0000000..179e343
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_ledger.py
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,408 @@
 +"""Every event names its processes in full, also those that have ended: never "<defunct>", never a parent that is lost."""
 +import json
 +import os
@@ -9365,10 +9772,13 @@ index 0000000..2b15315
 +import unittest
 +from unittest import mock
 +
-+import event_base  # noqa: F401  before Guardian's modules: it sets the state folder
-+import guardian as G
-+from origin_base import A, CHILD, CLAUDE, NODE, SHELL, TOP, Case
-+import ledger
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import event_base  # noqa: E402,F401  before Guardian's modules: it sets the state folder
++import guardian as G  # noqa: E402
++from origin_base import A, CHILD, CLAUDE, NODE, SHELL, TOP, Case  # noqa: E402
++import ledger  # noqa: E402
++
++INVENTED = "=".join(("password", "hunter2"))  # in two parts: a secret scanner would rewrite this file
 +
 +
 +class Events(Case):
@@ -9556,7 +9966,7 @@ index 0000000..2b15315
 +        self.assertEqual(([r["pid"] for r in led.old], list(led.past)), ([1], [1]))
 +
 +    def test_what_is_known_survives_a_restart(self):
-+        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: 081707a9-2854-44f0-ab1d-c3c0d44926c9]"))
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --%s" % INVENTED))
 +        for i, p in enumerate((CLAUDE, SHELL, NODE)):
 +            self.e.ledger.live[p]["start"] = 1000.0 + i
 +        self.e.life.session_above(NODE)
@@ -9663,9 +10073,19 @@ index 0000000..2b15315
 +        look([a], {"a: x": ("1", None)})
 +        self.assertIsNotNone(self.row("Removed dep b: x"))
 +
++    def test_an_exit_seen_late_ran_until_it_ended(self):
++        rec = {"pid": NODE, "kind": "claude", "name": "claude", "argv": ["claude"], "start": 1000.0, "flags": {}, "marks": [], "session": {"name": "late"}}
++        self.ps((NODE, SHELL, 0.0, 10, "S", "claude"))
++        self.e.ledger.find(NODE).update(start=1000.0, end=1003.0)
++        with mock.patch.object(self.e.life, "read_transcript", lambda _rec: None):
++            self.e.life.finish({"rec": rec, "t_exit": 1126.0, "late": True})
++        self.assertEqual(self.detail("Claude session ended%")["ran for (s)"], 3)
++
 +    def test_a_project_newly_watched_is_not_news(self):
 +        a, b = {"a: x": ("1", None)}, {"b: x": ("1", None), "b: y": ("1", None)}
-+        self.enterContext(mock.patch.object(G.os.path, "isdir", return_value=True))
++        isdir = mock.patch.object(G.os.path, "isdir", return_value=True)  # not enterContext: the Python 3.9 of macOS has none
++        isdir.start()
++        self.addCleanup(isdir.stop)
 +        def look(projects, items):
 +            self.e.projects = projects
 +            self.e.new_projects({"proj.deps": items})
@@ -9694,7 +10114,7 @@ index 0000000..2b15315
 +            self.assertEqual(self.e.crash_facts(self.file("bad.ips", text=bad)), ({}, {}))
 +
 +    def test_a_secret_on_a_command_line_is_masked(self):
-+        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --password=[REDACTED-BY-SECRET-SHIELD. Type: assignment. ID: 081707a9-2854-44f0-ab1d-c3c0d44926c9]"))
++        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --%s" % INVENTED))
 +        self.e.event("warn", "anomaly", "test", "Secret", "", {"pid": NODE})
 +        self.assertNotIn("hunter2", self.everything())
 +

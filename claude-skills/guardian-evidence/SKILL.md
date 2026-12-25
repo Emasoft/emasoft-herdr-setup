@@ -1,6 +1,6 @@
 ---
 name: guardian-evidence
-description: "Investigate a Guardian event from Herdr: the user pasted a \"Guardian event\" description with a link to a folder under ~/.local/state/herdr-guardian/evidence/, or asks what happened on the Mac (disk filling up, a process writing a lot, a crash loop, a package or plugin installed, a setting or permission changed, a network change). Search Guardian events by key phrase or description (plain, regex, fuzzy, in a time interval) and read the evidence files with passwords, keys and tokens hidden."
+description: "Search what Guardian recorded on this Mac and read the anomalies of a time interval. Use when asked what went wrong between two times, last night or in the last hour; why the Mac was slow, overloaded or short of memory; who killed or crashed a process or an agent; what filled the disk; which package, plugin, setting, permission or network changed. Use it also when the user pastes a \"Guardian event\" or a link to a folder under ~/.local/state/herdr-guardian/evidence/. Searches by time, severity, key phrase, text, regex or fuzzy, and reads the evidence files with passwords, keys and tokens hidden."
 ---
 
 # Guardian evidence
@@ -20,6 +20,42 @@ Guardian (the third tab of the over9k sidebar in Herdr) records anomalies, insta
 | `log-show.txt` (and `log-sample.txt` in older folders) | system log around the event; a file over 256 KB is stored as `<name>.gz`, which `read` and `search` decompress |
 
 The files are raw: they can hold passwords, keys and tokens. **Never read them with `cat`, `Read`, `tldr` or `grep`.** Read them only through the helper below. It runs everything it prints through secrets-shield-core (pinned, checksum-checked copy in the Guardian mod) and Guardian's own patterns. If redaction cannot run it prints nothing and exits 3: report that to the user, do not fall back to reading the raw files.
+
+## Anomalies in a time interval
+
+```bash
+H=~/.config/herdr-app/mods/over9k/guardian/evidence.py
+python3 -I $H refresh                                                              # only when the interval reaches the last 10 minutes
+python3 -I $H list --since 2026-12-17T19:00 --until 2026-12-17T20:00 --sev warn --limit 200   # what went wrong
+python3 -I $H show 42                                                              # one of them in full
+```
+
+1. Times are local: `30m`, `12h`, `2d` (that long ago), `2026-12-17` (its 00:00, so a whole day is `--since 2026-12-17 --until 2026-12-18`), `2026-12-17T19:00`.
+2. Begin with `--sev warn`; `--sev notice` adds installs, changes, ports and ended sessions, no `--sev` adds everything.
+3. Read the lines on stderr. "there are more" means the list was cut at `--limit` (50 unless given): do not report it as the whole interval. "muted events are left out" counts known noise; `--muted` shows it.
+4. "no events" means that Guardian recorded nothing, not that nothing happened: check that it was running (`list --since` a little earlier) before you say so.
+5. The same cause often gives several events: group them (`sql`, below), name the first one, then `show` it for processes, parents and Claude sessions.
+
+## Search with SQL
+
+`sql` runs one `SELECT` in plain standard SQL, the kind that every database runs, on these tables (read-only, redacted; `-` instead of the query reads it from standard input):
+
+- `events(id, happened_at, severity, severity_level, kind, source, title, summary, detail, context, muted, evidence_folder, resource_type, folder, app_name, device, process_id, process_name, process_parents, session_id, session_name, session_folder)`: `happened_at` is local time as text, `2026-12-25 08:00:00`; `severity_level` is 0 info, 1 notice, 2 warn, 3 error; `muted` is 1 for known noise; `detail` and `context` are the full text of what was captured; `session_...` is the Claude session.
+- `event_phrases(event_id, phrase)`: one row for each key phrase of an event.
+- `processes(process_id, started_at, kind, name, command, launched_by, end_cause)`: Claude sessions, terminals, harnesses and the like that Guardian followed.
+
+```bash
+# an interval at a glance: what happened, how often, first and last time
+python3 -I $H sql "SELECT severity, source, COUNT(*) AS n, MIN(happened_at) AS first_time, MAX(happened_at) AS last_time FROM events WHERE happened_at >= '2026-12-25 08:00:00' AND happened_at < '2026-12-25 09:00:00' AND severity_level >= 1 AND muted = 0 GROUP BY severity, source ORDER BY n DESC"
+# by key phrase
+python3 -I $H sql "SELECT e.id, e.happened_at, e.title FROM events e JOIN event_phrases p ON p.event_id = e.id WHERE p.phrase = 'system overload' ORDER BY e.happened_at DESC" --limit 20
+# a word anywhere in what was captured
+python3 -I $H sql "SELECT id, happened_at, title FROM events WHERE LOWER(title) LIKE '%lokii%' OR LOWER(detail) LIKE '%lokii%' OR LOWER(context) LIKE '%lokii%' ORDER BY happened_at DESC" --limit 20
+# which project had most warnings since a time
+python3 -I $H sql "SELECT session_folder, COUNT(*) AS n FROM events WHERE severity_level >= 2 AND session_folder IS NOT NULL AND happened_at >= '2026-12-25 00:00:00' GROUP BY session_folder HAVING COUNT(*) > 1 ORDER BY n DESC"
+```
+
+Give the number of rows with `--limit` (1000 unless given; stderr says when there are more), because databases do not agree on how to write it in SQL. Write times as text, and `LOWER(x) LIKE '%word%'` to ignore case. Also fine: `JOIN`, `IN`, `BETWEEN`, `CASE`, `CAST`, `COALESCE`, `UNION`, subqueries, `WITH`, window functions. Refused with a reason: `FETCH FIRST`, `TIMESTAMP '...'`, `INTERVAL`, `EXTRACT`, `ANY`/`ALL`.
 
 ## Helper
 
@@ -42,12 +78,12 @@ python3 -I $H phrases                                         # every key phrase
 python3 -I $H show 42                                         # INDEX.txt and event.json of event 42
 python3 -I $H files 42                                        # its file paths (collects them if missing)
 python3 -I $H read <path> --from 1 --to 200                   # one file under the state folder, redacted
-python3 -I $H search "kernel" --since 1d --ignore-case        # matching lines inside evidence files
-python3 -I $H sql "SELECT id, t, sev, source, title, tags FROM events ORDER BY t DESC LIMIT 20"
-python3 -I $H dump > /tmp/guardian-events.jsonl               # every event with its context
+python3 -I $H search "kernel" --since 2h --until 1h --limit 100   # matching lines inside the evidence files of a period (--ignore-case, --regex)
+python3 -I $H sql "SELECT id, happened_at, severity, title FROM events ORDER BY happened_at DESC" --limit 20   # see "Search with SQL"
+python3 -I $H dump --since 2h --until 1h > /tmp/guardian-events.jsonl   # every event of a period, muted ones too, with its context (the whole history takes minutes)
 ```
 
-`list` searches through SQLite: an FTS5 index with the trigram tokenizer (any part of a word of 3 or more characters, case-insensitive), Python regex as a SQLite function, or typo-tolerant matching. Times: `30m`, `12h`, `2d`, a date, or a local date and time. Other filters: `--sev info|notice|warn|error` (that level and above), `--source TEXT`, `--limit N` (default 50).
+`list` searches through SQLite: an FTS5 index with the trigram tokenizer (any part of a word of 3 or more characters, case-insensitive), Python regex as a SQLite function, or typo-tolerant matching. Other filters: `--sev info|notice|warn|error` (that level and above), `--source TEXT`, `--limit N` (default 50).
 
 `list --filter -` reads a filter as JSON: `min_sev`, keywords `any` / `all` / `none`, `regex`, `not_regex`, `tags`, `source`, `kind`, and `origin` with one or more of `folder`, `process` (name, pid or a parent's name), `device`, `claude` (session id or name; `self` and `others` with `--session ID`), `resource` (cpu, memory, swap, disk space, disk writes, processes, ports, network, permissions, power), `app`, `network`. Keys are joined with AND, the values of one key with OR; a list of up to 8 filters is joined with OR. `--fields id,time,sev,source,title,summary,tags,origin` picks the columns.
 
@@ -57,12 +93,16 @@ Why the Mac is slow: `refresh`, then `list --tags "system overload" --since 1d` 
 
 Who killed a process: `list --tags "mass kill" --since 1d` gives events titled like "pkill[7287] sent SIGTERM to 26 processes, including Herdr"; their context has the victims, the sender's parents when known, and the agent Bash calls with kill, pkill or killall in the minute around it (subagent transcripts included). A Claude session's end is in "Claude session ended: <name> — <cause>"; "probably killed by" and "no recorded reason" are inferences, as the event says.
 
-The database `~/.local/state/herdr-guardian/guardian.db` has the tables `events(id, t, sev, kind, source, title, summary, detail, context, sample, evidence, collected, complete, tags, muted, origin)`, `events_fts(tags, body)` (the search index), `snap` (the last inventory of each detector), `samples` (log samples of an earlier version, zlib), `procs(pid, start, kind, body)` (each followed process; `body` is JSON with its argv passed through the redactor, parents, session and gateway hosts, never environment values), `meta`. `t` is Unix time. `sql` opens it read-only.
+`list` prints every column and has no grouping: for a summary of an interval, use `sql`. `--fields` works only with `--filter -`.
+
+`search` reads only evidence that has been collected: errors, and any other event once it was opened with `files` or `show`. To search the logs of another event, open it first.
+
 ## Where disk space went
 
-`disk` reads what the app Bloodwork has saved, so it costs a few seconds and no disk scan; use it instead of `du` or `find`. It covers the home folder only: for a project on another disk it says so. Its times ("index saved", "places looked at") tell how old the sizes are. "Agents and their tools" lists `~/.claude*`, `~/.codex`, `~/.agentlens`, the simulators and the like; "programs can make again" lists build files, packages and caches, but a cache may hold a model that took hours to download. Never delete from this list without asking the user. A free-space event has `bloodwork-places.txt` in its evidence.
+`disk` reads what the app Bloodwork has saved, so it needs no disk scan: 2.5 s of CPU and 530 MB of memory while it runs, up to a minute on an overloaded Mac; use it instead of `du` or `find`. It covers the home folder only: for a project on another disk it says so. Its times ("index saved", "places looked at") tell how old the sizes are. "Agents and their tools" lists `~/.claude*`, `~/.codex`, `~/.agentlens`, the simulators and the like; "programs can make again" lists build files, packages and caches, but a cache may hold a model that took hours to download. Never delete from this list without asking the user. A free-space event has `bloodwork-places.txt` in its evidence. Bloodwork looks only every 3 hours, so for a recent event the file says it has not looked yet: run `files <id>` again later, which fills it in, or `disk --at <id>`.
 
-For more, use the `bloodwork` command itself when `bloodwork help` works (versions after 1.2.0; in 1.2.0 it answers "Unknown command"): `bloodwork left` (what this session left on the disk), `bloodwork size PATH` (measures any folder now, other disks too), `bloodwork spare`, `bloodwork find WORDS`, `bloodwork changed PATH`. They only read, and take `--json`.
+For more, use the `bloodwork` command itself when `bloodwork help` works (an old version answers "Unknown command"): `bloodwork left` (what this session left on the disk), `bloodwork size PATH` (measures any folder now, other disks too), `bloodwork spare`, `bloodwork find WORDS`, `bloodwork changed PATH`. They only read, and take `--json`.
+
 ## Investigating a pasted event
 
 The Guardian tab's copy button gives a Markdown description (title, time, severity, source, key phrases, summary, event number) and a link to the event's evidence folder. The folder name (time and event hash) identifies the event for good. Guardian keeps adding files to it for about 10 minutes after the event, so list it when you start rather than trusting an older list.
@@ -71,9 +111,12 @@ The Guardian tab's copy button gives a Markdown description (title, time, severi
 2. `show <id>`, then `read` the files that bear on the question, with a line range for the large logs (`INDEX.txt` gives each file's purpose; `read` prints the total line count).
 3. Look for the same kind of event before and after: `list --tags "<a key phrase from the description>" --since 7d`, or `list --text "<words from the title>"`.
 4. If `INDEX.txt` says "partial", the 10 minutes after the event had not passed: list the folder again later.
+
 ## Limits
 
 - Processes of other users and system services have no write counter without root, so a disk-space event lists only this user's writers.
 - The macOS unified log keeps kernel lines under about 3 hours here: for older events, and for a warning whose folder is first opened later than that, `log-stream.txt` is what remains.
 - Events from before evidence folders existed get theirs on the first `files` or copy click; their log windows may be gone.
-- `sql` redacts what it prints, not the query: a `WHERE` on a column stored raw (titles of events from before 2026-12-18) can still test for hidden text. Do not use it to probe for secrets.
+- `sql` redacts what it prints, not the query: a `WHERE` can still test for hidden text. Do not use it to probe for secrets.
+- `show` and `files` build the evidence folder of an event that has none, which writes a few files under the state folder. `sql` on `detail` and `context` only reads.
+- `read` without `--from` and `--to` redacts the whole file, which takes minutes for a system log: give a range, or `search` first.
