@@ -5,10 +5,10 @@ Written by `save-my-herdr-setup.py`. Versions are the ones on the computer the s
 - Over9k: https://github.com/herunan/herdr-over9k at `2fde4a48f99b94b7ccbc8240c6504e96e4ed7997`
 - Herdr: herdr-app 0.1.21
 - herdr-core: hc 0.1.23
-- git: git version 2.56.1
+- git: git version 2.98.0
 - jq: jq-1.8.2
-- python3: Python 3.15.2 (needs SQLite with FTS5 trigram)
-- node: v26.13.1 (Over9k's simulator and web preview, Guardian's secret redaction)
+- python3: Python 3.15.3 (needs SQLite with FTS5 trigram)
+- node: v26.15.1 (Over9k's simulator and web preview, Guardian's secret redaction)
 - C compiler: Apple clang version 21.0.0 (clang-2100.5.3.3) (Over9k's chat view)
 
 ## Pinned third-party sources
@@ -42,7 +42,7 @@ Restore takes each from its tag in this repo, never from upstream (see third-par
 | `over9k-chat` | Over9k + patch |
 | `over9k-chat-media` | Over9k |
 | `over9k-close` | Over9k |
-| `over9k-extensions` | Over9k |
+| `over9k-extensions` | Over9k + patch |
 | `over9k-footer` | Over9k |
 | `over9k-handoff` | Over9k |
 | `over9k-menu` | Over9k |

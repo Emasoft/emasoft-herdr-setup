@@ -267,8 +267,14 @@ def apply_saved(home, patched):
     (DATA / "over9k/source.json").unlink(missing_ok=True)
 
 
+def skill_files(folder):
+    """{relative path: bytes} of a skill, without the Finder's own files."""
+    return {f.relative_to(folder): f.read_bytes() for f in folder.rglob("*") if f.is_file() and f.name != ".DS_Store"}
+
+
 def install_claude_skills(home, skip):
-    """Claude Code skills the mods tell agents to use. A different copy already there is kept in Herdr's backups."""
+    """Claude Code skills the mods tell agents to use, in the user's skills folder. They replace the copy
+    already there, which is first saved in Herdr's backups."""
     saved = REPO / "claude-skills"
     if not saved.is_dir():
         return
@@ -278,15 +284,18 @@ def install_claude_skills(home, skip):
             print(f"Skipping the Claude Code skill {skill.name} ({skip}).")
             continue
         dest = target / skill.name
-        same = all((dest / f.relative_to(skill)).is_file() and (dest / f.relative_to(skill)).read_bytes() == f.read_bytes()
-                   for f in skill.rglob("*") if f.is_file())
-        if same:
+        if skill_files(dest) == skill_files(skill):
             continue
         if dest.is_dir():
             kept = home / "backups" / time.strftime(f"skill-{skill.name}-%Y%m%d-%H%M%S")
             shutil.copytree(dest, kept)
             print(f"Your current {skill.name} skill is saved in {kept}")
-        shutil.copytree(skill, dest, dirs_exist_ok=True)
+            # Replaced whole: a file that only the old version had would still be read by agents.
+            if dest.is_symlink():
+                dest.unlink()
+            else:
+                shutil.rmtree(dest)
+        shutil.copytree(skill, dest)
         print(f"Claude Code skill {skill.name}: installed.")
 
 

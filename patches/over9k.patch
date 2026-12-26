@@ -1116,10 +1116,10 @@ index 0000000..d0cb8bb
 +}
 diff --git a/over9k/mods/over9k/guardian-view.js b/over9k/mods/over9k/guardian-view.js
 new file mode 100644
-index 0000000..beec408
+index 0000000..fdd9889
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian-view.js
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,340 @@
 +// Guardian: the sidebar's third top tab (Sessions, Prompts, Guardian). It watches this Mac for anomalies
 +// and for anything installed or configured, and keeps the evidence (macOS only).
 +// The work is done by one small engine process, ./guardian/guardian.py (see its header for everything it
@@ -1376,6 +1376,8 @@ index 0000000..beec408
 +    out.push(line(label("engine"), value(healthy ? `running, pid ${d.pid}` : "not answering", healthy ? t.ansi2 : t.ansi1),
 +      label("memory"), value(`${d.rss_mb} MB`), label("CPU"), value(`${(d.cpu_s + d.children_cpu_s).toFixed(1)} s since ${ago(d.started)}`)).px(4));
 +    out.push(line(label("watching"), value(`${d.projects} projects, ${d.watched} folders`), label("last full look"), value(ago(d.swept))).px(4));
++    // An older engine reports no `log`. A full look only counts when its log read succeeded, so say why it is late.
++    if (d.log?.error) out.push(line(label("system log"), value(`not read: ${d.log.error}. Last read ${d.log.read ? ago(d.log.read) : "never"}, tried again at the next full look`, t.ansi1)).px(4));
 +    for (const c of d.checks ?? []) {
 +      out.push(v_flex().gap(3).p(8).rounded(6).bg(t.raised)
 +        .child(h_flex().gap(7).items_center()
@@ -1460,10 +1462,10 @@ index 0000000..beec408
 +}
 diff --git a/over9k/mods/over9k/guardian/README.md b/over9k/mods/over9k/guardian/README.md
 new file mode 100644
-index 0000000..2906368
+index 0000000..4597952
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/README.md
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,223 @@
 +# Guardian
 +
 +The sidebar's third top tab (Sessions, Prompts, Guardian), macOS only. It keeps a searchable record of anomalies
@@ -1639,6 +1641,10 @@ index 0000000..2906368
 +
 +Measured again on 2026-12-24, with the overload counts and memory growth added, in the first 22 minutes after a start at a load of about 300:
 +34 s of CPU, about 2.6% of one core, memory 45 to 75 MB. 15 s of it were three `log show`, 1 s the one count.
++
++And on 2026-12-25 over 80 minutes, with 1,200 programs running: 99.9 s of CPU, about 2.1% of one core, half of it the engine itself
++(it writes down every process, each second) and 30 s eight `log show`. Memory 122 MB with 26,000 ended processes of the last 15 minutes;
++`peak_mb` was 515, from reading the transcripts of all running sessions whole at the start. They are read line by line since: 85 MB in the same test.
 +
 +Anything that reads megabytes (agent transcripts, ~/.claude.json, the log, evidence) runs in a short-lived child at a low
 +priority, so the engine's own memory stays small. A folder is read again only when its mtime changed.
@@ -3741,10 +3747,10 @@ index 0000000..9afc0e4
 +    return table(found, fields, limit, shield, ["Details: evidence.py show <id>"])
 diff --git a/over9k/mods/over9k/guardian/event_sql.py b/over9k/mods/over9k/guardian/event_sql.py
 new file mode 100644
-index 0000000..6e2819a
+index 0000000..46b8926
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/event_sql.py
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,194 @@
 +"""`evidence.py sql`: Guardian's events as ordinary tables, for a SELECT in the SQL that every database runs.
 +
 +The database stores what is quick to write: Unix times, compressed text, JSON. To ask for those, a query would need
@@ -3761,7 +3767,7 @@ index 0000000..6e2819a
 +VIEWS = {
 +    "events": r"""
 +        CREATE TEMP VIEW events AS
-+        SELECT id, datetime(t, 'unixepoch', 'localtime') AS happened_at, sev AS severity,
++        SELECT id, guardian_time(t) AS happened_at, sev AS severity,
 +               CASE sev WHEN 'error' THEN 3 WHEN 'warn' THEN 2 WHEN 'notice' THEN 1 ELSE 0 END AS severity_level,
 +               kind, source, title, summary, detail, guardian_plain(context) AS context, coalesce(muted, 0) AS muted, evidence AS evidence_folder,
 +               json_extract(o, '$.resource') AS resource_type, json_extract(o, '$.folder') AS folder,
@@ -3778,23 +3784,44 @@ index 0000000..6e2819a
 +        WHERE e.tags <> ''""",
 +    "processes": r"""
 +        CREATE TEMP VIEW processes AS
-+        SELECT pid AS process_id, datetime(start, 'unixepoch', 'localtime') AS started_at, kind, json_extract(body, '$.name') AS name,
++        SELECT pid AS process_id, guardian_time(start) AS started_at, kind, json_extract(body, '$.name') AS name,
 +               json_extract(body, '$.cmd') AS command, json_extract(body, '$.launcher') AS launched_by, json_extract(body, '$.cause') AS end_cause
 +        FROM main.procs WHERE json_valid(body)""",
 +}
 +# What SQLite would answer wrongly without a word: its date functions and CURRENT_... are UTC while happened_at is local, a cast to a
 +# time gives the number 2026, and any text is greater than any number. A wrong period must be refused, not answered.
 +DATES = {"date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff", "current_date", "current_time", "current_timestamp"}
-+COLUMN, SIGN = r"\b(?:happened_at|started_at)\b", r"\s*(?:[<>=]+|!=|\bNOT\s+BETWEEN\b|\bBETWEEN\b|\bIN\s*\()\s*"
++COLUMN, SIGN = r"\b(?:happened_at|started_at)\b", r"\s*(?:[<>=]+|!=|\b(?:NOT\s+)?(?:BETWEEN\b|IN\b\s*\(?))\s*"
++CAST = re.compile(r"\bAS\s+(?:DATE|TIME|TIMESTAMP|DATETIME)\b\s*(?:\(\s*\d+\s*\)\s*)?(?:WITH(?:OUT)?\s+TIME\s+ZONE\s*)?\)", re.I)
 +CODE = [(re.compile(rx, re.I), why) for rx, why in (
-+    (r"\bAS\s+(?:DATE|TIME|TIMESTAMP|DATETIME)\b\s*(?:\(\s*\d+\s*\)\s*)?(?:WITH(?:OUT)?\s+TIME\s+ZONE\s*)?\)", "a cast to a date or time is only the year in SQLite"),
-+    (COLUMN + SIGN + r"[-+]?\.?\d|\d\s*[<>=]+\s*(?:\w+\.)?" + COLUMN, "a time is compared with a number"))]
++    (COLUMN + SIGN + r"[-+]?\.?\d|\d\s*(?:[<>=]+|!=)\s*(?:\w+\.)?" + COLUMN, "a time is compared with a number"),
++    (r"\bpart_of_time_\d+_\d+" + SIGN + r"[-+]?\.?\d|(?<![\w'])\d+\s*(?:[<>=]+|!=)\s*part_of_time_", "a part of a time is text, not a number"),
++    (COLUMN + r"\s*[-+*/]|[-+*/]\s*(?:\w+\.)?" + COLUMN, "a time is text, SQLite would calculate with its year"))]
 +TEXT = [(re.compile(rx, re.S | re.I), why) for rx, why in (
 +    (r"\d{4}-\d\d-\d\d[Tt]\d.*", "has a T where a space belongs"),
 +    (r"\d{4}-\d\d-\d\d.*\d(?:Z|[+-]\d\d:?\d\d)", "has a time zone"),
 +    (r"\d{4}-(?!\d\d-\d\d(?: \d\d(?::\d\d){0,2}(?:\.\d+)?)?$)\d{1,2}-\d{1,2}(?: [\d:.]*)?", "lacks a zero, as in 08:00"))]
++# A Unix time or another way of writing a day is wrong wherever it stands in a query about times, behind a new column name too.
++FOREIGN = [(re.compile(rx, re.S), why) for rx, why in (
++    (r"\d{9,}(?:\.\d+)?", "looks like a Unix time"), (r"(?:19|20)\d{6}", "is a day without its dashes"),
++    (r"(?:\d{4}[/.]\d{1,2}[/.]\d{1,2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{4})(?:\D.*)?", "is another way of writing a day"))]
++LONG = re.compile(r"(?<![\w.'])(?:\d{9,}|(?:19|20)\d{6}(?!\d))")
++TIME = re.compile(r"\d{4}(?:-\d\d(?:-\d\d(?: \d\d(?::\d\d(?::\d\d(?:\.\d+)?)?)?)?)?)?")  # the start of one will do: '2026-12-25 08'
++SHAPE = "0000-00-00 00:00:00.000000"
++COMPARED = re.compile(COLUMN + r"[\s)]*" + SIGN + r"'\d+'(?:(?:\s*,\s*'\d+')+|\s*AND\s*'\d+'(?!\s*[<>=!]))?|'\d+'\s*(?:[<>=]+|!=)\s*(?:\w+\.)?" + COLUMN, re.I)
++LIKES = re.compile(COLUMN + r"\s*(?:NOT\s+)?LIKE\s*'(\d+)'", re.I)
++# Brackets round one value change nothing, nor do MAX and MIN; after any other word they are a call, as in COUNT(happened_at) > 5.
++BRACKETS = re.compile(r"(?:\b(\w+)\s*)?\(\s*((?:\w+\.)?(?:happened_at|started_at|part_of_time_\d+_\d+)|'\d+'|[-+]?\.?\d[\d.]*)\s*\)", re.I)
++PART = re.compile(r"\bSUBSTR(?:ING)?\s*\(\s*(?:\w+\.)?" + COLUMN + r"\s*,\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)", re.I)  # still a text: '08' is never 8
++PART_COMPARED = re.compile(r"\bpart_of_time_(\d+)_(\d+)" + SIGN + r"('\d+')(?:(?:\s*,\s*'\d+')+|\s*AND\s*'\d+'(?!\s*[<>=!]))?|'\d+'\s*(?:[<>=]+|!=)\s*part_of_time_(\d+)_(\d+)", re.I)
++NO_CALL = {"where", "and", "or", "not", "on", "when", "then", "else", "having", "by", "in", "between", "like", "select"}
 +QUOTED = re.compile(r"'((?:[^']|'')*)'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/", re.S)
 +READING = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
++
++
++def local(t):
++    """A stored Unix time as local text."""
++    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if isinstance(t, (int, float)) else None
 +
 +
 +def plain(v):
@@ -3810,13 +3837,14 @@ index 0000000..6e2819a
 +def prepare(con):
 +    """Add the tables to a read-only connection, then allow nothing on it but reading."""
 +    con.create_function("guardian_plain", 1, plain)
++    con.create_function("guardian_time", 1, local)
 +    for statement in VIEWS.values():
 +        con.execute(statement)
 +    tables = {name: [r[0] for r in con.execute("SELECT name FROM pragma_table_info(?, 'temp')", (name,))] for name in VIEWS}
-+    used = []  # the date functions the query itself calls: those of the views come with the name of their view
++    used = []  # the date functions the query calls. The views call none: SQLite does not tell a view from a WITH of the same name
 +
-+    def allow(action, _first, name, _database, view):
-+        if action == sqlite3.SQLITE_FUNCTION and view is None and (name or "").lower() in DATES:
++    def allow(action, _first, name, *_):
++        if action == sqlite3.SQLITE_FUNCTION and (name or "").lower() in DATES:
 +            used.append(name)
 +            return sqlite3.SQLITE_DENY
 +        return sqlite3.SQLITE_OK if action in READING else sqlite3.SQLITE_DENY
@@ -3829,16 +3857,61 @@ index 0000000..6e2819a
 +                        "and the day is SUBSTRING(happened_at, 1, 10)")
 +
 +
++def without_brackets(code):
++    """The code with (happened_at), MAX(happened_at), ('...') and (5) written plainly, to see what is compared with what."""
++    def plainly(m):
++        word = (m[1] or "").lower()
++        if word in ("", "max", "min"):
++            return f" {m[2]} "
++        return f" {m[1]} {m[2]} " if word in NO_CALL else m[0]
++    before = None
++    while before != code:
++        before, code = code, BRACKETS.sub(plainly, code)
++    return code
++
++
++def starts_a_time(pattern):
++    """Whether a LIKE pattern can match a time at all: digits, '-', ':' and blanks in their places up to the first wildcard."""
++    head = re.split("[%_]", pattern)[0]
++    return len(head) <= len(SHAPE) and re.sub(r"\d", "0", head) == SHAPE[:len(head)] and not re.search(r"[^\d\-: .%_]", pattern)
++
++
 +def check_times(query):
 +    """Refuse the ways of writing a time that SQLite would answer wrongly; prepare() refuses its date functions."""
-+    for m in QUOTED.finditer(query):
-+        for rx, why in TEXT:
-+            if m[1] and rx.fullmatch(m[1]):
-+                raise wrong_time(f"'{m[1]}' {why}")
-+    code = QUOTED.sub("''", query)
++    texts = []
++
++    def out(m):  # in the code a text becomes its number in quotes, "happened_at" the bare name, a comment a space
++        if m[1] is None:
++            return m[0][1:-1] if m[0][0] == '"' else " "
++        texts.append(m[1])
++        return f"'{len(texts) - 1}'"
++    code = QUOTED.sub(out, query)
++    about_times = re.search(COLUMN, code, re.I)
++    for text in texts:
++        for rx, why in TEXT + (FOREIGN if about_times else []):
++            if rx.fullmatch(text):
++                raise wrong_time(f"'{text}' {why}")
++    if CAST.search(code):
++        raise wrong_time("a cast to a date or time is only the year in SQLite")
++    code = without_brackets(PART.sub(lambda m: f" part_of_time_{m[1]}_{m[2] or 99} ", without_brackets(code)))
++    for m in PART_COMPARED.finditer(code):
++        start, length = int(m[1] or m[4]) - 1, int(m[2] or m[5])
++        for k in re.findall(r"'(\d+)'", m[0]):
++            text, shape = texts[int(k)], SHAPE[max(start, 0):max(start, 0) + length]
++            if re.sub(r"\d", "0", text) != shape[:len(text)] or shape[len(text):len(text) + 1] == "0":  # '08' is before '8'
++                raise wrong_time(f"'{text}' has not the form of that part of a time ({shape})")
++    for m in COMPARED.finditer(code):
++        for k in re.findall(r"'(\d+)'", m[0]):
++            if not TIME.fullmatch(texts[int(k)]):
++                raise wrong_time(f"'{texts[int(k)]}' is no time")
++    for m in LIKES.finditer(code):
++        if not starts_a_time(texts[int(m[1])]):
++            raise wrong_time(f"'{texts[int(m[1])]}' matches no time")
 +    for rx, why in CODE:
 +        if rx.search(code):
 +            raise wrong_time(why)
++    if about_times and LONG.search(code):
++        raise wrong_time(f"{LONG.search(code)[0]} is no time as events have it")
 +
 +
 +def described(tables):
@@ -4424,10 +4497,10 @@ index 0000000..9bed5b7
 +    main(sys.argv[1:])
 diff --git a/over9k/mods/over9k/guardian/filters.json b/over9k/mods/over9k/guardian/filters.json
 new file mode 100644
-index 0000000..a8e8324
+index 0000000..9b2e637
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/filters.json
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,23 @@
 +{
 +  "// what": "Guardian default noise filter. An event matching a rule is still stored and searchable (evidence.py list --muted) but muted: not in the tab, no evidence folder. Fields: source (exact), title / summary (regex, case-insensitive), every (seconds: keep one event per window, mute the repeats; per_title keys the window by title). Add your own rules under \"mute\" in checks.json; they run after these.",
 +  "// learned": "From the first day on a machine that runs many agents: mostly listening ports, load, process swarms, simulator app installs, and Neural Engine statistics lines reported as memory kills.",
@@ -4438,6 +4511,9 @@ index 0000000..a8e8324
 +    {"source": "load", "title": "^Load back to normal", "why": "the end of an overload is in the overload event itself"},
 +    {"source": "load", "title": "^Load average", "every": 21600, "why": "a machine that runs many agents is often loaded: one overload event per 6 hours"},
 +    {"source": "memory", "title": "ANE0: ANE_(de)?init", "why": "Neural Engine statistics lines, not memory kills"},
++    {"source": "memory", "title": "memorystatus: killing \\(idle\\) .* due to idle-exit", "why": "macOS ends idle background services that way and starts them again when needed: not a program killed while it worked"},
++    {"source": "crash or hang report", "title": "/(finhealthd|intelligencetasksd|AppIntentsLiveEntityService)-[^/]*\\.ips$", "summary": "started by launchd_sim$", "why": "Apple services inside an iOS simulator that crash again and again; an app of the user that crashes in a simulator is still shown"},
++    {"source": "crashes", "title": "^(finhealthd|intelligencetasksd|AppIntentsLiveEntityService) crashed \\d+ times", "every": 86400, "per_title": false, "why": "the same services: one event a day for the three together. This event does not say whether the simulator or the Mac ran them; the single crash reports do, and those of the Mac stay visible"},
 +    {"source": "macOS installer", "summary": "MIClientConnection _doInstallationForURL", "why": "apps installed into simulators and devices by Xcode test runs"},
 +    {"source": "processes", "title": "copies of \\(?(python[0-9.]*|bash|zsh|sh|uv|uvx|node|ps|git|rg|grep|sleep|cat|jq|tldr|fastedit)\\)? running", "why": "agents run many shells and interpreters at once"},
 +    {"source": "disk images", "summary": "^simulator runtime image", "why": "simulator runtime images that Xcode attaches and detaches by itself"},
@@ -4450,10 +4526,10 @@ index 0000000..a8e8324
 +}
 diff --git a/over9k/mods/over9k/guardian/guardian.py b/over9k/mods/over9k/guardian/guardian.py
 new file mode 100644
-index 0000000..06dccff
+index 0000000..55d2141
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/guardian.py
-@@ -0,0 +1,1807 @@
+@@ -0,0 +1,1812 @@
 +#!/usr/bin/env python3
 +"""Guardian engine (macOS): one small process that keeps a searchable record of anomalies on this Mac and of
 +anything installed or configured, with the evidence. It alerts nobody: the tab shows the record when it is opened,
@@ -4499,7 +4575,7 @@ index 0000000..06dccff
 +masked (detectors.redact) before they are stored; evidence files are raw and are read through evidence.py,
 +which redacts them with secrets-shield-core.
 +"""
-+import calendar, difflib, fcntl, glob, gzip, hashlib, json, os, re, select, signal, sqlite3, subprocess, sys, time, urllib.parse, zlib
++import calendar, datetime, difflib, fcntl, glob, gzip, hashlib, json, os, re, select, signal, sqlite3, subprocess, sys, time, urllib.parse, zlib
 +
 +os.umask(0o077)
 +MOD = os.path.dirname(os.path.abspath(__file__))
@@ -4651,6 +4727,7 @@ index 0000000..06dccff
 +        self.sweep_at = self.swept = 0  # when the last full look began; the same, once it is over and the log was read
 +        self.growth = R.Growth()
 +        self.log_ok = 0        # when the last log read that succeeded began
++        self.log_error = ""    # why the last one failed, for Checks
 +        self.kpat = {}         # message pattern -> when it was last reported
 +        self.respawns = {}     # launchd service -> times it exited abnormally in the last hour
 +        self.kq = select.kqueue()
@@ -5129,9 +5206,11 @@ index 0000000..06dccff
 +                    self.mon.on_netstat(text)
 +                elif j["kind"] == "logs":
 +                    if rc == 0 and not timed_out:
-+                        self.log_ok = self.ledger.read_to = j["t0"]
++                        self.log_ok, self.log_error = j["t0"], ""
++                        self.ledger.read_to = j["t0"]
 +                    else:  # the next look reads on from the same mark; until one succeeds, "last full look" stays old
-+                        print(f"{stamp()} the system log was not read: " + ("timed out" if timed_out else f"exit {rc}: {text[-200:]}"), file=sys.stderr)
++                        self.log_error = f"timed out after {j['timeout']} s" if timed_out else f"exit {rc}"
++                        print(f"{stamp()} the system log was not read: " + (self.log_error if timed_out else f"{self.log_error}: {text[-200:]}"), file=sys.stderr)
 +                    if rc == 0 or timed_out:
 +                        self.on_logs(text, j["since"], j["t0"], cut=timed_out or len(raw) > j["cap"])
 +                    if j["t0"] < self.sweep_at and not j["again"]:  # a look began during this read, so it got none of its own
@@ -5523,8 +5602,9 @@ index 0000000..06dccff
 +        if not isinstance(d, dict) or not isinstance(d.get("pid"), int):
 +            return {}, {}
 +        try:
-+            at = calendar.timegm(time.strptime(d["captureTime"][:19], "%Y-%m-%d %H:%M:%S")) - int(d["captureTime"][-5:-2]) * 3600
-+        except (KeyError, ValueError, TypeError):
++            day, clock, zone = d["captureTime"].split()
++            at = datetime.datetime.strptime(f"{day} {clock[:8]} {zone}", "%Y-%m-%d %H:%M:%S %z").timestamp()  # zones like +0530 too
++        except (KeyError, ValueError, TypeError, AttributeError):
 +            at = None
 +        name, detail = str(d.get("procName") or ""), {}
 +        rec = self.ledger.find(d["pid"], at)
@@ -5580,6 +5660,7 @@ index 0000000..06dccff
 +            "job_cpu": {k: {"runs": n, "cpu_s": round(s, 1)} for k, (n, s) in sorted(self.job_cpu.items(), key=lambda x: -x[1][1])},
 +            "rss_mb": round(A.footprint(os.getpid()) / 2**20, 1), "peak_mb": round(me.ru_maxrss / 2**20, 1), "projects": len(self.projects), "watched": len(self.watched),
 +            "permissions": {"full_disk_access": full_disk_access(), "problems": self.perm},
++            "log": {"read": int(self.log_ok), "error": self.log_error},
 +            "checks": [{"id": k, **v} for k, v in sorted(self.checks.items()) if k in {c["id"] for c in self.check_list()}],
 +            "events": [{"id": i, "t": t, "sev": s, "kind": k, "source": src, "title": ti, "summary": su, "tags": tg or ""}
 +                       for i, t, s, k, src, ti, su, tg in rows],
@@ -6641,10 +6722,10 @@ index 0000000..05d4677
 +        return " · ".join(x for x in (cmd[:140], (self.where(rec) or "") and f"in {self.where(rec)}", up and f"started by {up}") if x)
 diff --git a/over9k/mods/over9k/guardian/lifecycle.py b/over9k/mods/over9k/guardian/lifecycle.py
 new file mode 100644
-index 0000000..34ab724
+index 0000000..a326e67
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/lifecycle.py
-@@ -0,0 +1,1355 @@
+@@ -0,0 +1,1365 @@
 +"""Guardian lifecycle: when programs start and end, and why.
 +
 +Followed from start to exit: Claude Code sessions (CLI, background, print runs, Desktop sessions), Herdr, Claude
@@ -6862,18 +6943,23 @@ index 0000000..34ab724
 +                cur = [ln]
 +        groups.append(cur)
 +        for g in groups:
-+            apps = sorted({a for a in (label_app(v["label"]) for v in g) if a})
++            labels = [label_app(v["label"]) for v in g]  # not nested below: the commit scan cannot follow a generator in another
++            apps = sorted({a for a in labels if a})
 +            if len(g) >= min_victims or apps:
 +                out.append({"sender": g[0]["sender"], "sender_pid": spid, "t0": g[0]["t"], "t1": g[-1]["t"],
 +                            "signals": sorted({v["signal"] for v in g}), "apps": apps, "victims": g})
 +    return out
 +
 +
++MARKED = ("<command-name>/", "Successfully updated", "Can't restart")  # no other line of a transcript can hold a mark
++MARKED_BYTES = tuple(w.encode() for w in MARKED)
++
++
 +def transcript_marks(text):
 +    """/restart, its result, and /exit or /quit, from appended transcript lines."""
 +    out = []
 +    for line in (text or "").splitlines():
-+        if not ("<command-name>/" in line or "Successfully updated" in line or "Can't restart" in line):
++        if not any(w in line for w in MARKED):
 +            continue
 +        try:
 +            rec = json.loads(line)
@@ -7566,15 +7652,20 @@ index 0000000..34ab724
 +            off = 0
 +        if size == off:
 +            return
-+        start = max(off, size - (8 << 20))  # what a busy session writes between two looks
++        start = end = max(off, size - (8 << 20))  # what a busy session writes between two looks
++        marks = []
 +        try:
 +            with open(p, "rb") as f:
 +                f.seek(start)
-+                text = f.read(size - start).decode("utf-8", "replace")
++                for line in f:  # one at a time: 8 MB whole, for one of 20 sessions after the other, took the engine to 515 MB (2026-12-25)
++                    if not line.endswith(b"\n"):
++                        break  # still being written: read whole at the next look
++                    end += len(line)
++                    if any(w in line for w in MARKED_BYTES):
++                        marks += transcript_marks(line.decode("utf-8", "replace"))
 +        except OSError:
 +            return
-+        rec["toff"] = size
-+        marks = transcript_marks(text)
++        rec["toff"] = end
 +        if not marks:
 +            return
 +        rec["marks"] = (rec.get("marks") or []) + marks
@@ -9458,10 +9549,10 @@ index 0000000..d896ec5
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_event_sql.py b/over9k/mods/over9k/guardian/tests/test_event_sql.py
 new file mode 100644
-index 0000000..f4bfb0c
+index 0000000..1e63298
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_event_sql.py
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,149 @@
 +"""The sql command: plain standard SQL on Guardian's events. Synthetic data only.
 +
 +Run alone, from the over9k folder: /usr/bin/python3 -I -B guardian/tests/test_event_sql.py
@@ -9552,13 +9643,52 @@ index 0000000..f4bfb0c
 +                    "datetime()", "DateTime('subsec')", "strftime('%Y', 0, 'unixepoch')", "1798182000", "-1"):
 +            with self.assertRaisesRegex(S.RequestError, "the period would be wrong", msg=bad):
 +                self.rows(f"SELECT id FROM events WHERE happened_at >= {bad}")
-+        for bad in ("1798182000 < e.happened_at", "happened_at BETWEEN 1 AND 2", "EXISTS (SELECT 1 FROM processes WHERE started_at = 5)"):
++        for bad in ("WITH r AS (SELECT id FROM events WHERE happened_at >= datetime('now', '-1 hour')) SELECT * FROM r",
++                    "WITH events AS (SELECT datetime() AS h) SELECT h FROM events", "WITH r AS (SELECT CURRENT_TIMESTAMP AS c) SELECT c FROM r"):
++            with self.assertRaisesRegex(S.RequestError, "gives UTC", msg=bad):
++                self.rows(bad)
++        for bad in ("happened_at >= '1798182000'", "e.happened_at < '2026/12/25 08:00:00'", "'25.12.2026' <= e.happened_at", "happened_at = 'yesterday'", "\"happened_at\" > ''",
++                    "happened_at BETWEEN '2026-12-20' AND '2026/12/21'", "happened_at IN ('2026-12-20', 'x')", "happened_at >= /* day */ '20261225'"):
++            with self.assertRaisesRegex(S.RequestError, "is no time|looks like a Unix time|another way|without its dashes", msg=bad):
++                self.rows(f"SELECT id FROM events e WHERE {bad}")
++        for good, n in (("happened_at >= '2026'", 5), ("happened_at BETWEEN '2026-12-20 08' AND '2026-12-20 08:59:59'", 3), ("happened_at >= '2026-12-20 08:30:00.5' AND 'x' <> title", 2),
++                        ("happened_at LIKE '2026-12-20 08:%'", 3), ("title = 'before' AND happened_at IN ('2026-12-20 07:59:59')", 1)):
++            self.assertEqual(len(self.rows(f"SELECT id FROM events WHERE {good}")), n, good)
++        for bad in ("1798182000 < e.happened_at","happened_at BETWEEN 1 AND 2", "EXISTS (SELECT 1 FROM processes WHERE started_at = 5)"):
 +            with self.assertRaisesRegex(S.RequestError, "with a number", msg=bad):
 +                self.rows(f"SELECT id FROM events e WHERE {bad}")
 +        self.assertEqual(self.rows("SELECT COUNT(*) FROM events WHERE title <> 'now' AND severity_level = 1 AND id > 0"), [(0,)])
 +        self.assertEqual(len(self.rows("SELECT id FROM events WHERE happened_at >= '2026-12-20 08:30:00' -- not CURRENT_DATE")), 3)
 +        self.assertEqual(self.rows("SELECT SUBSTRING(happened_at, 1, 10) AS day_of_it, COUNT(*) FROM events GROUP BY SUBSTRING(happened_at, 1, 10)"), [("2026-12-20", 5)])
 +        self.assertEqual(self.rows("SELECT CAST(COUNT(*) AS VARCHAR(9)) FROM events WHERE title <> 'CURRENT_DATE' AND title <> 'it''s AS DATE)' AND context IS NULL"), [("4",)])
++
++    def test_no_way_of_writing_a_comparison_lets_a_wrong_time_through(self):
++        self.fill()
++        for bad, why in (("happened_at >= (1798182000)", "with a number"), ("(happened_at) >= ((5))", "with a number"), ("happened_at NOT IN (5, 6)", "with a number"), ("(5) != (e.happened_at)", "with a number"),
++                         ("happened_at >= ('2026/12/25')", "another way"), ("happened_at LIKE '2026/12/25%'", "another way"), ("happened_at NOT IN ('25.12.2026')", "another way"),
++                         ("happened_at IN ('1798182000')", "Unix time"), ("happened_at >= ('yesterday')", "is no time"), ("happened_at NOT IN ('today')", "is no time"),
++                         ("happened_at LIKE 'Dec%'", "matches no time"), ("happened_at LIKE '%Dec%'", "matches no time"), ("happened_at NOT LIKE '20261225%'", "matches no time"),
++                         ("happened_at - 3600 > '2026'", "calculate"), ("'2026' < 3600 + e.happened_at", "calculate")):
++            with self.assertRaisesRegex(S.RequestError, why, msg=bad):
++                self.rows(f"SELECT id FROM events e WHERE {bad}")
++        for bad, why in (("SELECT source FROM events GROUP BY source HAVING MAX(happened_at) >= 1798182000", "with a number"), ("SELECT source FROM events GROUP BY source HAVING MIN(happened_at) < ('soon')", "is no time"),
++                         ("SELECT h FROM (SELECT happened_at AS h FROM events) x WHERE h >= 1798182000", "is no time as"), ("SELECT h FROM (SELECT happened_at AS h FROM events) x WHERE h >= '2026/12/25'", "another way"),
++                         ("SELECT MAX(happened_at) - MIN(happened_at) FROM events", "calculate"),
++                         ("SELECT id FROM events WHERE SUBSTRING(happened_at, 1, 10) >= 20261225", "part of a time"), ("SELECT id FROM events e WHERE (SUBSTR(e.happened_at, 12, 2)) = 8", "part of a time"),
++                         ("SELECT id FROM events WHERE 8 < SUBSTRING(happened_at, 12)", "part of a time"), ("SELECT id FROM events WHERE SUBSTRING(happened_at, 12, 2) IN (8, 9)", "part of a time"),
++                         ("SELECT id FROM events WHERE SUBSTRING(happened_at, 1, 10) >= '20261225'", "without its dashes"),
++                         ("SELECT id FROM events WHERE SUBSTRING(happened_at, 12, 5) < '8:00'", "has not the form"), ("SELECT id FROM events WHERE '8' = (SUBSTR(happened_at, 12, 2))", "has not the form"),
++                         ("SELECT id FROM events WHERE SUBSTRING(happened_at, 12) BETWEEN '08:00' AND '9:00'", "has not the form"), ("SELECT id FROM events WHERE SUBSTRING(happened_at, 6, 5) IN ('12-20', '20.12')", "has not the form"),
++                         ("SELECT d FROM (SELECT SUBSTRING(happened_at, 1, 10) AS d FROM events) x WHERE d >= 20261225", "is no time as")):
++            with self.assertRaisesRegex(S.RequestError, why, msg=bad):
++                self.rows(bad)
++        for good, n in (("happened_at >= ('2026-12-20 08:30:00')", 3), ("(happened_at) NOT IN ('2026-12-20 08:00:00')", 4), ("happened_at LIKE '2026-12-20 0%'", 5), ("happened_at LIKE '%08:30%'", 1),
++                        ("happened_at NOT LIKE '____-12-20 08%'", 2), ("title NOT LIKE '%1798182000%' AND happened_at > '2026'", 5), ("LENGTH(title) > (5) AND happened_at > '2026'", 3),
++                        ("SUBSTRING(happened_at, 1, 10) = '2026-12-20'", 5), ("SUBSTRING(happened_at, 12, 2) = '08'", 3), ("CAST(SUBSTRING(happened_at, 12, 2) AS INTEGER) = 8", 3),
++                        ("SUBSTRING(happened_at, 12, 5) < '08:00'", 1), ("SUBSTRING(happened_at, 12) BETWEEN '08:00' AND '08:30:00' AND title <> 'x'", 2), ("'12-20' = SUBSTRING(happened_at, 6, 5)", 5),
++                        ("happened_at IN (SELECT MAX(happened_at) FROM events)", 1), ("title <> '2026/12/25' OR id > 1798182000", 5)):
++            self.assertEqual(len(self.rows(f"SELECT id FROM events WHERE {good}")), n, good)
++        self.assertEqual(self.rows("SELECT COUNT(happened_at) FROM events HAVING COUNT(happened_at) > 4 AND COUNT(happened_at) * 2 = 10"), [(5,)])
 +
 +    @unittest.skipUnless(hasattr(S.sqlite3.Connection, "setconfig"), "needs Python 3.12")
 +    def test_a_misspelt_column_in_double_quotes_is_an_error(self):
@@ -9574,7 +9704,7 @@ index 0000000..f4bfb0c
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_lazy.py b/over9k/mods/over9k/guardian/tests/test_lazy.py
 new file mode 100644
-index 0000000..79605a3
+index 0000000..d4e225a
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_lazy.py
 @@ -0,0 +1,245 @@
@@ -9647,7 +9777,7 @@ index 0000000..79605a3
 +
 +    def test_only_a_log_read_that_ended_well_counts(self):
 +        e = self.lazy()
-+        for cmd, limit, ok in ((["/bin/sleep", "5"], 0, False), (["/usr/bin/false"], 9, False), (["/usr/bin/true"], 9, True)):
++        for cmd, limit, ok, why in ((["/bin/sleep", "5"], 0, False, "timed out after 0 s"), (["/usr/bin/false"], 9, False, "exit 1"), (["/usr/bin/true"], 9, True, "")):
 +            e.log_ok, out = 0, os.path.join(G.STATE, "job")
 +            open(out, "w").close()
 +            p = subprocess.Popen(cmd, start_new_session=True)
@@ -9655,7 +9785,7 @@ index 0000000..79605a3
 +                p.wait()
 +            e.jobs = [{"kind": "logs", "proc": p, "out": out, "t0": time.time() - 1, "timeout": limit, "cap": 99, "watched": True, "since": 1.0, "again": False}]
 +            e.reap()
-+            self.assertEqual((bool(e.log_ok), e.jobs), (ok, []), cmd)
++            self.assertEqual((bool(e.log_ok), e.log_error, e.jobs), (ok, why, []), cmd)
 +
 +    def test_a_look_that_began_during_a_log_read_gets_its_own(self):
 +        e = self.lazy()
@@ -9825,13 +9955,14 @@ index 0000000..79605a3
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_ledger.py b/over9k/mods/over9k/guardian/tests/test_ledger.py
 new file mode 100644
-index 0000000..179e343
+index 0000000..093544c
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_ledger.py
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,421 @@
 +"""Every event names its processes in full, also those that have ended: never "<defunct>", never a parent that is lost."""
 +import json
 +import os
++import pathlib
 +import subprocess
 +import sys
 +import threading
@@ -10040,7 +10171,7 @@ index 0000000..179e343
 +        self.e.on_ps(f"{NODE} 1 0.0 10 S node x.js")  # its parents have ended
 +        path = os.path.join(self.home, "p.json")
 +        self.e.ledger.save(path)
-+        self.assertNotIn("hunter2", open(path).read())
++        self.assertNotIn("hunter2", pathlib.Path(path).read_text())
 +        led = self.e.ledger = ledger.Ledger()
 +        led.add(NODE, {"ppid": 1, "start": 1002.0, "name": "node", "exe": None, "cmd": "node x.js", "folder": None})
 +        led.load(path)
@@ -10074,7 +10205,7 @@ index 0000000..179e343
 +        with mock.patch.object(G.Engine, "CRASH_DIRS", (d,)):
 +            self.file("reports", "old.ips", text="x")
 +            self.e.crash_reports()
-+            whole = open(self.report()).read()
++            whole = pathlib.Path(self.report()).read_text()
 +            self.file("reports", "node-1.ips", text=whole[:80])
 +            self.e.crash_reports()
 +            self.assertIsNone(self.row("%node-1.ips"))
@@ -10095,7 +10226,7 @@ index 0000000..179e343
 +        with mock.patch.object(G.Engine, "CRASH_DIRS", (d,)), mock.patch.object(G, "LIGHT", 1):  # so that it notices its end
 +            self.file("reports", "old.ips", text="x")
 +            e.crash_reports()
-+            whole = open(self.report()).read()
++            whole = pathlib.Path(self.report()).read_text()
 +            threading.Timer(0.5, lambda: self.file("reports", "node-1.ips", text=whole)).start()
 +            e.started = t - 86400 + 8  # the loop ends by itself after 8 s
 +            e.loop()
@@ -10180,6 +10311,18 @@ index 0000000..179e343
 +        for bad in ("", "{}", "{}\n[1]", "{}\n{\"pid\": \"x\"}"):
 +            self.assertEqual(self.e.crash_facts(self.file("bad.ips", text=bad)), ({}, {}))
 +
++    def test_the_time_of_a_crash_report_is_read_in_every_zone(self):
++        t = 1798182000
++        for zone, shift in (("+0100", 3600), ("-0500", -18000), ("+0530", 19800), ("-0330", -12600), ("+0545", 20700)):
++            written = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t + shift)) + f".1234 {zone}"
++            with mock.patch.object(self.e.ledger, "find", return_value=None) as find:
++                self.e.crash_facts(self.report(captureTime=written))
++            self.assertEqual(find.call_args_list[0][0], (NODE, t), zone)
++        for odd in ("", "yesterday", "2026-12-25 08:00:00", None, 5):
++            with mock.patch.object(self.e.ledger, "find", return_value=None) as find:
++                self.e.crash_facts(self.report(captureTime=odd))
++            self.assertEqual(find.call_args_list[0][0], (NODE, None), odd)
++
 +    def test_a_secret_on_a_command_line_is_masked(self):
 +        self.ps((NODE, SHELL, 0.0, 10, "S", "node x.js --%s" % INVENTED))
 +        self.e.event("warn", "anomaly", "test", "Secret", "", {"pid": NODE})
@@ -10239,10 +10382,10 @@ index 0000000..179e343
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_lifecycle.py b/over9k/mods/over9k/guardian/tests/test_lifecycle.py
 new file mode 100644
-index 0000000..c7f2e06
+index 0000000..3cf2943
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_lifecycle.py
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,291 @@
 +"""Unit tests of Guardian's lifecycle logic. Synthetic data only: nothing here is copied from a real system log.
 +
 +Run alone, from the over9k folder: python3 -I -B guardian/tests/test_lifecycle.py
@@ -10252,6 +10395,7 @@ index 0000000..c7f2e06
 +import sys
 +import tempfile
 +import time
++import tracemalloc
 +import unittest
 +
 +HERE = os.path.dirname(os.path.abspath(__file__))
@@ -10425,6 +10569,33 @@ index 0000000..c7f2e06
 +        ]
 +        self.assertEqual(L.transcript_marks("\n".join(json.dumps(x) for x in lines)), [])
 +
++    def test_a_transcript_is_read_on_line_by_line(self):
++        def line(command):
++            return json.dumps({"type": "user", "timestamp": "2026-11-19T02:06:00.000Z", "message": {"role": "user", "content": f"<command-name>/{command}</command-name>"}}).encode() + b"\n"
++        life = L.Lifecycle.__new__(L.Lifecycle)
++        with tempfile.TemporaryDirectory() as d:
++            rec = {"pid": 1, "transcript": os.path.join(d, "t.jsonl"), "toff": 0}
++
++            def write(data, how="ab"):
++                with open(rec["transcript"], how) as f:
++                    f.write(data)
++                life.read_transcript(rec)
++                return [m[2] for m in rec.get("marks", [])]
++            filler = b"{\"type\": \"assistant\"}\n"
++            half = line("quit")
++            self.assertEqual(write(filler + line("restart") + half[:40]), ["restart"])  # the last line is half written
++            self.assertEqual(write(half[40:]), ["restart", "quit"])
++            self.assertEqual(write(b""), ["restart", "quit"])  # nothing twice
++            big = line("exit") + (b"x" * 9999 + b"\n") * 944 + line("exit")  # 9 MB, made before the memory is watched
++            tracemalloc.start()
++            try:
++                self.assertEqual(write(big), ["restart", "quit", "exit"])  # only the last 8 MB count
++                peak = tracemalloc.get_traced_memory()[1]
++            finally:
++                tracemalloc.stop()
++            self.assertLess(peak, 2**20)
++            self.assertEqual(write(line("quit"), "wb"), ["restart", "quit", "exit", "quit"])  # a new, shorter file
++
 +
 +class Gateway(unittest.TestCase):
 +    def test_hosts_never_values(self):
@@ -10502,6 +10673,54 @@ index 0000000..c7f2e06
 +        self.assertEqual(out["~/.zshrc: HTTPS_PROXY"][0], "proxy.example")
 +        self.assertNotIn("sk-secret-999", json.dumps(out))
 +        self.assertNotIn("pw", json.dumps({k: v[0] for k, v in out.items()}))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/over9k/mods/over9k/guardian/tests/test_noise_filter.py b/over9k/mods/over9k/guardian/tests/test_noise_filter.py
+new file mode 100644
+index 0000000..1f62557
+--- /dev/null
++++ b/over9k/mods/over9k/guardian/tests/test_noise_filter.py
+@@ -0,0 +1,42 @@
++"""The default noise filter (filters.json): what it hides from the tab, and what it must never hide."""
++import json, os, sys, types, unittest
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++import guardian as G  # noqa: E402
++
++IPS = "Installed crash or hang report /Users/x/Library/Logs/DiagnosticReports/%s-2026-12-26-065919.ips"
++KILL = "macOS killed a process for memory: memorystatus: killing"
++
++
++class NoiseFilter(unittest.TestCase):
++    def setUp(self):
++        self.e = types.SimpleNamespace(cfg={})  # the two methods under test need no database and no running engine
++        G.Engine.load_filters(self.e)
++
++    def muted(self, source, title, summary="", t=0):
++        return G.Engine.is_muted(self.e, source, title, summary, t)
++
++    def test_every_rule_is_read(self):
++        with open(os.path.join(G.MOD, "filters.json")) as f:
++            rules = json.load(f)["mute"]
++        self.assertEqual(len(self.e.filters), sum(r.get("enabled") is not False for r in rules))
++
++    def test_an_idle_service_that_macos_ends_is_hidden_and_a_real_memory_kill_is_not(self):
++        self.assertTrue(self.muted("memory", KILL + " (idle) mobiletimerd [91098] due to idle-exit (9)"))
++        self.assertFalse(self.muted("memory", KILL + "_top_process pid 7 [node] (vm-pageshortage 1)"))
++        self.assertFalse(self.muted("memory", "Memory pressure high"))
++
++    def test_only_apple_services_of_a_simulator_are_hidden(self):
++        self.assertTrue(self.muted("crash or hang report", IPS % "finhealthd", "finhealthd · started by launchd_sim"))
++        self.assertFalse(self.muted("crash or hang report", IPS % "finhealthd", "finhealthd"))  # the one of this Mac
++        self.assertFalse(self.muted("crash or hang report", IPS % "MyApp", "MyApp · started by launchd_sim"))
++
++    def test_repeated_crashes_of_a_simulator_service_show_once_a_day(self):
++        self.assertFalse(self.muted("crashes", "finhealthd crashed 3 times in an hour", t=0))
++        self.assertTrue(self.muted("crashes", "intelligencetasksd crashed 4 times in an hour", t=3600))
++        self.assertFalse(self.muted("crashes", "node crashed 3 times in an hour", t=3700))
++        self.assertFalse(self.muted("crashes", "finhealthd crashed 3 times in an hour", t=90000))
 +
 +
 +if __name__ == "__main__":

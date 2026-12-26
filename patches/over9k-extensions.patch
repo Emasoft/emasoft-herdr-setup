@@ -1,0 +1,83 @@
+diff --git a/over9k/mods/over9k-extensions/extensions.py b/over9k/mods/over9k-extensions/extensions.py
+index 4726ebb..bc5a8b2 100644
+--- a/over9k/mods/over9k-extensions/extensions.py
++++ b/over9k/mods/over9k-extensions/extensions.py
+@@ -175,19 +175,34 @@ def claude_installed_plugins(exe, cwd):
+     data, err = call_json(exe, ["plugin", "list", "--json"], cwd, 30)
+     items = plugin_items(data)
+     if err is None and items is not None:
+-        return items, None
++        return [p for p in items if applies_in(p, cwd)], None
+     found = []
+     enabled = (read_json(os.path.join(HOME, ".claude", "settings.json")) or {}).get("enabledPlugins") or {}
+     for pid, installs in ((read_json(os.path.join(HOME, ".claude", "plugins", "installed_plugins.json")) or {}).get("plugins") or {}).items():
+         for i in installs if isinstance(installs, list) else []:
+-            if not isinstance(i, dict):
+-                continue
+-            if i.get("projectPath") and os.path.normcase(os.path.abspath(i["projectPath"])) != os.path.normcase(os.path.abspath(cwd or HOME)):
+-                continue  # installed for another project
+-            found.append(dict(i, id=pid, enabled=bool(enabled.get(pid))))
++            if isinstance(i, dict) and applies_in(i, cwd):
++                found.append(dict(i, id=pid, enabled=bool(enabled.get(pid))))
+     return found, err
+ 
+ 
++def applies_in(p, cwd):
++    # Claude Code lists the installs of every project: one made for a project (it has a
++    # projectPath) counts only in that folder.
++    root = p.get("projectPath")
++    return not root or os.path.normcase(os.path.realpath(root)) == os.path.normcase(os.path.realpath(cwd or HOME))
++
++
++def one_each(items):
++    # One record per plugin for the panel, whose rows and commands go by plugin id: the copy
++    # for every project where there is one, else the first of those made for a project.
++    best = {}
++    for p in items:
++        pid = str(p.get("id") or p.get("pluginId") or "")
++        if pid not in best or (best[pid].get("projectPath") and not p.get("projectPath")):
++            best[pid] = p
++    return list(best.values())
++
++
+ def plugin_items(data):
+     # The installed list in `claude plugin list --json`: a list, or under "installed"/"plugins".
+     if isinstance(data, dict):
+@@ -464,7 +479,7 @@ def claude_plugins(exe, query, limit, refresh):
+     raw = (catalog or {}).get("available") if isinstance(catalog, dict) else None
+     available = [available_entry(p) for p in raw or [] if isinstance(p, dict)]
+     desc = {a["id"]: a["description"] for a in available}
+-    installed = [installed_entry(p, ".claude-plugin", desc) for p in fresh_installed or []]
++    installed = [installed_entry(p, ".claude-plugin", desc) for p in one_each(fresh_installed or [])]
+     hits, total = pick(available, {i["id"] for i in installed}, query, limit)
+     out = {"installed": installed, "available": hits, "total": total, "marketplaces": markets(mlist), "manage": True}
+     if errors:
+diff --git a/over9k/mods/over9k-extensions/main.js b/over9k/mods/over9k-extensions/main.js
+index 3e6b22e..67fad6a 100644
+--- a/over9k/mods/over9k-extensions/main.js
++++ b/over9k/mods/over9k-extensions/main.js
+@@ -701,10 +701,11 @@ export default class Extensions extends View {
+         else if (!inst.length) kids.push(dim("No installed plugin matches"));
+         for (const p of inst) {
+           const key = `${agent}:p:${p.id}`, i = reg(key, toggle(key), true), on = this.open === key, what = adds(p.has);
++          const away = p.scope === "project" || p.scope === "local"; // installed for a project folder only
+           kids.push(rowBox(key, i, toggle(key))
+             .child(h_flex().gap(6).items_center()
+               .child(div().flex_shrink(1).min_w(0).max_w(180).truncate().text_size(13).text_color(p.enabled ? t.foreground : t.muted).child(p.name))
+-              .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(p.marketplace ?? ""))
++              .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child([p.marketplace, away ? "in a project" : ""].filter(Boolean).join(" · ")))
+               .when(Boolean(p.version) && p.version !== "unknown", (el) => el.child(div().flex_shrink(1).min_w(0).max_w(80).truncate().text_size(11).text_color(t.dim).child(p.version)))
+               // On or off, as a skill's: Claude Code's plugin enable / disable.
+               // Update (an up arrow) and Uninstall (a package, minus), close together;
+@@ -714,8 +715,9 @@ export default class Extensions extends View {
+               .when(mine && p.marketplace !== "builtin", (el) => el.child(h_flex().flex_none().gap(0).items_center()
+                 .child(this.miniIcon(t, `upd-${key}`, this.busy[key] === "Updating…" ? svg(`${ICON}/refresh.svg`).size(13).spin(900) : svg(`${ICON}/update.svg`).size(13), "Update",
+                   (cx) => this.act(key, "Updating…", agent, ["plugin", "update", p.id], cx, (cx) => this.pluginChanged(cx))))
+-                .child(this.miniIcon(t, `rm-${key}`, svg(`${ICON}/uninstall.svg`).size(13), "Uninstall", () => this.confirm(`Uninstall ${p.name}?`,
+-                  "Its skills, commands and servers go too. Restart running agents, or run /reload-plugins in them, after.", `uninstall ${agent} ${p.id}`)))))
++                // Not on a project's own copy: `plugin uninstall <id>` takes away the copy for every project.
++                .when(!away, (el) => el.child(this.miniIcon(t, `rm-${key}`, svg(`${ICON}/uninstall.svg`).size(13), "Uninstall", () => this.confirm(`Uninstall ${p.name}?`,
++                  "Its skills, commands and servers go too. Restart running agents, or run /reload-plugins in them, after.", `uninstall ${agent} ${p.id}`))))))
+               .when(mine, (el) => el.child(this.skillSwitch(t, key, { off: !p.enabled }, (cx) => {
+                 // Flips at once; Claude Code's enable / disable runs meanwhile.
+                 const was = p.enabled;

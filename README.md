@@ -18,7 +18,7 @@ On a new Mac, if macOS asks to install the command line developer tools for `pyt
 5. installs the other people's mods listed in `third-party.json` at their **pinned** commit (tag `pinned-<source>-<commit>` in this repo, never downloaded from their project), with the patches in `patches/third-party/`
 6. applies the patches in `patches/`, the mods in `mods/`, layouts, `settings.json` and key bindings (themes and avatars are added only where no file with that name exists)
 7. installs the Claude Code plugins the mods need (listed in `third-party.json`), from the same pinned commit, as a local marketplace in `~/.local/share/emasoft-herdr-setup/marketplaces/`
-8. installs the Claude Code skills in `claude-skills/` (`guardian-evidence`, which agents use to search Guardian's events and read its evidence with secrets hidden)
+8. installs the Claude Code skills in `claude-skills/` into your Claude Code skills folder (`~/.claude/skills/`), replacing an older copy after saving it in `<herdr-home>/backups/`. `guardian-evidence` is part of the Guardian mod: agents use it to search Guardian's events, with plain SQL too, and to read its evidence with secrets hidden
 9. turns off Over9k's Update button, which would install stock Over9k over the patches
 
 It is safe to run again, and it keeps `.git` and `.gitignore` in your mod folders. Over9k's installer also offers to set up Claude Code (a to-do rule, command and hook); `--yes` accepts that, `--no-claude` skips it and the Claude Code skills and plugins.
@@ -37,6 +37,8 @@ git status        # review, then commit and push (with --tags after a new pin)
 It stores changed Over9k mods and changed third-party mods as patches against their pinned copy, stores whole any mod that comes from none of them nor Herdr, copies layouts, key bindings, themes and the Claude Code skills the mods use, records the Herdr version, and rewrites `DEPENDENCIES.md` with the installed mods, the pins and tool versions. It never commits or pushes.
 
 If something saved here is not installed on this computer, it stops instead of deleting it from the repo. For a mod you removed on purpose, add `--drop <name>`.
+
+An update of Herdr can put its own `changes` or `files` mod back and keep the edited one as `<name>-edited`. Save then stops too: run the restore script to get your version back, or add `--drop <name>` to save the installed one.
 
 Before anything is written here, the files are scanned with [secrets-shield-core](https://github.com/Emasoft/secrets-shield-core) and any secret is redacted. If the scanner is not available, nothing is saved. This needs `bun` and a clone of that repo in `~/Code/secrets-shield-core` (or `SECRETS_SHIELD_CORE=<path>`). A file you never changed keeps its upstream copy, so a scanner false positive in someone else's code never becomes a patch. The save also stops if your username or home folder appears anywhere, and it skips per-machine folders inside mods (`.git`, `.claude`, caches).
 
