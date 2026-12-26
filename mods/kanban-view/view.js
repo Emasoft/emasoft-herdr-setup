@@ -4,7 +4,7 @@
 // events only: no timer, no polling. Hidden with Herdr, so macOS slows the page down when nobody sees it.
 ObjC.import('Cocoa'); ObjC.import('WebKit'); ObjC.import('CoreGraphics')
 const HERDR = 'dev.herdr.app', BAR = 34
-let win, web, herdr, title
+let win, web, herdr, title, delegate
 
 // Herdr's largest window in Cocoa's coordinates (from the bottom of the first screen), or null.
 function herdrFrame() {
@@ -19,6 +19,7 @@ function show() {
   const f = herdrFrame()
   if (f) win.setFrameDisplay(f, true)
   win.makeKeyAndOrderFront(null)
+  win.orderFrontRegardless  // over Herdr also when macOS does not let this program take the focus
   $.NSApp.activateIgnoringOtherApps(true)
   win.makeFirstResponder(web)
 }
@@ -29,12 +30,14 @@ ObjC.registerSubclass({ name: 'KanbanWindow', superclass: 'NSWindow', methods: {
   canBecomeMainWindow: { types: ['bool', []], implementation: () => true } } })
 // (No 'protocols': macOS does not know WebKit's by name here. The methods are found by their selectors.)
 ObjC.registerSubclass({ name: 'KanbanDelegate', superclass: 'NSObject', methods: {
+  'over:': { types: ['void', ['id']], implementation: () => { if (!herdr.hidden) show() } },
   'exit:': { types: ['void', ['id']], implementation: quit },
   // Herdr quit, was hidden or shown again, or came to the front (under this window, which then goes over it again).
   'observeValueForKeyPath:ofObject:change:context:': { types: ['void', ['id', 'id', 'id', 'void *']], implementation: () => {
     if (herdr.terminated) quit()
     else if (herdr.hidden) win.orderOut(null)
-    else if (herdr.active || !win.visible) show()
+    // Later: macOS tells of the activation before it raises Herdr's windows, and they would land on top.
+    else if (herdr.active || !win.visible) delegate.performSelectorWithObjectAfterDelay('over:', null, 0.25)
   } },
   'userContentController:didReceiveScriptMessage:': { types: ['void', ['id', 'id']], implementation: quit },
   // On a busy Mac the web view can take several seconds to start: the bar says what is going on.
@@ -67,7 +70,7 @@ function run(argv) {
   const running = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(HERDR)
   if (!running.count) throw new Error('Herdr is not running')
   herdr = running.objectAtIndex(0)
-  const delegate = $.KanbanDelegate.alloc.init
+  delegate = $.KanbanDelegate.alloc.init
   menu(delegate)
 
   const f = herdrFrame() || $.NSScreen.mainScreen.visibleFrame, w = f.size.width, h = f.size.height

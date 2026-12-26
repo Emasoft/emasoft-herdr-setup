@@ -34,6 +34,12 @@ case "$1" in
   view)
     osascript -l JavaScript "$dir/view.js" "$3"
     echo "kanban-view: ended"
-    "$launcher" --stop --json --id "$2" ;;
+    # Again until it answers: once the launcher could not even start ("Interrupted system call", a fault of macOS
+    # with this disk), and the server ran on. After the last try the server still ends by itself, 10 minutes later.
+    for wait in 1 2 5 10 20 0; do
+      answer=$("$launcher" --stop --json --id "$2"); echo "$answer"
+      case $(field state "$answer") in stopped|none|open|coming) break ;; esac
+      sleep "$wait"
+    done ;;
   *) echo "usage: kanban.sh open [dark|light]" >&2; exit 2 ;;
 esac
