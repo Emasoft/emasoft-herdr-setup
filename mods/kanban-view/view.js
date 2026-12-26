@@ -22,7 +22,6 @@ function show() {
   $.NSApp.activateIgnoringOtherApps(true)
   win.makeFirstResponder(web)
 }
-const same = n => { const a = n.userInfo.objectForKey('NSWorkspaceApplicationKey'); return !a.isNil() && a.processIdentifier === herdr.processIdentifier }
 const quit = () => $.NSApp.terminate(null)
 
 ObjC.registerSubclass({ name: 'KanbanWindow', superclass: 'NSWindow', methods: {
@@ -31,9 +30,12 @@ ObjC.registerSubclass({ name: 'KanbanWindow', superclass: 'NSWindow', methods: {
 // (No 'protocols': macOS does not know WebKit's by name here. The methods are found by their selectors.)
 ObjC.registerSubclass({ name: 'KanbanDelegate', superclass: 'NSObject', methods: {
   'exit:': { types: ['void', ['id']], implementation: quit },
-  'herdrFront:': { types: ['void', ['id']], implementation: n => { if (same(n)) show() } },
-  'herdrHidden:': { types: ['void', ['id']], implementation: n => { if (same(n)) win.orderOut(null) } },
-  'herdrQuit:': { types: ['void', ['id']], implementation: n => { if (same(n)) quit() } },
+  // Herdr quit, was hidden or shown again, or came to the front (under this window, which then goes over it again).
+  'observeValueForKeyPath:ofObject:change:context:': { types: ['void', ['id', 'id', 'id', 'void *']], implementation: () => {
+    if (herdr.terminated) quit()
+    else if (herdr.hidden) win.orderOut(null)
+    else if (herdr.active || !win.visible) show()
+  } },
   'userContentController:didReceiveScriptMessage:': { types: ['void', ['id', 'id']], implementation: quit },
   // On a busy Mac the web view can take several seconds to start: the bar says what is going on.
   'webView:didFinishNavigation:': { types: ['void', ['id', 'id']], implementation: () => { title.stringValue = 'Kanban' } },
@@ -94,9 +96,8 @@ function run(argv) {
   title.autoresizingMask = $.NSViewMinYMargin
   for (const v of [web, title, exit]) win.contentView.addSubview(v)
 
-  const center = $.NSWorkspace.sharedWorkspace.notificationCenter
-  for (const [name, sel] of [['DidActivate', 'herdrFront:'], ['DidUnhide', 'herdrFront:'], ['DidHide', 'herdrHidden:'], ['DidTerminate', 'herdrQuit:']])
-    center.addObserverSelectorNameObject(delegate, sel, `NSWorkspace${name}ApplicationNotification`, null)
+  // Not the notifications of NSWorkspace: osascript never gets them (macOS 27.2), and the view outlived Herdr.
+  for (const what of ['terminated', 'hidden', 'active']) herdr.addObserverForKeyPathOptionsContext(delegate, what, $.NSKeyValueObservingOptionNew, null)
   web.loadRequest($.NSURLRequest.requestWithURL($.NSURL.URLWithString(url + '#still')))
   show()
   console.log('kanban-view: shown')  // kanban.sh waits for this line
