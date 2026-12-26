@@ -29,9 +29,10 @@ import third_party as TP
 REPO = Path(__file__).resolve().parent
 USER_HOME = Path.home()
 DATA = Path(os.environ.get("XDG_DATA_HOME", USER_HOME / ".local/share"))
-# Files in an installed mod folder that belong to the person, not to the mod. Over9k's
-# installer deletes whatever upstream doesn't have, which would take these with it.
-KEEP = (".git", ".gitignore")
+# Files in an installed mod folder that belong to the person, not to the mod: their git history, and
+# the task cards, recoverable deletions and logs their agents keep there. Over9k's installer deletes
+# whatever upstream doesn't have, which would take these with it.
+KEEP = (".git", ".gitignore", ".claude", ".trashcan", ".janitor")
 HERDR_RELEASES = "https://releases.herdr.dev"
 
 
