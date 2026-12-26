@@ -38,7 +38,7 @@ It stores changed Over9k mods and changed third-party mods as patches against th
 
 If something saved here is not installed on this computer, it stops instead of deleting it from the repo. For a mod you removed on purpose, add `--drop <name>`.
 
-An update of Herdr can put its own `changes` or `files` mod back and keep the edited one as `<name>-edited`. Save then stops too: run the restore script to get your version back, or add `--drop <name>` to save the installed one.
+Herdr's built-in mods are not saved. Herdr puts its own version back at every start and moves an edited one to `<name>-edited`, so to change one, copy it under a new name and use that name in the layout, as `changes-light` and `files-light` do here.
 
 Before anything is written here, the files are scanned with [secrets-shield-core](https://github.com/Emasoft/secrets-shield-core) and any secret is redacted. If the scanner is not available, nothing is saved. This needs `bun` and a clone of that repo in `~/Code/secrets-shield-core` (or `SECRETS_SHIELD_CORE=<path>`). A file you never changed keeps its upstream copy, so a scanner false positive in someone else's code never becomes a patch. The save also stops if your username or home folder appears anywhere, and it skips per-machine folders inside mods (`.git`, `.claude`, caches).
 
@@ -80,4 +80,4 @@ MIT for the patches and scripts. Over9k is MIT, by its authors (see `LICENSE.ove
 
 ## Herdr's own mods
 
-`mods/changes` and `mods/files` come with Herdr (Apache License 2.0, see `LICENSE.herdr`). Their `main.js` was modified here: they do no work while their panel is not on screen, and redraw only when something changed.
+`mods/changes-light` and `mods/files-light` are copies of Herdr's `changes` and `files` (Apache License 2.0, see `LICENSE.herdr`), used by the Over9k layout. Their `main.js` was modified here: they do no work while their panel is not on screen, and redraw only when something changed.

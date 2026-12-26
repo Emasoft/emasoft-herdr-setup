@@ -30,9 +30,11 @@ Restore takes each from its tag in this repo, never from upstream (see third-par
 | Mod | Source |
 |---|---|
 | `agents` | Herdr built-in |
-| `changes` | Herdr built-in, modified (in mods/) |
+| `changes` | Herdr built-in |
+| `changes-light` | custom (in mods/) |
 | `confirm` | Herdr built-in |
-| `files` | Herdr built-in, modified (in mods/) |
+| `files` | Herdr built-in |
+| `files-light` | custom (in mods/) |
 | `help` | Herdr built-in |
 | `keeper` | custom (in mods/) |
 | `machine-add` | Herdr built-in |

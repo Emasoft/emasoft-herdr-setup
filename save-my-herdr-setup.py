@@ -196,21 +196,11 @@ def herdr_pin():
     return {"core": core, "app": {"version": app, "targets": manifest["targets"]}}
 
 
-def set_aside(mods, builtin):
-    """Folders `<name>-edited`: a Herdr update puts its own copy of a built-in mod back and keeps the edited one there."""
-    return {name for name in builtin if (mods / f"{name}-edited").is_dir()}
-
-
-def undone_by_update(mods, aside):
-    """Built-in mods changed here whose changes a Herdr update has put aside: saving would replace ours with Herdr's."""
-    def contents(folder):
-        return {rel: (folder / rel).read_bytes() for rel in mod_files(folder)}
-    return sorted(name for name in aside if (REPO / "mods" / name).is_dir()
-                  and contents(mods / name) != contents(REPO / "mods" / name))
-
-
-def builtin_is_modified(folder, installed_at):
-    return any((folder / rel).stat().st_mtime > installed_at for rel in mod_files(folder))
+def is_rescue(name, builtin):
+    """`<name>-edited` (or with a number): where Herdr moves an edited built-in mod at its next start, before it
+    puts its own version back. So an edit of a built-in mod never lasts: it has to be a copy under another name."""
+    base, mark, _ = name.partition("-edited")
+    return bool(mark) and base in builtin
 
 
 def redact(folder):
@@ -290,12 +280,6 @@ def main():
                  + ", ".join(names) + "\nRun restore-my-herdr-setup.py to get them back, or, if you removed them on purpose, add "
                  + " ".join(f"--drop {n}" for n in names))
     skills = [name for name in CLAUDE_SKILLS if name not in gone]
-    aside = set_aside(mods, builtin)
-    undone = [name for name in undone_by_update(mods, aside) if name not in args.drop]
-    if undone:
-        sys.exit("Nothing saved: these mods of Herdr differ from the ones saved here, and an update of Herdr has put an edited copy aside as <name>-edited: "
-                 + ", ".join(undone) + "\nRun restore-my-herdr-setup.py to get your versions back. If the installed ones are what you want, add "
-                 + " ".join(f"--drop {n}" for n in undone))
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -309,17 +293,17 @@ def main():
         origin = {}
         for folder in sorted(p for p in mods.iterdir() if p.is_dir()):
             name = folder.name
-            if name.removesuffix("-edited") in aside and name.endswith("-edited"):
-                continue  # Herdr's own safety copy of a mod that is saved under its real name
+            if is_rescue(name, builtin):
+                print(f"Not saved: {name}, a mod of Herdr that was edited in place. To keep such a change, "
+                      "copy the mod under a new name and use that name in the layout.")
+                continue
             if name in tp_mods:  # someone else's mod, pinned in third-party.json
                 origin[name] = f"{tp_mods[name]['source']} (pinned)"
             elif (up_mods / name).is_dir():
                 origin[name] = "Over9k"
             elif name in builtin:
-                if not builtin_is_modified(folder, installed.stat().st_mtime):
-                    origin[name] = "Herdr built-in"
-                    continue
-                origin[name] = "Herdr built-in, modified (in mods/)"
+                origin[name] = "Herdr built-in"
+                continue
             else:
                 origin[name] = "custom (in mods/)"
             copy_mod(folder, snap / "mods" / name)
