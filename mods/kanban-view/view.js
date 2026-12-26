@@ -99,5 +99,6 @@ function run(argv) {
     center.addObserverSelectorNameObject(delegate, sel, `NSWorkspace${name}ApplicationNotification`, null)
   web.loadRequest($.NSURLRequest.requestWithURL($.NSURL.URLWithString(url + '#still')))
   show()
+  console.log('kanban-view: shown')  // kanban.sh waits for this line
   app.run
 }
