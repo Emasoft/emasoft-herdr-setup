@@ -71,6 +71,7 @@ Herdr itself and the mods built into it are not stored here: `config/herdr.json`
 - **Agent rows** with project folder, avatar, model, effort, tokens, cache state, context use and permissions.
 - **OpenRouter credits** in the usage area, shown when `OPENROUTER_API_KEY` is set in your login shell.
 - **Terminal | Subagents view tabs** under the agent tabs of the central pane (mod `over9k-viewtabs`): Subagents shows [bc-herdr-subagents](https://github.com/nemesis312/bc-herdr-subagents) for the focused agent, a tree of its subagents with their usage, and follows the agent you select. Its plan-limit bars come from the `bc-plan-limits` Claude Code plugin.
+- **Kanban button** in the top bar (macOS, mod `kanban-view`): shows the realtime kanban page of the 3-pillars Claude Code plugin over the whole Herdr window. It starts the page's server when none runs. Exit, Esc, Cmd-W or quitting Herdr ends the view and the server, so nothing runs while the page is closed. Herdr has no web view, so the page shows in macOS's own, in a window over Herdr's; that took about a quarter of the memory of a hidden browser.
 - **keeper** mod: records which session runs where, so they can be offered again after a reboot.
 - Rendering changes so a long list of agents stays responsive.
 

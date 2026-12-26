@@ -36,6 +36,7 @@ Restore takes each from its tag in this repo, never from upstream (see third-par
 | `files` | Herdr built-in |
 | `files-light` | custom (in mods/) |
 | `help` | Herdr built-in |
+| `kanban-view` | custom (in mods/) |
 | `keeper` | custom (in mods/) |
 | `machine-add` | Herdr built-in |
 | `menu` | Herdr built-in |

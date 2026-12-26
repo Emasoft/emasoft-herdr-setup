@@ -1,8 +1,40 @@
 diff --git a/over9k/mods/over9k-tabs/main.js b/over9k/mods/over9k-tabs/main.js
-index bc0f6b5..b3c3775 100644
+index bc0f6b5..38b5b89 100644
 --- a/over9k/mods/over9k-tabs/main.js
 +++ b/over9k/mods/over9k-tabs/main.js
-@@ -129,7 +129,8 @@ export default class Tabs extends View {
+@@ -2,7 +2,7 @@
+ // over9k-close / over9k-menu (terminals and agents, not tabs).
+ import { View, div, svg, image } from "gpui-kit";
+ import { h_flex, Popup } from "gpui-base";
+-import { agents, run, openOverlay, theme, window, setShared, layout, settings, readTextFile, checking } from "herdr";
++import { agents, run, openOverlay, theme, window, setShared, layout, settings, readTextFile, checking, notify, appHome } from "herdr";
+ // Folders in one form on Windows (paths.js; over9k's, copied).
+ import { spaces, panes, shared, home, exec } from "./paths.js";
+ import { plan, asks } from "./close-plan.js";
+@@ -85,6 +85,22 @@ export default class Tabs extends View {
+       props: { pane: term?.pane, terminal: agent.address, tab: c.id, alone, value: (!/^(\d+|tb?[0-9a-z]+)$/.test(c.name) && c.name !== agent.program?.name ? c.name : "") || agentTask(agent, term?.cwd), title: `Rename ${agent.program?.name ?? "agent"} session` } });
+   }
+ 
++  // Starts the page (and its server when none runs). kanban.sh returns once it is on its way; the view and the
++  // server end by themselves when the person leaves the page. Lit only while it opens.
++  openKanban(cx) {
++    if (this.kanban) return;
++    this.kanban = true; cx.notify();
++    cx.spawn(async (cx) => {
++      let got = null;
++      try { got = JSON.parse((await exec("sh", [`${appHome()}/mods/kanban-view/kanban.sh`, "open", settings().dark ? "dark" : "light"], { timeout: 40000 })).stdout); }
++      catch { /* no answer, or none that can be read: said below */ }
++      this.kanban = false; cx.notify();
++      const why = { yours: null, open: "The kanban page is already open: only one can be open at a time.", coming: "The kanban page is just being opened elsewhere." };
++      const body = got && got.state in why ? why[got.state] : got?.message || "The kanban page did not open.";
++      if (body) notify({ title: "Kanban", body });
++    });
++  }
++
+   // A panel button's name, at once, in a small label just below it (the button
+   // keeps its size, so nothing moves under the pointer).
+   hint(t, id, label, el) {
+@@ -129,7 +145,8 @@ export default class Tabs extends View {
          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "over9k-menu", kind: "popup", width: 200, height: 150, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
          .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
          .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
@@ -12,3 +44,24 @@ index bc0f6b5..b3c3775 100644
          .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
          .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); closeAsk({ tabs: [c.id] }); }).child(svg("mods/pane/close.svg").size(12))));
      };
+@@ -179,6 +196,11 @@ export default class Tabs extends View {
+           run("layout.select", { stack: "panel-body", child: "preview" }); run("layout.show", { id: "panel" });
+         }).child(svg("mods/over9k-preview/icons/preview.svg").size(14)));
+     };
++    const kanbanButton = () => this.hint(t, "kanban", "Kanban", h_flex().id("panel-kanban").h(26).w(28).flex_none().items_center().justify_center().rounded(6)
++      .on_hover((h, cx) => { if (h ? this.hoverPanel !== "kanban" : this.hoverPanel === "kanban") { this.hoverPanel = h ? "kanban" : null; cx.notify(); } })
++      .text_size(12).bg(this.kanban ? t.selected : t.chrome).text_color(this.kanban ? t.foreground : t.muted)
++      .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
++      .on_click((_e, cx) => this.openKanban(cx)).child(svg("mods/kanban-view/icon.svg").size(14)));
+     // One side panel for the window: Files, Changes or To-do stays as you left it
+     // when you switch space, tab or pane (Herdr's tabs remember it per space).
+     const panelButton = (id, label, icon) => {
+@@ -213,6 +235,8 @@ export default class Tabs extends View {
+       .when(extensionsOn && Boolean(find(body, "extensions")), el => el.child(panelButton("extensions", "Extensions", "mods/over9k-extensions/extensions.svg")))
+       // What you're building, live: a web page or a simulator (over9k-preview).
+       .when(previewOn && Boolean(find(body, "preview")), el => el.child(previewButton()))
++      // The realtime kanban page of the 3-pillars plugin, over the whole window (kanban-view).
++      .when(w?.platform === "macos", el => el.child(kanbanButton()))
+       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/over9k-tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
+         .child(button("maximize", w.platform === "windows" ? svg(`mods/over9k-tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
+         .child(button("close-window", w.platform === "windows" ? svg("mods/over9k-tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));
