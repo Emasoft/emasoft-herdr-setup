@@ -6,10 +6,30 @@ import getpass, hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile
 REPO = str(pathlib.Path(__file__).resolve().parent)
 SHIELD = os.environ.get("SECRETS_SHIELD_CORE") or os.path.expanduser("~/Code/secrets-shield-core")
 URL = "https://github.com/Emasoft/emasoft-herdr-setup.git"
+AVATARS = {  # by content: another picture under one of their names is refused
+    "eab2a7fa6aad5027b4922466199b737d69fea226e6bb821cb73cf945b0928657",
+    "d5e13ae33b68bd774ec5aaab8f73bafe7aabd39960b2376237ebfa8a4cd0cb57",
+    "968419e2b128409ef173d9e819a6fb47ef81c55d5d0fbaa9169119d38adf3e73",
+    # The same three mirrored, for agents that another one started.
+    "38c7ca645c18462869743c316bf2c010d9b1d1a87d66cdca97940540cbf00994",
+    "efb22a7f36a5c36d2301590df8645ac014da8e238caf48cd7c8c18062a5c83b0",
+    "023ff55739249c00a618dcecc8dbc03aa1e103a7d1bb95b57cbeabed06eb37da",
+}
 
 
 def git(*args):
     return subprocess.run(["git", "-C", REPO, *args], capture_output=True, check=True).stdout
+
+
+def known_pictures(since):
+    """Paths whose every version in the commits after `since` is a known avatar: their patches need not be text."""
+    seen = {}
+    for line in git("log", "-m", "--raw", "--no-abbrev", "--no-renames", "--format=", f"{since}..HEAD").decode().splitlines():
+        meta, name = line.split("\t", 1)
+        for blob in meta.split()[2:4]:
+            if set(blob) != {"0"}:
+                seen.setdefault(name, set()).add(hashlib.sha256(git("cat-file", "blob", blob)).hexdigest())
+    return [name for name, versions in seen.items() if versions <= AVATARS]
 
 
 def main():
@@ -21,7 +41,7 @@ def main():
             if os.path.isfile(f"{REPO}/{name}"):
                 (tree / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(f"{REPO}/{name}", tree / name)
-        (tree / "unpushed-commits.txt").write_bytes(git("log", "-p", "--text", f"{pushed}..HEAD"))
+        (tree / "unpushed-commits.txt").write_bytes(git("log", "-p", "--text", f"{pushed}..HEAD", "--", ".", *(f":(exclude,literal){name}" for name in known_pictures(pushed))))
         subprocess.run(["git", "init", "-q", str(tree)], check=True)
         out = pathlib.Path(tmp) / "findings.jsonl"
         with open(SHIELD + "/package.json") as f:
@@ -34,20 +54,11 @@ def main():
         bad = [f"{r.get('kind')} in {r.get('path')}:{r.get('line')}" for r in records if r.get("type") == "finding"]
         # The scan reads only text, and a picture can show anything: nothing that is not text may go out, by content and
         # not by ending, except the known avatars.
-        avatars = {  # by content: another picture under one of their names is refused
-            "eab2a7fa6aad5027b4922466199b737d69fea226e6bb821cb73cf945b0928657",
-            "d5e13ae33b68bd774ec5aaab8f73bafe7aabd39960b2376237ebfa8a4cd0cb57",
-            "968419e2b128409ef173d9e819a6fb47ef81c55d5d0fbaa9169119d38adf3e73",
-            # The same three mirrored, for agents that another one started.
-            "38c7ca645c18462869743c316bf2c010d9b1d1a87d66cdca97940540cbf00994",
-            "efb22a7f36a5c36d2301590df8645ac014da8e238caf48cd7c8c18062a5c83b0",
-            "023ff55739249c00a618dcecc8dbc03aa1e103a7d1bb95b57cbeabed06eb37da",
-        }
         for name in [*files, "unpushed-commits.txt"]:
             if not (tree / name).is_file():
                 continue
             data = (tree / name).read_bytes()
-            if hashlib.sha256(data).hexdigest() in avatars:
+            if hashlib.sha256(data).hexdigest() in AVATARS:
                 continue
             try:
                 data.decode()
