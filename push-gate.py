@@ -1,7 +1,7 @@
 """Check before a push of emasoft-herdr-setup (a PUBLIC repository): secrets-shield-core over every tracked or new file and
 over all commits that GitHub does not have yet, then a search for the user name, home folder and disk name of this Mac.
 Exit 0: clean. Exit 1: do not push. Prints kinds and places, never a value.  Usage: python3 -I push-gate.py"""
-import getpass, json, os, pathlib, shutil, subprocess, sys, tempfile
+import getpass, hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile
 
 REPO = str(pathlib.Path(__file__).resolve().parent)
 SHIELD = os.environ.get("SECRETS_SHIELD_CORE") or os.path.expanduser("~/Code/secrets-shield-core")
@@ -34,11 +34,17 @@ def main():
         bad = [f"{r.get('kind')} in {r.get('path')}:{r.get('line')}" for r in records if r.get("type") == "finding"]
         # The scan reads only text, and a picture can show anything: nothing that is not text may go out, by content and
         # not by ending, except the three known avatars.
-        avatars = {f"assets/avatars/robots_{n}_thumb.png" for n in (38, 49, 54)}
+        avatars = {  # by content: another picture under one of their names is refused
+            "eab2a7fa6aad5027b4922466199b737d69fea226e6bb821cb73cf945b0928657",
+            "d5e13ae33b68bd774ec5aaab8f73bafe7aabd39960b2376237ebfa8a4cd0cb57",
+            "968419e2b128409ef173d9e819a6fb47ef81c55d5d0fbaa9169119d38adf3e73",
+        }
         for name in [*files, "unpushed-commits.txt"]:
-            if name in avatars or not (tree / name).is_file():
+            if not (tree / name).is_file():
                 continue
             data = (tree / name).read_bytes()
+            if hashlib.sha256(data).hexdigest() in avatars:
+                continue
             try:
                 data.decode()
                 plain = b"\0" not in data
@@ -49,8 +55,9 @@ def main():
             if any(line.lstrip(b"+ ").startswith((b"GIT binary patch", b"Binary files ")) for line in data.splitlines()):
                 bad.append(f"binary data in a patch or commit: {name}")
         names = {getpass.getuser(): "user name", os.path.expanduser("~"): "home folder"}
-        for part in pathlib.Path(__file__).resolve().parts[2:3] if __file__.startswith("/Volumes/") else []:
-            names[part] = "disk name"
+        here = pathlib.Path(REPO).parts  # resolved: a start through a link such as ~/Code must not switch this check off
+        if here[1] == "Volumes":
+            names[here[2]] = "disk name"
         for path in tree.rglob("*"):
             if path.is_file() and ".git" not in path.relative_to(tree).parts:
                 data = path.read_bytes()

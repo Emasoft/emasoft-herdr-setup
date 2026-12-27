@@ -15,6 +15,7 @@ skills and pinned plugins the mods need. Safe to run again.
                offer its to-do rule, command and hook (otherwise --yes accepts them)
 """
 import argparse
+import filecmp
 import json
 import os
 import shutil
@@ -211,10 +212,39 @@ def chat_pictures(mods):
             and f.name not in KEEP] if folder.is_dir() else []
 
 
+def copy_changed(src, dst):
+    """copy2, but a file that is the same already is not written: Herdr rescans all mods and reloads one for each write."""
+    if not (os.path.isfile(dst) and filecmp.cmp(src, dst, shallow=False)):
+        shutil.copy2(src, dst)
+    return dst
+
+
+def mod_content(folder):
+    """The files of a mod without those the installer leaves alone, caches, and what belongs to the person (KEEP)."""
+    aside = {*KEEP, "__pycache__", ".ruff_cache", ".DS_Store", "gpui-kit.d.ts", "herdr.d.ts", "jsconfig.json"}
+    return {rel for f in folder.rglob("*") if f.is_file() and f.suffix != ".error"
+            and not aside.intersection((rel := f.relative_to(folder)).parts)}
+
+
+def set_aside_unchanged(ours, installed, aside):
+    """Move the mods that are installed already, file for file, out of `ours`, so that the installer leaves them alone.
+    One always stays: the installer cannot work with an empty folder."""
+    aside.mkdir()
+    sizes = {folder.name: mod_content(folder) for folder in ours.iterdir() if folder.is_dir()}
+    same = [name for name, files in sizes.items() if (installed / name).is_dir() and files == mod_content(installed / name)
+            and all(filecmp.cmp(ours / name / rel, installed / name / rel, shallow=False) for rel in files)]
+    if len(same) == len(sizes):
+        same.remove(min(same, key=lambda name: len(sizes[name])))
+    for name in same:
+        (ours / name).rename(aside / name)
+
+
 def install_over9k(up, home, yes, no_claude):
     with tempfile.TemporaryDirectory() as held:
         kept = []
         for folder in (home / "mods").glob("over9k*"):
+            if not (up / "over9k/mods" / folder.name).is_dir():
+                continue  # the installer does not touch it
             pictures = [f.name for f in chat_pictures(home / "mods") if f.parent == folder]
             for name in (*KEEP, *pictures):
                 src = folder / name
@@ -244,7 +274,7 @@ def install_over9k(up, home, yes, no_claude):
 def lay_over(mods, patched):
     """Put the patched mods over the copies in `mods`, and take out the files the patches removed."""
     for name, (folder, removed) in patched.items():
-        shutil.copytree(folder, mods / name, dirs_exist_ok=True)
+        shutil.copytree(folder, mods / name, dirs_exist_ok=True, copy_function=copy_changed)
         for rel in removed:
             (mods / name / rel).unlink(missing_ok=True)
 
@@ -252,7 +282,7 @@ def lay_over(mods, patched):
 def apply_saved(home, patched):
     lay_over(home / "mods", patched)
     if (REPO / "mods").is_dir():
-        shutil.copytree(REPO / "mods", home / "mods", dirs_exist_ok=True)
+        shutil.copytree(REPO / "mods", home / "mods", dirs_exist_ok=True, copy_function=copy_changed)
 
     saved_keys = REPO / "config/keys.json"
     if saved_keys.is_file():
@@ -263,9 +293,9 @@ def apply_saved(home, patched):
         target.write_text(json.dumps(keys, indent=2, ensure_ascii=False) + "\n")
 
     if (REPO / "config/layouts").is_dir():
-        shutil.copytree(REPO / "config/layouts", home / "layouts", dirs_exist_ok=True)
+        shutil.copytree(REPO / "config/layouts", home / "layouts", dirs_exist_ok=True, copy_function=copy_changed)
     if (REPO / "config/settings.json").is_file():
-        shutil.copy2(REPO / "config/settings.json", home / "settings.json")
+        copy_changed(REPO / "config/settings.json", home / "settings.json")
 
     for src, dest in ((REPO / "config/themes", home / "themes"),
                       (REPO / "assets/avatars", USER_HOME / "agent_avatars")):
@@ -390,6 +420,9 @@ def main():
         lay_over(tree / "over9k/mods", {name: mod for name, mod in patched.items() if (tree / "over9k/mods" / name).is_dir()})
         for picture in chat_pictures(args.home / "mods"):
             shutil.copy2(picture, tree / "over9k/mods/over9k-chat-media" / picture.name)
+        for layout in (REPO / "config/layouts").glob("over9k.*"):  # else the stock layout shows until ours is copied
+            shutil.copy2(layout, tree / "over9k/layouts" / layout.name)
+        set_aside_unchanged(tree / "over9k/mods", args.home / "mods", Path(work) / "unchanged")
         install_over9k(tree, args.home, args.yes, bool(skip))
         print("Applying your patches, mods and settings...")
         apply_saved(args.home, patched)
