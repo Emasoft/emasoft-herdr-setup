@@ -30,6 +30,9 @@ SCANNER = Path(os.environ.get("SECRETS_SHIELD_CORE", USER_HOME / "Code/secrets-s
 SKIP_DIRS = {".git", "__pycache__", ".ruff_cache", ".janitor", "node_modules", ".claude", ".trashcan"}
 SKIP_FILES = {".gitignore", ".DS_Store", "gpui-kit.d.ts", "herdr.d.ts", "jsconfig.json"}
 SKIP_SUFFIXES = (".pyc", ".error", ".log")
+# This mod's folder is also where the chat view keeps the pictures of recent chats: screenshots of the person's
+# screen, which no text scan can check. Only its own files are saved, by name, so a new kind of picture stays out too.
+ONLY_FILES = {"over9k-chat-media": {"main.js", "mod.json"}}
 
 # Claude Code skills the mods tell agents to use. They live outside Herdr's home.
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", USER_HOME / ".claude"))
@@ -107,11 +110,12 @@ def run(*cmd, **kw):
 
 
 def mod_files(folder):
+    only = ONLY_FILES.get(Path(folder).name)
     for root, dirs, files in os.walk(folder):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         for name in sorted(files):
             path = Path(root) / name
-            if name in SKIP_FILES or name.endswith(SKIP_SUFFIXES) or path.is_symlink():
+            if name in SKIP_FILES or name.endswith(SKIP_SUFFIXES) or path.is_symlink() or (only and name not in only):
                 continue
             yield path.relative_to(folder)
 

@@ -208,7 +208,10 @@ def install_over9k(up, home, yes, no_claude):
     with tempfile.TemporaryDirectory() as held:
         kept = []
         for folder in (home / "mods").glob("over9k*"):
-            for name in KEEP:
+            # The chat view keeps the pictures of recent chats in this mod's folder.
+            pictures = [f.name for f in folder.iterdir() if f.is_file() and f.suffix not in (".js", ".json", ".ts")
+                        and f.name not in KEEP] if folder.name == "over9k-chat-media" else []
+            for name in (*KEEP, *pictures):
                 src = folder / name
                 if not src.exists():
                     continue
