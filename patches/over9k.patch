@@ -13192,7 +13192,7 @@ index 0000000..bad4ce6
 +if (buffer.length > 0)
 +  await handle(buffer);
 diff --git a/over9k/mods/over9k/main.js b/over9k/mods/over9k/main.js
-index d367078..e7d6d14 100644
+index d367078..1f91751 100644
 --- a/over9k/mods/over9k/main.js
 +++ b/over9k/mods/over9k/main.js
 @@ -12,13 +12,19 @@
@@ -14627,11 +14627,12 @@ index d367078..e7d6d14 100644
    dropHome() {
 -    const pinned = shared("projects.pinned") ?? [];
 -    if (pinned.some((d) => this.isHome(d))) setShared("projects.pinned", pinned.filter((d) => !this.isHome(d)));
-+    const pinned = shared("projects.pinned") ?? [], sig = `${pinned.join("\n")}|${JSON.stringify(shared("projects.on") ?? {})}`;
+-    const on = shared("projects.on") ?? {};
++    const pinned = shared("projects.pinned") ?? [], on = shared("projects.on") ?? {};
++    const sig = JSON.stringify([pinned, on, Object.keys(on).map((m) => this.remote?.[m]?.home ?? null)]); // (another computer's home is learned later)
 +    if (sig === this.homeSig) return; // looked at once per list, not in every render
 +    this.homeSig = sig;
 +    if (pinned.some((d) => this.isHome(d))) this.later(() => setShared("projects.pinned", pinned.filter((d) => !this.isHome(d))));
-     const on = shared("projects.on") ?? {};
      const at = Object.keys(on).filter((m) => (on[m]?.pinned ?? []).some((d) => this.isHome(d, m)));
 -    if (at.length) setShared("projects.on", { ...on, ...Object.fromEntries(at.map((m) => [m, { ...on[m], pinned: on[m].pinned.filter((d) => !this.isHome(d, m)) }])) });
 +    if (at.length) this.later(() => setShared("projects.on", { ...on, ...Object.fromEntries(at.map((m) => [m, { ...on[m], pinned: on[m].pinned.filter((d) => !this.isHome(d, m)) }])) }));
