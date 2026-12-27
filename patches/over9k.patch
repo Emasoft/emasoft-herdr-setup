@@ -1,16 +1,19 @@
 diff --git a/over9k/mods/over9k/agent-card.js b/over9k/mods/over9k/agent-card.js
 new file mode 100644
-index 0000000..7dc4500
+index 0000000..3649333
 --- /dev/null
 +++ b/over9k/mods/over9k/agent-card.js
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,146 @@
 +// How an agent looks in the Sessions list: a card for each agent, the same card indented and a little smaller for each
 +// agent or subagent it started, and a plain bordered box, smaller likewise, for its shells and scheduled prompts.
 +// Everything is laid out once, for a list DESIGN px wide, and every number goes through z(), which multiplies it
 +// by the list's real width / DESIGN. So a narrower sidebar shows the same card, only smaller: text is broken into
 +// lines by its length alone, never by the width, and nothing is cut.
-+import { div, svg, PathBuilder } from "gpui-kit";
-+import { v_flex, h_flex } from "gpui-base";
++// Kept cheap: Herdr cuts off a script that draws for too long, each builder call goes through to the host, and every
++// element is laid out again whenever anything in the window changes. So a column of texts is one element with line
++// breaks, a column of icons one drawing, a line under a row that row's border, and colours are inherited.
++import { div, svg } from "gpui-kit";
++import { h_flex } from "gpui-base";
 +
 +export const DESIGN = 592; // the list's width at scale 1: a card (580) and the room its glow takes on each side
 +export const GLOW = 6;
@@ -45,38 +48,8 @@ index 0000000..7dc4500
 +// Green, yellow from 50%, red from 80%.
 +const levelColor = (pct, t) => (pct >= 80 ? t.ansi1 : pct >= 50 ? t.ansi3 : t.ansi2);
 +
-+// Segments from..to of a gauge, open at the bottom, as one shape; `inner`: its hole's part of the radius. In percent of
-+// the box it is painted in, so one shape serves every size; kept, as there are few.
-+const ARCS = new Map();
-+function arc(from, to, inner) {
-+  const key = `${from} ${to} ${inner}`;
-+  if (!ARCS.has(key)) {
-+    const START = 128, STEP = 284 / SEGMENTS, GAP = 1.5; // degrees, clockwise from three o'clock
-+    const point = (deg, part) => [Math.cos, Math.sin].map((f) => `${(50 + 50 * part * f((deg * Math.PI) / 180)).toFixed(3)}%`);
-+    const path = PathBuilder.fill();
-+    for (let i = from; i < to; i++) {
-+      const a = START + i * STEP + GAP / 2, b = START + (i + 1) * STEP - GAP / 2;
-+      path.add_polygon([point(a, 1), point(b, 1), point(b, inner), point(a, inner)], true);
-+    }
-+    ARCS.set(key, path.build());
-+  }
-+  return ARCS.get(key);
-+}
-+// How many segments are lit: any use lights one, and only a full context lights all.
++// How many of the gauge's segments are lit: any use lights one, and only a full context lights all.
 +export const segmentsOn = (pct) => (pct > 0 ? Math.max(1, Math.min(pct >= 100 ? SEGMENTS : SEGMENTS - 1, Math.round((pct / 100) * SEGMENTS))) : 0);
-+
-+// The gauge: `middle` (a picture or an icon) in its ring, the percentage in its opening. `pct` null: not known.
-+function gauge(pct, x, y, r, thick, middle, t, label, bg) {
-+  const on = segmentsOn(pct ?? 0), side = 2 * r;
-+  const paint = (from, to, color) => window.paint_path(arc(from, to, 1 - thick / r), color).absolute().left(0).top(0).size(z(side));
-+  return at(div(), x, y, side, side)
-+    .child(at(h_flex(), thick, thick, side - 2 * thick, side - 2 * thick).items_center().justify_center().overflow_hidden().rounded(z(r)).child(middle))
-+    .when(on < SEGMENTS, (el) => el.child(paint(on, SEGMENTS, t.input)))
-+    .when(on > 0, (el) => el.child(paint(0, on, levelColor(pct, t))))
-+    .child(at(v_flex(), r - label.w / 2, label.y, label.w, label.h).items_center().justify_center().rounded(z(label.h / 2)).bg(bg)
-+      .child(strong(line(pct == null ? "\u2013" : `${pct}%`, label.big, t.foreground)))
-+      .child(line("context", label.small, t.muted)));
-+}
 +
 +const solid = (color) => /^#[0-9a-f]{6}$/i.test(color);
 +// What a card stands on. Most themes' hover colour is see-through: that one tints the finished card instead (frame), or
@@ -88,7 +61,7 @@ index 0000000..7dc4500
 +  const { shown = false, picked = false, link = null } = look;
 +  const gold = t.ansi3, glow = shown ? [["99", 1.5], ["55", 3], ["2e", 4.5], ["17", 6]] : [];
 +  const wash = (color, alpha) => at(div(), 0, 0, w, h).rounded(z(12)).bg(fade(color, alpha));
-+  return div().relative().flex_none().w(z(w)).h(z(h))
++  return div().relative().flex_none().w(z(w)).h(z(h)).whitespace_nowrap().text_color(t.foreground).line_height(`${z(25)}px`)
 +    .children(glow.map(([alpha, out]) => at(div(), -out, -out, w + 2 * out, h + 2 * out).rounded(z(12 + out)).border(z(1.5)).border_color(fade(gold, alpha))))
 +    .child(at(div(), 0, 0, w, h).rounded(z(12)).border(z(shown ? 2.5 : 1)).border_color(shown ? gold : quiet ? t.input : fade(gold, "59"))
 +      .bg(ground(look, t)))
@@ -99,35 +72,11 @@ index 0000000..7dc4500
 +    .when(picked, (el) => el.child(wash(t.accent, "38")));
 +}
 +
-+// The heading: status, the agent's icon, its folder; what else there is to say at the right end.
-+function heading(w, h, d, t, size) {
-+  const note = d.note ? String(d.note) : "", noteW = note ? Math.min(w * 0.4, note.length * 7.4) : 0;
-+  return at(h_flex(), 14, 0, w - 28, h).items_center().gap(z(10))
-+    .child(h_flex().w(z(20)).flex_none().justify_center().child(d.mark))
-+    .child(d.icon)
-+    .child(div().flex_1().min_w(0).child(strong(line(d.name, fit(d.name, size, w - 100 - noteW), t.foreground))))
-+    .when(Boolean(note), (el) => el.child(line(note, fit(note, 13, noteW), t.muted)));
-+}
-+
-+// "label  icon value" rows of the right column, with a line under each.
-+const ROW = 25, LABEL = 62, TEXT = 246; // TEXT: where that column starts on an agent's card
-+function fact(t, x, y, w, name, glyph, value) {
-+  return [
-+    at(h_flex(), x, y, w, ROW).items_center()
-+      .child(h_flex().w(z(LABEL)).flex_none().child(line(name, 13, t.muted)))
-+      .child(h_flex().w(z(24)).flex_none().child(glyph))
-+      .child(line(value || "\u2013", fit(value || "\u2013", 15.5, w - LABEL - 24), t.foreground)),
-+    rule(t, x, y + ROW, w),
-+  ];
-+}
-+// "icon label  value" of the lower columns; `right`: the value at the column's right end.
-+function stat(t, x, y, w, glyph, name, value, right = false) {
-+  const text = value ?? "\u2013";
-+  return at(h_flex(), x, y, w, 24).items_center()
-+    .child(h_flex().w(z(20)).flex_none().child(icon(glyph, 14, t.foreground)))
-+    .child((right ? h_flex().flex_1() : h_flex().w(z(55)).flex_none()).child(line(name, 12.5, t.muted)))
-+    .child(line(text, fit(text, 14.5, w - (right ? 28 + name.length * 6.9 : 78), right ? 0.66 : 0.56), t.foreground).when(right, strong));
-+}
++const NONE = "\u2013"; // what isn't known
++// A text at x, y, its lines `height` apart.
++const text = (str, x, y, size, height) => div().absolute().left(z(x)).top(z(y)).text_size(z(size)).line_height(`${z(height)}px`).child(String(str));
++const longest = (list) => list.reduce((n, v) => Math.max(n, v.length), 1);
++const ROW = 25, LABEL = 62, TEXT = 246; // a row of the right column, its labels' width, where the column starts
 +
 +// About how wide a text is, in ems: capitals and round letters take more than the average, thin ones less.
 +const ems = (text) => [...String(text)].reduce((n, c) => n + (/[A-Z@%&mwMW]/.test(c) ? 0.72 : /[ .,:;'!|ijltfrI()[\]]/.test(c) ? 0.33 : 0.57), 0);
@@ -137,45 +86,55 @@ index 0000000..7dc4500
 +  const lines = wrapAt(text || "\u2013", ems(text || "") * 13 <= room ? Infinity : Math.floor(room / (13 * 0.54)));
 +  return lines.length < 2 ? { lines, size: Math.min(15.5, room / ems(lines[0])), step: 20, h: ROW } : { lines, size: Math.min(13, room / Math.max(...lines.map(ems))), step: 16, h: lines.length * 16 + 8 };
 +}
-+function mission(t, x, y, w, m) {
-+  return at(h_flex(), x, y, w, m.h).items_center()
-+    .child(h_flex().w(z(LABEL)).flex_none().child(line("Mission", 13, t.muted)))
-+    .child(v_flex().flex_none().children(m.lines.map((l) => line(l, m.size, t.foreground, m.step))));
-+}
-+
 +// The prompt cache: warm with the time it has left, or cold (`click` makes it a button, see cacheState in main.js).
 +function cachePill(cache, x, y, t) {
-+  const color = cache.warm ? t.ansi3 : t.ansi1, W = 192;
-+  const el = at(h_flex().id(cache.id), x, y, W, 30).items_center().justify_center().gap(z(8)).rounded(z(8))
-+    .border(z(1)).border_color(fade(color, "80")).bg(fade(color, "14"))
-+    .child(icon("flame", 15, color))
-+    .child(line(cache.title, fit(cache.title, 13, W - 40), t.foreground))
-+    .when(Boolean(cache.text), (e) => e.child(line(cache.text, fit(cache.text, 13, W - 45 - cache.title.length * 6.8, 0.5), t.foreground)));
++  const color = cache.warm ? t.ansi3 : t.ansi1, W = 192, str = cache.text ? `${cache.title}\u2002${cache.text}` : cache.title;
++  const el = at(h_flex().id(cache.id), x, y, W, 30).justify_center().gap(z(8)).rounded(z(8)).border(z(1)).border_color(fade(color, "80")).bg(fade(color, "14"))
++    .text_size(z(Math.min(13, (W - 38) / ems(str)))).child(icon("flame", 15, color)).child(str);
 +  return cache.click ? cache.click(el) : el;
 +}
 +
-+// An agent's card. `d`: mark, icon, name, note, picture, pct, agent, agentIcon, model, effort, mission (missionLines),
-+// left and right (the lower columns: up to 3 and 4 [glyph, label, value]), cache, chips; `picture` is an element, PICTURE
-+// wide at most; `look`: shown, picked, hovered, link.
++// The card of an agent, and of an agent or subagent it started (drawn smaller, by atScale). `d`: mark, icon, name, note,
++// picture (an element, PICTURE wide), pct, agent, agentIcon, model, effort, mission (missionLines), left [turn, running,
++// mode], right [input, output, cache read, cache build], cache, chips; `look`: shown, picked, hovered, link.
 +export const PICTURE = 178;
 +export const agentCardHeight = (d) => 304 + d.mission.h - ROW;
 +export function agentCard(d, look, t) {
-+  const more = d.mission.h - ROW, x = TEXT, w = CARD - x - 16, y = 158 + more;
++  const m = d.mission, more = m.h - ROW, x = TEXT, w = CARD - x - 16, y = 158 + more, gy = 52 + more / 2, one = m.lines.length < 2;
++  const note = d.note ? String(d.note) : "", noteW = note ? Math.min(CARD * 0.4, note.length * 7.4) : 0;
++  const on = segmentsOn(d.pct ?? 0), left = d.left.map((v) => v ?? NONE), right = d.right.map((v) => v ?? NONE);
++  // A row's value, with the line under the row.
++  const fact = (value, i, indent) => at(div(), x, 48 + ROW * i, w, ROW).pl(z(indent)).border_b(z(1)).border_color(t.border).text_size(z(fit(value || NONE, 15.5, w - indent))).child(value || NONE);
++  const ring = (n, color) => svg(`mods/over9k/card/ring-${n}.svg`).absolute().left(z(16)).top(z(gy)).size(z(224)).text_color(color);
++  const glyph = (el, gx, top, size) => el.absolute().left(z(gx)).top(z(top)).size(z(size));
 +  return frame(CARD, agentCardHeight(d), t, look, [
-+    heading(CARD, 40, d, t, 24),
-+    rule(t, 14, 40, CARD - 28),
-+    gauge(d.pct, 16, 52 + more / 2, 112, 17, d.picture, t, { w: 112, h: 62, y: 172, big: 25, small: 13.5 }, ground(look, t)),
-+    ...fact(t, x, 48, w, "Agent", d.agentIcon, d.agent),
-+    ...fact(t, x, 48 + ROW, w, "Model", icon("layers", 15, t.foreground), d.model),
-+    ...fact(t, x, 48 + 2 * ROW, w, "Effort", icon("bolt", 15, t.ansi3), d.effort),
-+    mission(t, x, 48 + 3 * ROW, w, d.mission),
-+    rule(t, x, 153 + more, w),
-+    ...d.left.map(([glyph, name, value], i) => stat(t, x, y + 6 + 26 * i, 141, glyph, name, value)),
-+    at(div(), x + 144, y + 3, 1, Math.max(d.left.length * 26, d.right.length * 23) + (d.right.length > 2 ? -8 : 4)).bg(t.border),
-+    // Two or fewer stand in line with the left ones.
-+    ...d.right.map(([glyph, name, value], i) => stat(t, x + 153, d.right.length > 2 ? y - 1 + 23 * i : y + 6 + 26 * i, w - 153, glyph, name, value, true)),
++    // Heading: status, the agent's icon, its folder; what else there is to say at the right end.
++    strong(at(div(), 14, 0, CARD - 28, 40)).pl(z(59)).border_b(z(1)).border_color(t.border).text_size(z(fit(d.name, 24, CARD - 100 - noteW))).line_height(`${z(40)}px`).child(d.name),
++    at(h_flex(), 14, 0, 49, 40).gap(z(10)).child(h_flex().w(z(20)).flex_none().justify_center().child(d.mark)).child(d.icon),
++    ...(note ? [at(div(), CARD - 14 - noteW, 0, noteW, 40).text_right().text_color(t.muted).text_size(z(fit(note, 13, noteW))).line_height(`${z(40)}px`).child(note)] : []),
++    // The gauge: the picture in its ring, the percentage in the ring's opening.
++    d.picture.absolute().left(z(39)).top(z(gy + 23)).rounded(z(70)), // about the ring's hole
++    ...(on < SEGMENTS ? [ring(SEGMENTS, t.input)] : []),
++    ...(on ? [ring(on, levelColor(d.pct, t))] : []),
++    strong(at(div(), 72, gy + 172, 112, 62)).rounded(z(31)).bg(ground(look, t)).text_center().text_size(z(25)).line_height(`${z(38)}px`).child(d.pct == null ? NONE : `${d.pct}%`),
++    at(div(), 72, gy + 209, 112, 18).text_center().text_color(t.muted).text_size(z(13.5)).line_height(`${z(18)}px`).child("context"),
++    // The facts.
++    text(one ? "Agent\nModel\nEffort\nMission" : "Agent\nModel\nEffort", x, 48, 13, ROW).text_color(t.muted),
++    ...(one ? [] : [text("Mission", x, 48 + 3 * ROW + more / 2, 13, ROW).text_color(t.muted)]),
++    fact(d.agent, 0, LABEL + 24), fact(d.model, 1, LABEL + 24), fact(d.effort, 2, LABEL + 24),
++    glyph(d.agentIcon, x + LABEL, 53, 15), glyph(icon("layers", 15, t.foreground), x + LABEL, 78, 15), glyph(icon("bolt", 15, t.ansi3), x + LABEL, 103, 15),
++    text(m.lines.join("\n"), x + LABEL, 48 + 3 * ROW + (one ? 0 : 4), m.size, one ? ROW : m.step),
++    at(div(), x, 153 + more, w, 1).bg(t.border),
++    // The numbers.
++    svg("mods/over9k/card/col-left.svg").absolute().left(z(x)).top(z(y + 11)).w(z(14)).h(z(66)).text_color(t.foreground),
++    text("Turn\nRunning\nMode", x + 20, y + 5, 12.5, 26).text_color(t.muted),
++    text(left.join("\n"), x + 75, y + 5, Math.min(14.5, 62 / Math.max(...left.map(ems))), 26),
++    at(div(), x + 144, y + 3, 1, 84).bg(t.border),
++    svg("mods/over9k/card/col-right.svg").absolute().left(z(x + 153)).top(z(y + 4)).w(z(14)).h(z(83)).text_color(t.foreground),
++    text("Input\nOutput\nCache read\nCache build", x + 173, y - 0.5, 12.5, 23).text_color(t.muted),
++    strong(at(div(), x + 243, y - 0.5, w - 243, 92)).text_right().text_size(z(Math.min(14.5, (w - 243) / (longest(right) * 0.62)))).line_height(`${z(23)}px`).child(right.join("\n")),
 +    ...(d.cache ? [cachePill(d.cache, x, y + 102, t)] : []),
-+    ...(d.chips ? [at(h_flex(), x + 198, y + 102, w - 198, 30).items_center().justify_end().child(d.chips)] : []),
++    ...(d.chips ? [at(h_flex(), x + 198, y + 102, w - 198, 30).justify_end().child(d.chips)] : []),
 +  ]);
 +}
 +
@@ -185,32 +144,32 @@ index 0000000..7dc4500
 +export function taskBox({ mark, lines, under = [], side = [] }, w, look, t) {
 +  const h = taskBoxHeight(lines, under);
 +  return frame(w, h, t, look, [
-+    at(h_flex(), 10, 0, w - 24, h).items_center().gap(z(8))
-+      .child(h_flex().w(z(18)).flex_none().justify_center().child(mark))
-+      .child(v_flex().flex_1().min_w(0)
-+        .children(lines.map((l) => line(l, 14.5, t.foreground, 18)))
-+        .children(under.map((l) => line(l, 13, t.muted, 16))))
-+      .children(side),
++    at(h_flex(), 10, 0, 18, h).justify_center().child(mark),
++    text(lines.join("\n"), 36, 7, 14.5, 18),
++    ...(under.length ? [text(under.join("\n"), 36, 7 + 18 * lines.length, 13, 16).text_color(t.muted)] : []),
++    ...(side.length ? [at(h_flex(), w - 214, 0, 200, h).justify_end().gap(z(8)).children(side)] : []),
 +  ], true);
 +}
 diff --git a/over9k/mods/over9k/agent-pictures.py b/over9k/mods/over9k/agent-pictures.py
 new file mode 100644
-index 0000000..6a2f1a1
+index 0000000..57177bb
 --- /dev/null
 +++ b/over9k/mods/over9k/agent-pictures.py
-@@ -0,0 +1,87 @@
-+"""Finds the pictures of subagents, for their cards (main.js, loadSubPictures).
+@@ -0,0 +1,95 @@
++"""Finds the picture and the permission mode of subagents, for their cards (main.js, loadSubPictures).
 +
 +agent-pictures.py <avatars folder> "<agent type>|<project folder>" ...
 +
 +An agent's picture stands beside its definition (.md) and has its name: agents/reviewer.md, agents/reviewer.png. An agent
 +of a plugin ("plugin:reviewer") is looked for in the folder that plugin is installed in, any other in the project's
 +.claude/agents, then in ~/.claude/agents. A copy, 360 px at most, goes to the avatars folder, the only place Herdr's
-+image loader reaches. Prints JSON: {"<type>|<folder>": "<path for the loader>", or "" when there is none}.
++image loader reaches. Prints JSON: {"<type>|<folder>": {"picture": "<path for the loader>", or "" when there is none,
++"mode": the permissionMode its definition asks for, or ""}}.
 +"""
 +import hashlib
 +import json
 +import os
++import re
 +import shutil
 +import subprocess
 +import sys
@@ -231,22 +190,25 @@ index 0000000..6a2f1a1
 +        return []
 +
 +
-+def find_picture(config, kind, project):
++def find_agent(config, kind, project):
++    """Its definition file, or None (a built-in agent has none)."""
 +    plugin, _, name = kind.rpartition(":")
-+    name = name.split(":")[-1]
 +    if not name or "/" in name or name.startswith("."):
 +        return None
 +    roots = plugin_folders(config, plugin.split(":")[0]) if plugin else [Path(project) / ".claude/agents"] * bool(project) + [config / "agents"]
-+    for root in roots:
-+        # Definitions can stand in folders of their own under agents/.
-+        for md in sorted(root.rglob("*.md")):
-+            if md.stem != name:
-+                continue
-+            for ext in KINDS:
-+                for picture in (md.with_suffix(ext), md.with_suffix(ext.upper())):
-+                    if picture.is_file():
-+                        return picture
-+    return None
++    # Definitions can stand in folders of their own under agents/.
++    return next((md for root in roots for md in sorted(root.rglob("*.md")) if md.stem == name), None)
++
++
++def picture_of(md):
++    return next((p for ext in KINDS for p in (md.with_suffix(ext), md.with_suffix(ext.upper())) if p.is_file()), None)
++
++
++def mode_of(md):
++    with md.open(encoding="utf-8", errors="replace") as f:
++        front = re.match(r"---\s*\n(.*?)\n---", f.read(65536), re.S)
++    mode = re.search(r"^permissionMode:\s*[\"']?(\w+)", front.group(1), re.M) if front else None
++    return {"manual": "default"}.get(mode.group(1), mode.group(1)) if mode else ""
 +
 +
 +def copy(picture, folder):
@@ -275,12 +237,15 @@ index 0000000..6a2f1a1
 +    config, found = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"), {}
 +    for key in keys:
 +        kind, _, project = key.partition("|")
++        name = mode = ""
 +        try:
-+            picture = find_picture(config, kind, project)
++            md = find_agent(config, kind, project)
++            mode = mode_of(md) if md else ""
++            picture = picture_of(md) if md else None
 +            name = copy(picture, Path(folder)) if picture else ""
 +        except (OSError, subprocess.SubprocessError):
-+            name = ""
-+        found[key] = f"data/over9k/avatars/{name}" if name else ""
++            pass
++        found[key] = {"picture": f"data/over9k/avatars/{name}" if name else "", "mode": mode}
 +    print(json.dumps(found))
 +
 +
@@ -288,10 +253,10 @@ index 0000000..6a2f1a1
 +    main(sys.argv[1], sys.argv[2:])
 diff --git a/over9k/mods/over9k/agents_scan.py b/over9k/mods/over9k/agents_scan.py
 new file mode 100644
-index 0000000..40ef81d
+index 0000000..4beebb5
 --- /dev/null
 +++ b/over9k/mods/over9k/agents_scan.py
-@@ -0,0 +1,418 @@
+@@ -0,0 +1,458 @@
 +#!/usr/bin/env python3
 +# What the sidebar lists under each Claude Code agent, for all the transcripts named, in one process:
 +#   subs    its subagents (the lines of subagents.sh)
@@ -551,16 +516,48 @@ index 0000000..40ef81d
 +
 +# ---- the subagents' own files
 +
++def window(model, big, used):
++    # Claude Code's own rule (docs, "Extended context"): 1M for Fable, Sonnet 5, Haiku 5.5, Opus 4.7 and all later ones.
++    m = re.search(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2})(?!\d))?", model or "")
++    v = (int(m.group(2)), int(m.group(3) or 0)) if m else (0, 0)
++    native = bool(m) and v >= {"opus": (4, 7), "haiku": (5, 5)}.get(m.group(1), (5, 0))
++    return 1_000_000 if big or native or (used or 0) > 200_000 else 200_000
++
++
++def add_replies(x, lines):
++    # What its replies used in all, and how many there were (its turns, as maxTurns counts them: requests answered). A reply
++    # is written once per block, the last one with its whole usage: "one" is the reply being written, not yet in "tot".
++    for raw in lines:
++        if b'"type":"assistant"' not in raw or b'"usage"' not in raw:
++            continue
++        j = parse(raw)
++        m = j.get("message") or {}
++        u = m.get("usage")
++        if not isinstance(u, dict) or m.get("model") == "<synthetic>":  # an error message, no request
++            continue
++        if m.get("id") != x["reply"]:
++            x["tot"] = [a + b for a, b in zip(x["tot"], x["one"])]
++            x["turns"] += 1
++            x["reply"] = m.get("id")
++        x["one"] = [u.get(k) or 0 for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
++        # Its prompt cache: five minutes, an hour where a setting asked for it. A reply that wrote none says nothing of which.
++        c = u.get("cache_creation") or {}
++        if c.get("ephemeral_1h_input_tokens") or c.get("ephemeral_5m_input_tokens"):
++            x["ttl"] = 3600 if c.get("ephemeral_1h_input_tokens") else 300
++        x["at"] = seconds(j.get("timestamp")) or x["at"]
++
++
 +def read_sub(old, path, size):
-+    # Its model, effort, context window, first and last record, last reply's tokens: from the bytes added since `old`,
-+    # unless it was written anew (shorter, or other bytes where the last read ended).
++    # Its model, effort, context window, first and last record, its tokens (the last reply's context, and all it used) and
++    # turns: from the bytes added since `old`, unless it was written anew (shorter, or other bytes where the last read ended).
 +    with open(path, "rb") as f:
 +        x = None
-+        if old and size >= old["off"]:
++        if old and size >= old["off"] and "tot" in old:  # (kept by an older version: read whole, once)
 +            f.seek(max(0, old["off"] - 64))
 +            if hashlib.md5(f.read(min(64, old["off"]))).hexdigest() == old["mark"]:
 +                x = dict(old)
-+        x = x or {"off": 0, "model": "", "effort": "", "big": False, "start": "", "last": "", "tokens": "", "replied": False}
++        x = x or {"off": 0, "model": "", "effort": "", "big": False, "start": "", "last": "", "tokens": "", "replied": False,
++                  "tot": [0, 0, 0, 0], "one": [0, 0, 0, 0], "turns": 0, "reply": None, "ttl": 300, "at": 0}
 +        f.seek(x["off"])
 +        data = f.read()
 +        cut = data.rfind(b"\n") + 1
@@ -585,6 +582,7 @@ index 0000000..40ef81d
 +                    u = (parse(raw).get("message") or {}).get("usage") or {}
 +                    x["tokens"] = (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
 +                    break
++            add_replies(x, lines)
 +            x["off"] += cut
 +            f.seek(max(0, x["off"] - 64))
 +            x["mark"] = hashlib.md5(f.read(min(64, x["off"]))).hexdigest()
@@ -665,7 +663,14 @@ index 0000000..40ef81d
 +        said = st["said"].get(re.sub("^agent-", "", i))
 +        mate = st["said"].get(d["m"]) if d["m"] else None
 +        done = d["f"] or (said is not None and last <= said + 5) or (mate is not None and last <= mate + 5) or (now - at > 120 and not x["replied"])
-+        out.append("\t".join(map(str, [i, at, tsv(d["d"]), tsv(d["t"]), x["model"], x["start"], x["tokens"], x["effort"], 1000000 if x["big"] else 200000, int(done)])))
++        if not done and "tot" not in x and time.time() <= deadline:
++            # What an older version (or subagents.sh) kept has no totals: only one that still runs is read again for them.
++            try:
++                files[i] = x = {**read_sub(None, os.path.join(folder, i + ".jsonl"), s.st_size), "s": stamp}
++            except OSError:
++                pass
++        tot = [a + b for a, b in zip(x["tot"], x["one"])] + [x["turns"], x["at"] + x["ttl"] if x["at"] else ""] if "tot" in x else [""] * 6
++        out.append("\t".join(map(str, [i, at, tsv(d["d"]), tsv(d["t"]), x["model"], x["start"], x["tokens"], x["effort"], window(x["model"], x["big"], x["tokens"]), int(done), *tot])))
 +    st["files"], st["meta"] = files, meta
 +    return "".join(x + "\n" for x in out), partial
 +
@@ -724,6 +729,20 @@ index 0000000..760e935
 +++ b/over9k/mods/over9k/card/clock.svg
 @@ -0,0 +1 @@
 +<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>
+diff --git a/over9k/mods/over9k/card/col-left.svg b/over9k/mods/over9k/card/col-left.svg
+new file mode 100644
+index 0000000..2e49b4b
+--- /dev/null
++++ b/over9k/mods/over9k/card/col-left.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="14" height="66" viewBox="0 0 14 66" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(0 0) scale(0.58333)"><path d="M4 4.5h16v12h-8l-5 4v-4H4Z"/><path d="M8.5 10.5h.01M12 10.5h.01M15.5 10.5h.01"/></g><g transform="translate(0 26) scale(0.58333)"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></g><g transform="translate(0 52) scale(0.58333)"><path d="M6 4.5 19 12 6 19.5Z"/></g></svg>
+diff --git a/over9k/mods/over9k/card/col-right.svg b/over9k/mods/over9k/card/col-right.svg
+new file mode 100644
+index 0000000..1c70f85
+--- /dev/null
++++ b/over9k/mods/over9k/card/col-right.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="14" height="83" viewBox="0 0 14 83" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(0 0) scale(0.58333)"><path d="M12 4v16M6 14l6 6 6-6"/></g><g transform="translate(0 23) scale(0.58333)"><path d="M12 20V4M6 10l6-6 6 6"/></g><g transform="translate(0 46) scale(0.58333)"><path d="M12 3 21 7.5 12 12 3 7.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></g><g transform="translate(0 69) scale(0.58333)"><path d="M12 3 20.5 7.5v9L12 21 3.5 16.5v-9Z"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9"/></g></svg>
 diff --git a/over9k/mods/over9k/card/cube.svg b/over9k/mods/over9k/card/cube.svg
 new file mode 100644
 index 0000000..4fdb845
@@ -759,6 +778,181 @@ index 0000000..7f32e96
 +++ b/over9k/mods/over9k/card/mode.svg
 @@ -0,0 +1 @@
 +<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4.5 19 12 6 19.5Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-1.svg b/over9k/mods/over9k/card/ring-1.svg
+new file mode 100644
+index 0000000..668ff1e
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-1.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-10.svg b/over9k/mods/over9k/card/ring-10.svg
+new file mode 100644
+index 0000000..5c4166d
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-10.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-11.svg b/over9k/mods/over9k/card/ring-11.svg
+new file mode 100644
+index 0000000..1ac3edd
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-11.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-12.svg b/over9k/mods/over9k/card/ring-12.svg
+new file mode 100644
+index 0000000..d5dfbb6
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-12.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-13.svg b/over9k/mods/over9k/card/ring-13.svg
+new file mode 100644
+index 0000000..0abac7c
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-13.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-14.svg b/over9k/mods/over9k/card/ring-14.svg
+new file mode 100644
+index 0000000..9a757d1
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-14.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-15.svg b/over9k/mods/over9k/card/ring-15.svg
+new file mode 100644
+index 0000000..cce5a17
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-15.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-16.svg b/over9k/mods/over9k/card/ring-16.svg
+new file mode 100644
+index 0000000..b8d108c
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-16.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54ZM166.55 14.19A112 112 0 0 1 182.50 24.97L171.80 38.18A95.00 95.00 0 0 0 158.27 29.03Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-17.svg b/over9k/mods/over9k/card/ring-17.svg
+new file mode 100644
+index 0000000..4d1e8fc
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-17.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54ZM166.55 14.19A112 112 0 0 1 182.50 24.97L171.80 38.18A95.00 95.00 0 0 0 158.27 29.03ZM184.75 26.85A112 112 0 0 1 198.26 40.56L185.17 51.41A95.00 95.00 0 0 0 173.71 39.77Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-18.svg b/over9k/mods/over9k/card/ring-18.svg
+new file mode 100644
+index 0000000..31f52a0
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-18.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54ZM166.55 14.19A112 112 0 0 1 182.50 24.97L171.80 38.18A95.00 95.00 0 0 0 158.27 29.03ZM184.75 26.85A112 112 0 0 1 198.26 40.56L185.17 51.41A95.00 95.00 0 0 0 173.71 39.77ZM200.10 42.85A112 112 0 0 1 210.64 58.95L195.67 67.01A95.00 95.00 0 0 0 186.73 53.34Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-19.svg b/over9k/mods/over9k/card/ring-19.svg
+new file mode 100644
+index 0000000..cdc1e1b
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-19.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54ZM166.55 14.19A112 112 0 0 1 182.50 24.97L171.80 38.18A95.00 95.00 0 0 0 158.27 29.03ZM184.75 26.85A112 112 0 0 1 198.26 40.56L185.17 51.41A95.00 95.00 0 0 0 173.71 39.77ZM200.10 42.85A112 112 0 0 1 210.64 58.95L195.67 67.01A95.00 95.00 0 0 0 186.73 53.34ZM212.00 61.55A112 112 0 0 1 219.16 79.42L202.89 84.37A95.00 95.00 0 0 0 196.82 69.21Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-2.svg b/over9k/mods/over9k/card/ring-2.svg
+new file mode 100644
+index 0000000..e1b2dc0
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-2.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-20.svg b/over9k/mods/over9k/card/ring-20.svg
+new file mode 100644
+index 0000000..6c0220a
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-20.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54ZM166.55 14.19A112 112 0 0 1 182.50 24.97L171.80 38.18A95.00 95.00 0 0 0 158.27 29.03ZM184.75 26.85A112 112 0 0 1 198.26 40.56L185.17 51.41A95.00 95.00 0 0 0 173.71 39.77ZM200.10 42.85A112 112 0 0 1 210.64 58.95L195.67 67.01A95.00 95.00 0 0 0 186.73 53.34ZM212.00 61.55A112 112 0 0 1 219.16 79.42L202.89 84.37A95.00 95.00 0 0 0 196.82 69.21ZM219.97 82.24A112 112 0 0 1 223.47 101.17L206.55 102.81A95.00 95.00 0 0 0 203.58 86.76Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-21.svg b/over9k/mods/over9k/card/ring-21.svg
+new file mode 100644
+index 0000000..1238ac9
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-21.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54ZM166.55 14.19A112 112 0 0 1 182.50 24.97L171.80 38.18A95.00 95.00 0 0 0 158.27 29.03ZM184.75 26.85A112 112 0 0 1 198.26 40.56L185.17 51.41A95.00 95.00 0 0 0 173.71 39.77ZM200.10 42.85A112 112 0 0 1 210.64 58.95L195.67 67.01A95.00 95.00 0 0 0 186.73 53.34ZM212.00 61.55A112 112 0 0 1 219.16 79.42L202.89 84.37A95.00 95.00 0 0 0 196.82 69.21ZM219.97 82.24A112 112 0 0 1 223.47 101.17L206.55 102.81A95.00 95.00 0 0 0 203.58 86.76ZM223.72 104.09A112 112 0 0 1 223.42 123.34L206.51 121.62A95.00 95.00 0 0 0 206.76 105.29Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-22.svg b/over9k/mods/over9k/card/ring-22.svg
+new file mode 100644
+index 0000000..e9a661c
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-22.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54ZM166.55 14.19A112 112 0 0 1 182.50 24.97L171.80 38.18A95.00 95.00 0 0 0 158.27 29.03ZM184.75 26.85A112 112 0 0 1 198.26 40.56L185.17 51.41A95.00 95.00 0 0 0 173.71 39.77ZM200.10 42.85A112 112 0 0 1 210.64 58.95L195.67 67.01A95.00 95.00 0 0 0 186.73 53.34ZM212.00 61.55A112 112 0 0 1 219.16 79.42L202.89 84.37A95.00 95.00 0 0 0 196.82 69.21ZM219.97 82.24A112 112 0 0 1 223.47 101.17L206.55 102.81A95.00 95.00 0 0 0 203.58 86.76ZM223.72 104.09A112 112 0 0 1 223.42 123.34L206.51 121.62A95.00 95.00 0 0 0 206.76 105.29ZM223.09 126.25A112 112 0 0 1 219.01 145.06L202.77 140.04A95.00 95.00 0 0 0 206.23 124.09Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-23.svg b/over9k/mods/over9k/card/ring-23.svg
+new file mode 100644
+index 0000000..8ac6db8
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-23.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54ZM166.55 14.19A112 112 0 0 1 182.50 24.97L171.80 38.18A95.00 95.00 0 0 0 158.27 29.03ZM184.75 26.85A112 112 0 0 1 198.26 40.56L185.17 51.41A95.00 95.00 0 0 0 173.71 39.77ZM200.10 42.85A112 112 0 0 1 210.64 58.95L195.67 67.01A95.00 95.00 0 0 0 186.73 53.34ZM212.00 61.55A112 112 0 0 1 219.16 79.42L202.89 84.37A95.00 95.00 0 0 0 196.82 69.21ZM219.97 82.24A112 112 0 0 1 223.47 101.17L206.55 102.81A95.00 95.00 0 0 0 203.58 86.76ZM223.72 104.09A112 112 0 0 1 223.42 123.34L206.51 121.62A95.00 95.00 0 0 0 206.76 105.29ZM223.09 126.25A112 112 0 0 1 219.01 145.06L202.77 140.04A95.00 95.00 0 0 0 206.23 124.09ZM218.11 147.85A112 112 0 0 1 210.40 165.49L195.46 157.37A95.00 95.00 0 0 0 202.00 142.41Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-24.svg b/over9k/mods/over9k/card/ring-24.svg
+new file mode 100644
+index 0000000..5f1de76
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-24.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54ZM166.55 14.19A112 112 0 0 1 182.50 24.97L171.80 38.18A95.00 95.00 0 0 0 158.27 29.03ZM184.75 26.85A112 112 0 0 1 198.26 40.56L185.17 51.41A95.00 95.00 0 0 0 173.71 39.77ZM200.10 42.85A112 112 0 0 1 210.64 58.95L195.67 67.01A95.00 95.00 0 0 0 186.73 53.34ZM212.00 61.55A112 112 0 0 1 219.16 79.42L202.89 84.37A95.00 95.00 0 0 0 196.82 69.21ZM219.97 82.24A112 112 0 0 1 223.47 101.17L206.55 102.81A95.00 95.00 0 0 0 203.58 86.76ZM223.72 104.09A112 112 0 0 1 223.42 123.34L206.51 121.62A95.00 95.00 0 0 0 206.76 105.29ZM223.09 126.25A112 112 0 0 1 219.01 145.06L202.77 140.04A95.00 95.00 0 0 0 206.23 124.09ZM218.11 147.85A112 112 0 0 1 210.40 165.49L195.46 157.37A95.00 95.00 0 0 0 202.00 142.41ZM208.97 168.05A112 112 0 0 1 197.94 183.83L184.89 172.92A95.00 95.00 0 0 0 194.25 159.54Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-25.svg b/over9k/mods/over9k/card/ring-25.svg
+new file mode 100644
+index 0000000..b48c8b8
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-25.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41ZM41.50 24.97A112 112 0 0 1 57.45 14.19L65.73 29.03A95.00 95.00 0 0 0 52.20 38.18ZM60.02 12.79A112 112 0 0 1 77.78 5.36L82.97 21.54A95.00 95.00 0 0 0 67.91 27.85ZM80.58 4.50A112 112 0 0 1 99.46 0.70L101.36 17.60A95.00 95.00 0 0 0 85.35 20.81ZM102.37 0.41A112 112 0 0 1 121.63 0.41L120.16 17.35A95.00 95.00 0 0 0 103.84 17.35ZM124.54 0.70A112 112 0 0 1 143.42 4.50L138.65 20.81A95.00 95.00 0 0 0 122.64 17.60ZM146.22 5.36A112 112 0 0 1 163.98 12.79L156.09 27.85A95.00 95.00 0 0 0 141.03 21.54ZM166.55 14.19A112 112 0 0 1 182.50 24.97L171.80 38.18A95.00 95.00 0 0 0 158.27 29.03ZM184.75 26.85A112 112 0 0 1 198.26 40.56L185.17 51.41A95.00 95.00 0 0 0 173.71 39.77ZM200.10 42.85A112 112 0 0 1 210.64 58.95L195.67 67.01A95.00 95.00 0 0 0 186.73 53.34ZM212.00 61.55A112 112 0 0 1 219.16 79.42L202.89 84.37A95.00 95.00 0 0 0 196.82 69.21ZM219.97 82.24A112 112 0 0 1 223.47 101.17L206.55 102.81A95.00 95.00 0 0 0 203.58 86.76ZM223.72 104.09A112 112 0 0 1 223.42 123.34L206.51 121.62A95.00 95.00 0 0 0 206.76 105.29ZM223.09 126.25A112 112 0 0 1 219.01 145.06L202.77 140.04A95.00 95.00 0 0 0 206.23 124.09ZM218.11 147.85A112 112 0 0 1 210.40 165.49L195.46 157.37A95.00 95.00 0 0 0 202.00 142.41ZM208.97 168.05A112 112 0 0 1 197.94 183.83L184.89 172.92A95.00 95.00 0 0 0 194.25 159.54ZM196.03 186.05A112 112 0 0 1 182.10 199.35L171.46 186.09A95.00 95.00 0 0 0 183.27 174.81Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-3.svg b/over9k/mods/over9k/card/ring-3.svg
+new file mode 100644
+index 0000000..bd791f4
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-3.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-4.svg b/over9k/mods/over9k/card/ring-4.svg
+new file mode 100644
+index 0000000..9e83e5e
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-4.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-5.svg b/over9k/mods/over9k/card/ring-5.svg
+new file mode 100644
+index 0000000..ac1a4e2
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-5.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-6.svg b/over9k/mods/over9k/card/ring-6.svg
+new file mode 100644
+index 0000000..59e7214
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-6.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-7.svg b/over9k/mods/over9k/card/ring-7.svg
+new file mode 100644
+index 0000000..a992816
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-7.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-8.svg b/over9k/mods/over9k/card/ring-8.svg
+new file mode 100644
+index 0000000..806f600
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-8.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01Z"/></svg>
+diff --git a/over9k/mods/over9k/card/ring-9.svg b/over9k/mods/over9k/card/ring-9.svg
+new file mode 100644
+index 0000000..986b3b8
+--- /dev/null
++++ b/over9k/mods/over9k/card/ring-9.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224" viewBox="0 0 224 224" fill="currentColor"><path d="M41.90 199.35A112 112 0 0 1 27.97 186.05L40.73 174.81A95.00 95.00 0 0 0 52.54 186.09ZM26.06 183.83A112 112 0 0 1 15.03 168.05L29.75 159.54A95.00 95.00 0 0 0 39.11 172.92ZM13.60 165.49A112 112 0 0 1 5.89 147.85L22.00 142.41A95.00 95.00 0 0 0 28.54 157.37ZM4.99 145.06A112 112 0 0 1 0.91 126.25L17.77 124.09A95.00 95.00 0 0 0 21.23 140.04ZM0.58 123.34A112 112 0 0 1 0.28 104.09L17.24 105.29A95.00 95.00 0 0 0 17.49 121.62ZM0.53 101.17A112 112 0 0 1 4.03 82.24L20.42 86.76A95.00 95.00 0 0 0 17.45 102.81ZM4.84 79.42A112 112 0 0 1 12.00 61.55L27.18 69.21A95.00 95.00 0 0 0 21.11 84.37ZM13.36 58.95A112 112 0 0 1 23.90 42.85L37.27 53.34A95.00 95.00 0 0 0 28.33 67.01ZM25.74 40.56A112 112 0 0 1 39.25 26.85L50.29 39.77A95.00 95.00 0 0 0 38.83 51.41Z"/></svg>
 diff --git a/over9k/mods/over9k/card/turn.svg b/over9k/mods/over9k/card/turn.svg
 new file mode 100644
 index 0000000..ba30b52
@@ -1227,10 +1421,10 @@ index 9abc840..e858d31 100644
 +exit 0
 diff --git a/over9k/mods/over9k/closed-agents.js b/over9k/mods/over9k/closed-agents.js
 new file mode 100644
-index 0000000..d0cb8bb
+index 0000000..7b62ca2
 --- /dev/null
 +++ b/over9k/mods/over9k/closed-agents.js
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,241 @@
 +// The Closed filter: agents that were open and are gone (pane or space closed, or a Claude session that ended
 +// in the last 2 days, found from its transcript). The sidebar shows the rows of those projects (closedRows).
 +// Opening one never starts the agent: the person does. A plain helper, fed by the sidebar every render.
@@ -1317,7 +1511,7 @@ index 0000000..d0cb8bb
 +    this.liveCwds = liveCwds; // folders with an agent running now
 +    // Back again (same address): no longer closed.
 +    const before = this.closed.length;
-+    this.closed = this.closed.filter((c) => !live.has(c.address));
++    if (this.closed.some((c) => live.has(c.address))) this.closed = this.closed.filter((c) => !live.has(c.address));
 +    if (this.closed.length !== before) changed = true;
 +    if (this.renders > 1) { // the first render is the baseline (a restart lists terminals late; one that was open then is "back again" below)
 +      for (const [address, info] of Object.entries(this.known)) {
@@ -1337,6 +1531,13 @@ index 0000000..d0cb8bb
 +  // Sessions found in the transcripts (ended in the last two days, not running now), as entries; plus what this
 +  // run saw close, unless a transcript already names that folder after it. Dismissed ones stay hidden.
 +  list() {
++    // Asked for in every render (its count is on the filter): kept until what it is made of changes.
++    const live = [...(this.liveCwds ?? [])].sort().join("\n"), had = this.kept;
++    if (had && had.found === this.found && had.closed === this.closed && had.n === this.closed.length && had.live === live) return had.list;
++    this.kept = { found: this.found, closed: this.closed, n: this.closed.length, live, list: this.makeList() };
++    return this.kept.list;
++  }
++  makeList() {
 +    const found = this.found;
 +    const seen = this.closed.filter((c) => !found.some((f) => slash(f.cwd) === slash(c.cwd) && f.closedAt >= c.closedAt - 600000));
 +    // A folder with an agent running now is not closed; one entry per folder (the newest).
@@ -12991,7 +13192,7 @@ index 0000000..bad4ce6
 +if (buffer.length > 0)
 +  await handle(buffer);
 diff --git a/over9k/mods/over9k/main.js b/over9k/mods/over9k/main.js
-index d367078..57c6e8a 100644
+index d367078..e7d6d14 100644
 --- a/over9k/mods/over9k/main.js
 +++ b/over9k/mods/over9k/main.js
 @@ -12,13 +12,19 @@
@@ -13030,7 +13231,7 @@ index d367078..57c6e8a 100644
 +let NEXT_OWNER = 0;
 +const OWNERS = new Map(); // id -> the Spaces view; the child views (Body, Parked, Card) draw through theirs
 +const DBG = { n: 0, ms: 0, max: 0, slow: 0, scrollN: 0, wheel: 0, ph: {} }; // DBG: temporary counters
-+const BAND = 900; // px of the list drawn above and below the visible part
++const BAND = 600; // px of the list drawn above and below the visible part
 +let RUNNING = null; // DBG: the render in progress
 +const CUT = []; // DBG: renders that never completed, waiting to be logged
 +const startRender = (name) => { RUNNING = name; };
@@ -13104,7 +13305,18 @@ index d367078..57c6e8a 100644
    find "$HOME" -maxdepth 3 \\( -path "$HOME/.*" -o -name node_modules \\) -prune -o \\
      \\( -name CLAUDE.md -o -name CLAUDE.local.md -o -name AGENTS.md -o \\( -name .claude -type d \\) \\) -print 2>/dev/null
  } | sed 's#/[^/]*$##' | sort -u`;
-@@ -198,8 +261,6 @@ function progIcon(prog, t, size) {
+@@ -168,10 +231,6 @@ function sshDestination(args) {
+   return null;
+ }
+ 
+-// 42000 tokens is "42k"; 1500000 is "1.5M".
+-function tokensK(n) {
+-  return n >= 1e6 ? `${(n / 1e6).toFixed(1).replace(/\.0$/, "")}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+-}
+ // A duration in seconds as "40s", "3m", "1h 5m".
+ function span(sec) {
+   sec = Math.max(0, Math.round(sec));
+@@ -198,8 +257,6 @@ function progIcon(prog, t, size) {
      : svg("icons/shell.svg").size(size).flex_none().text_color(t.foreground);
  }
  
@@ -13113,7 +13325,7 @@ index d367078..57c6e8a 100644
  // A Claude model id as people say it: "claude-haiku-5-5" is "Haiku 5.5".
  function modelName(id) {
    const m = /^claude-([a-z]+)-(\d+)-(\d+)/.exec(id ?? "");
-@@ -223,13 +284,18 @@ const CLOCK = "mods/over9k/clock.svg";
+@@ -223,13 +280,21 @@ const CLOCK = "mods/over9k/clock.svg";
  // (an arrow, then its icon). Hovering either row lights up the other
  // (view.hoverLink, set by the row: lit). `to` (an ssh's computer): the server
  // icon its heading has after the arrow; hovering lights its row under there.
@@ -13131,12 +13343,15 @@ index d367078..57c6e8a 100644
  }
 +// How far in what an agent started stands (design px): its card or box is that much narrower, and all in it as much smaller.
 +const RAIL = 40;
++// The end of a subagent's line from agents_scan.py: input, output, cache read and cache write tokens, turns, when its
++// prompt cache runs out. Not there from the scripts for other computers.
++const subTotals = (more) => (more.length >= 6 && more[0] !== "" ? { tot: more.slice(0, 4).map(Number), turns: +more[4], cacheUntil: +more[5] || null } : { tot: null, turns: null, cacheUntil: null });
 +// A chip on a card, at scale 1, against the same chip on a row.
 +const CHIP = 1.3;
  
  // A row lit up while its other end is hovered (a row with a link chip there).
  const lit = (el, link) => (link ? el.bg(link.color + "26") : el);
-@@ -252,9 +318,6 @@ const SECTIONS = [
+@@ -252,9 +317,6 @@ const SECTIONS = [
  // The panel stack's block for a sub-row clicked open (showInPanel).
  const PANEL_VIEW = "sub-view";
  
@@ -13146,7 +13361,7 @@ index d367078..57c6e8a 100644
  // Agent rows' layout and what they show, until over9k-options says otherwise
  // (shared "sidebar.options"; the same defaults as there).
  const OPTIONS = { keepUpToDate: false, layout: "expanded", model: true, effort: true, context: true, since: true, cache: true, github: true, dirty: true, sync: true, prs: true, stars: true, issues: true,
-@@ -262,11 +325,11 @@ const OPTIONS = { keepUpToDate: false, layout: "expanded", model: true, effort:
+@@ -262,11 +324,11 @@ const OPTIONS = { keepUpToDate: false, layout: "expanded", model: true, effort:
  
  // Model families with a logo of their own, a badge on the agent's icon.
  const FAMILY = [{ match: /qwen/i, icon: "mods/over9k/qwen.svg", color: "#6f69f7" }];
@@ -13161,7 +13376,7 @@ index d367078..57c6e8a 100644
  }
  // An agent's name: its tab's name when someone named it, else its session's
  // title (agent-name.js), else the program. Tab numbers and addresses aren't names.
-@@ -275,7 +338,7 @@ const APP_NAMES = { antigravity: "Antigravity" };
+@@ -275,7 +337,7 @@ const APP_NAMES = { antigravity: "Antigravity" };
  const appName = (a) => a?.program?.name || APP_NAMES[a?.app] || null;
  function agentName(a, tab, cwd) {
    if (tab && tab.name !== a.program?.name && !/^(\d+|t[0-9a-z]+)$/.test(tab.name)) return tab.name;
@@ -13170,7 +13385,7 @@ index d367078..57c6e8a 100644
  }
  
  // What a stored color name looks like on an avatar (the same in every mod
-@@ -301,10 +364,68 @@ export function tone(t, status) {
+@@ -301,10 +363,68 @@ export function tone(t, status) {
    return t[status] ?? t.unknown;
  }
  
@@ -13239,7 +13454,7 @@ index d367078..57c6e8a 100644
      this.unsure = new Set(); // where()s git couldn't answer for (a machine away)
      this.pending = new Set(); // where()s to look at next
      this.busy = {}; // pane -> an agent working or a program in front of its shell
-@@ -378,10 +499,11 @@ export default class Spaces extends View {
+@@ -378,10 +498,11 @@ export default class Spaces extends View {
      this.wasWorking = {};
      // Agents whose sub-agents are shown (folded by default).
      try { this.subsOpen = new Set(JSON.parse(localStorage.getItem("agents.subsOpen") ?? "[]")); } catch { this.subsOpen = new Set(); }
@@ -13252,7 +13467,7 @@ index d367078..57c6e8a 100644
      // Agents, by state (sections) or by space.
      try { this.agentsBy = localStorage.getItem("agents.by") === "space" ? "space" : "state"; } catch { this.agentsBy = "state"; }
      // A close of picked sub-rows already done before a reload isn't done again.
-@@ -401,6 +523,7 @@ export default class Spaces extends View {
+@@ -401,6 +522,7 @@ export default class Spaces extends View {
          if (c === "close-tab") { const f = focused(); if (f?.tab) closeAsk({ tabs: [f.tab] }); }
          // Cmd+Tab for agents (over9k-switcher), most recent first.
          if (c === "switcher") { this.trackRecent(); openOverlay({ mod: "over9k-switcher", kind: "dialog", width: 460, height: Math.min(520, 12 + 35 * Math.max(1, agents().length)) }); }
@@ -13260,7 +13475,7 @@ index d367078..57c6e8a 100644
          if (c === "close-pane") { const f = focused(); if (f?.pane) closeAsk({ panes: [f.pane] }); }
          // Chat mode (over9k-chat): the focused agent as a chat, or a chat back to its terminal.
          if (c === "chat") { const f = focused(); if (f?.pane) toggleChat(f.pane, agents().some((a) => a.address === f.terminal) ? f.terminal : null, cx); }
-@@ -409,7 +532,10 @@ export default class Spaces extends View {
+@@ -409,7 +531,10 @@ export default class Spaces extends View {
      });
      cx.timer.after(5000, (cx) => this.refreshRemote(cx));
      cx.timer.every(REMOTE, (cx) => this.refreshRemote(cx));
@@ -13272,7 +13487,7 @@ index d367078..57c6e8a 100644
      // Looked for at start and when the folders change (loadInfo); again every
      // RESCAN only with over9k-options' "Keep sidebar up to date" on.
      cx.timer.every(RESCAN, cx => { if (this.frame?.options.keepUpToDate) this.scanProjects(cx); });
-@@ -417,32 +543,68 @@ export default class Spaces extends View {
+@@ -417,32 +542,68 @@ export default class Spaces extends View {
      // `git status` walks the whole tree, on another machine a process there:
      // only when its answer could have changed (see `due`).
      cx.timer.every(250, (cx) => this.checkNew(cx));
@@ -13346,7 +13561,7 @@ index d367078..57c6e8a 100644
      const due = new Set([...keys].filter((k) => !(k in this.git)));
      for (const [id, k] of Object.entries(at)) if (this.at[id] && this.at[id] !== k && keys.has(k)) due.add(k);
      this.at = at;
-@@ -457,13 +619,14 @@ export default class Spaces extends View {
+@@ -457,13 +618,14 @@ export default class Spaces extends View {
      this.busy = busy;
      for (const m of machines()) {
        const ready = m.layout === "ready";
@@ -13364,7 +13579,7 @@ index d367078..57c6e8a 100644
        }
      }
      return due;
-@@ -482,6 +645,8 @@ export default class Spaces extends View {
+@@ -482,6 +644,8 @@ export default class Spaces extends View {
    // else the host as typed. Kept a minute after it ends, so a command at a time
    // doesn't flicker.
    async findSsh() {
@@ -13373,7 +13588,7 @@ index d367078..57c6e8a 100644
      const r = await exec("sh", ["-c", SSH_PROCS]).catch(() => null);
      const now = Date.now(), seen = {};
      // Addresses, looked up at most every 5 minutes: each computer's, and each
-@@ -624,7 +789,7 @@ export default class Spaces extends View {
+@@ -624,7 +788,7 @@ export default class Spaces extends View {
        const on = this.hoverLink?.visitor === address || this.hoverLink?.parent === address.split("|")[0];
        return lit(h_flex().id(`via-${address}`), on && { color: c })
          .h(26).flex_none().pl(4).pr(8).gap(8).items_center().rounded(8).hover((s) => s.bg(t.hover))
@@ -13382,7 +13597,7 @@ index d367078..57c6e8a 100644
          .when(Boolean(click), (el) => el.on_click(click))
          .child(h_flex().flex_none().gap(4).items_center().child(div().w(16).flex_none()).child(icon))
          .child(h_flex().flex_1().min_w(0).gap(6).items_center()
-@@ -663,21 +828,148 @@ export default class Spaces extends View {
+@@ -663,21 +827,148 @@ export default class Spaces extends View {
    // over9k-options) has its projects looked for again (scanRemote).
    refreshMachines(cx) {
      cx.spawn(async cx => {
@@ -13434,9 +13649,9 @@ index d367078..57c6e8a 100644
 +      } catch {}
 +    });
 +  }
-+  // The pictures of the kinds of subagents that run (agent-pictures.py): beside the agent's .md file, with its name. Kept as
-+  // "type|project folder" -> loader path, "" for none, and looked for again after AVATAR_AGAIN.
-+  subPicture(type, dir) { return this.subPics?.[`${type}|${dir ?? ""}`] || null; }
++  // The kinds of subagents that run (agent-pictures.py): the picture beside the agent's .md file, with its name, and the
++  // permission mode in it. Kept as "type|project folder" -> { picture (loader path, "" for none), mode }, and looked for again after AVATAR_AGAIN.
++  subKind(type, dir) { return this.subPics?.[`${type}|${dir ?? ""}`] ?? null; }
 +  loadSubPictures(cx) {
 +    cx.spawn(async (cx) => {
 +      const now = Date.now(), want = new Set();
@@ -13534,7 +13749,7 @@ index d367078..57c6e8a 100644
      cx.spawn(async (cx) => {
        try {
          const info = {};
-@@ -722,15 +1014,15 @@ export default class Spaces extends View {
+@@ -722,15 +1013,15 @@ export default class Spaces extends View {
          }
          await this.syncHelpers();
          const ssh = await this.findSsh();
@@ -13549,11 +13764,11 @@ index d367078..57c6e8a 100644
            if (!this.subScript) break;
 -          const r = await exec("sh", ["-c", this.subScript, "sh", i.transcript], m ? { on: m } : {}).catch(() => null);
 -          const list = (r?.stdout ?? "").split("\n").filter(Boolean).map((l) => { const [id, at, desc, type, model, start, tokens, effort, window, done] = l.split("\t"); return { id, at: +at, desc, type, model, start: +start || null, tokens: +tokens || 0, effort: effort || null, window: +window || 200000, done: done === "1" }; });
-+          const list = (await this.scan("subs", this.subScript, i.transcript, m)).split("\n").filter(Boolean).map((l) => { const [id, at, desc, type, model, start, tokens, effort, window, done] = l.split("\t"); return { id, at: +at, desc, type, model, start: +start || null, tokens: +tokens || 0, effort: effort || null, window: +window || 200000, done: done === "1" }; });
++          const list = (await this.scan("subs", this.subScript, i.transcript, m)).split("\n").filter(Boolean).map((l) => { const [id, at, desc, type, model, start, tokens, effort, window, done, ...more] = l.split("\t"); return { ...subTotals(more), id, at: +at, desc, type, model, start: +start || null, tokens: +tokens || 0, effort: effort || null, window: +window || 200000, done: done === "1" }; });
            if (list.length) subs[addr] = list.sort((x, y) => y.at - x.at);
          }
          // Antigravity's (agy-subagents.py, same lines): the conversations under its own,
-@@ -773,8 +1065,7 @@ export default class Spaces extends View {
+@@ -773,8 +1064,7 @@ export default class Spaces extends View {
          for (const [addr, i] of Object.entries(info)) {
            if (!i.transcript || !this.taskScript) continue;
            const [m] = addr.includes("/") ? addr.split("/") : [null];
@@ -13563,7 +13778,7 @@ index d367078..57c6e8a 100644
            if (list.length) tasks[addr] = list;
          }
          // A Codex agent's own subagents and running commands (codex.sh), here or on
-@@ -862,7 +1153,7 @@ export default class Spaces extends View {
+@@ -862,7 +1152,7 @@ export default class Spaces extends View {
        return h_flex().id(`server-${port}`).h(18).px(5).gap(4).flex_none().rounded(5).items_center().cursor_pointer()
          .border(1).border_color(armed ? t.ansi1 : t.border).text_size(10.5).text_color(armed ? t.ansi1 : t.dim)
          .hover((s) => s.bg(t.hover))
@@ -13572,7 +13787,7 @@ index d367078..57c6e8a 100644
          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
          .on_click((_e, cx) => { cx.stop_propagation(); this.hoverServer = null; this.askStop(port, pid, m?.name ?? `port ${port}`, cx); })
          .when(Boolean(fam), (el) => el.child(svg(fam?.icon ?? "").size(10).text_color(fam?.color)))
-@@ -903,21 +1194,16 @@ export default class Spaces extends View {
+@@ -903,21 +1193,16 @@ export default class Spaces extends View {
      return { ...i, model: m.name, family: fam ?? null, effort: (isClaude(a) && m.port && this.serverEffort[m.port]) || i.effort };
    }
  
@@ -13599,7 +13814,7 @@ index d367078..57c6e8a 100644
      const n = this.subCounts(a);
      // An icon and count for each kind it has (compact: just how many in all); a
      // click shows or hides them (subRows).
-@@ -929,64 +1215,66 @@ export default class Spaces extends View {
+@@ -929,64 +1214,83 @@ export default class Spaces extends View {
        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
        .on_click((_e, cx) => {
          cx.stop_propagation();
@@ -13680,12 +13895,29 @@ index d367078..57c6e8a 100644
 +    const tok = (n) => pre + (n >= 1e6 ? `${(n / 1e6).toFixed(1).replace(/\.0$/, "")}m` : n >= 1000 ? `${Math.round(n / 1000)}k` : `${n ?? 0}`);
 +    const mode = { auto: "Auto mode", acceptEdits: "Accept edits", plan: "Plan mode", default: "Asks first", bypassPermissions: "Bypass", dontAsk: "Don't ask" }[info?.mode]
 +      ?? (info?.mode ? String(info.mode).replace(/([A-Z])/g, " $1").toLowerCase().replace(/^./, (c) => c.toUpperCase()) : null);
-+    const tokens = known ? [info.tokIn, info.tokOut, info.tokCr, info.tokCw].map(tok) : [];
++    const tokens = known ? [info.tokIn, info.tokOut, info.tokCr, info.tokCw].map(tok) : [null, null, null, null];
 +    return {
 +      pct: info?.context == null ? null : Math.round(info.context), model: info?.model ?? null, effort: info?.effort ? info.effort + (info.ultracode ? " *" : "") : null,
-+      left: [["turn", "Turn", info?.turns ? `${pre}${info.turns}` : null], ["clock", "Running", info?.startAt ? span(Date.now() / 1000 - info.startAt) : ran], ["mode", "Mode", mode]],
-+      right: [["down", "Input", tokens[0]], ["up", "Output", tokens[1]], ["layers", "Cache read", tokens[2]], ["cube", "Cache build", tokens[3]]],
++      left: [info?.turns ? `${pre}${info.turns}` : null, info?.startAt ? span(Date.now() / 1000 - info.startAt) : ran, mode], right: tokens,
 +    };
++  }
++  // What a card shows of these, as text: it is drawn again only when that changes, not at every token (and once a minute, as
++  // the times are in it).
++  infoSig(k) {
++    const i = this.info[k], now = Date.now() / 1000;
++    return i ? JSON.stringify([this.usageOf(i), i.id, i.cold, i.cacheUntil && Math.ceil((i.cacheUntil - now) / 60), i.lastAt && Math.floor((now - i.lastAt) / 60)]) : "";
++  }
++  subsSig(a) {
++    const now = Date.now() / 1000;
++    return JSON.stringify(this.liveSubs({ address: a }).map((x) => [x.id, x.desc, x.type, x.at < now - 60, this.usageOf(this.subInfo(x, null)), Math.ceil((x.cacheUntil - now) / 60)]));
++  }
++  // A subagent's info in the form its parent's has (claude-info.py), from agents_scan.py's line and, for its permission
++  // mode, its definition: the parent's holds, but a parent that asks (default) or never asks lets the definition choose.
++  subInfo(x, dir, parentMode = null) {
++    const own = dir == null ? "" : this.subKind(x.type, dir)?.mode;
++    return { id: x.model, model: x.model ? modelName(x.model) : null, effort: x.effort, context: x.tokens > 0 ? Math.min(100, (x.tokens / x.window) * 100) : null, startAt: x.start, transcript: null,
++      mode: own && own !== "bypassPermissions" && ["default", "dontAsk"].includes(parentMode) ? own : parentMode, turns: x.turns, cacheUntil: x.cacheUntil,
++      ...(x.tot ? { tokIn: x.tot[0], tokOut: x.tot[1], tokCr: x.tot[2], tokCw: x.tot[3] } : {}) };
 +  }
 +  // At the right end of a card's heading: the computer it's on (listed by state: tagWhere), its state while it isn't
 +  // working, and how long since it last worked.
@@ -13709,7 +13941,7 @@ index d367078..57c6e8a 100644
          // A second click clears it (#36): the first only arms it for 4 s, as a
          // stray click on the small label would otherwise end the conversation.
          .on_click((_e, cx) => {
-@@ -997,10 +1285,8 @@ export default class Spaces extends View {
+@@ -997,10 +1301,8 @@ export default class Spaces extends View {
              return cx.notify();
            }
            this.expArmed = null;
@@ -13722,7 +13954,7 @@ index d367078..57c6e8a 100644
    }
  
    // With the cache gone the next message pays for the whole conversation again,
-@@ -1054,13 +1340,23 @@ export default class Spaces extends View {
+@@ -1054,13 +1356,23 @@ export default class Spaces extends View {
      for (const s of sp) for (const tab of s.tabs ?? []) spaceOfTab.set(tab.id, s);
      const local = sp.filter((s) => !s.machine);
      const trim = (d) => d.replace(/\/+$/, "");
@@ -13750,7 +13982,7 @@ index d367078..57c6e8a 100644
      const groups = new Map();
      this.wantTops = new Set();
      for (const p of ps) {
-@@ -1068,8 +1364,10 @@ export default class Spaces extends View {
+@@ -1068,8 +1380,10 @@ export default class Spaces extends View {
        if (!mine) continue;
        let key = mine.id;
        if (!mine.machine && p.cwd) {
@@ -13763,7 +13995,7 @@ index d367078..57c6e8a 100644
          // Further in than its place: maybe in a worktree there (<repo>/.claude/worktrees/<name>).
          if (best && cwd !== best.dir && !this.tops.has(cwd)) this.wantTops.add(cwd);
          const top = this.tops.get(cwd);
-@@ -1129,82 +1427,82 @@ export default class Spaces extends View {
+@@ -1129,82 +1443,82 @@ export default class Spaces extends View {
      return (this.frame.groups.get(key) ?? []).filter(({ p }) => this.passes(byPane.get(p.pane)) && !child(p.terminal) && (!this.onlyPane || p.pane === this.onlyPane)).flatMap(({ p, space, tab }) => {
        this.vis.push(`p:${p.pane}`);
        const a = byPane.get(p.pane);
@@ -13896,7 +14128,7 @@ index d367078..57c6e8a 100644
 +      ...this.usageOf(info),
 +      // Its status; hovered, an x there closes the terminal.
 +      mark: hovered ? this.closeButton(`close-${p.terminal}`, t, () => closeAsk({ panes: [p.pane] }), z(20)) : this.mark(a, t, z(17), z(10)),
-+      icon: logo(19), name: base(dir) || name, note: this.noteOf(a, info), picture: image(this.picture(a, dir)).size(z(PICTURE)).flex_none(), agent: name, agentIcon: logo(15),
++      icon: logo(19), name: base(dir) || name, note: this.noteOf(a, info), picture: image(this.picture(a, dir)).size(z(PICTURE)), agent: name, agentIcon: logo(15),
 +      mission: missionLines(agentTask(a, p.cwd), wrapAt), cache: this.cacheState(info, a.address, agentTask(a, p.cwd), t), chips: this.endChips(a, p, t, CHIP * k),
 +    }, { shown: this.isShown(p, space), picked, hovered, link }, t);
 +    return this.onTerminal(div().w_full().pl(indent + z(GLOW)).pt(z(GLOW + 4)).pb(z(GLOW)).child(card), a, p, space, tab);
@@ -13909,7 +14141,7 @@ index d367078..57c6e8a 100644
    // Double-click: rename it, as the pane menu's Rename does (over9k-rename: an
    // agent's session by its own command, a plain terminal's tab).
    renamePane(p, a, tab) {
-@@ -1361,26 +1659,98 @@ export default class Spaces extends View {
+@@ -1361,26 +1675,98 @@ export default class Spaces extends View {
      const m = w.machine ?? null, folder = (w.folder ?? "").replace(/\/+$/, "");
      if (!folder) return [];
      const at = (addr) => (addr.includes("/") ? addr.split("/")[0] : null);
@@ -13974,7 +14206,7 @@ index d367078..57c6e8a 100644
 +    const raw = codex ? (codex.model ? codex : null) : isPi(ka) ? this.piInfo[ka.address] : this.info[ka.address];
 +    const logo = (size) => progIcon(ka.program, t, z(size)), cache = this.cacheState(raw, ka.address, "", t);
 +    return { ...this.usageOf(raw && this.withModel(raw, ka), ran), mark, icon: logo(19), agentIcon: logo(15), name: base(dir) || title, note: this.noteOf(ka, null), agent: appName(ka) || ka.address,
-+      picture: image(this.defaultPicture(ka, true)).size(z(PICTURE)).flex_none(), mission: missionLines(title, wrapAt), chips: chip,
++      picture: image(this.defaultPicture(ka, true)).size(z(PICTURE)), mission: missionLines(title, wrapAt), chips: chip,
 +      cache: cache && { ...cache, click: null } }; // only shown: starting over is for an agent of your own
 +  }
 +  // A box around a shell's, a process's or a scheduled prompt's text, broken into lines (never cut) of the width left
@@ -14025,7 +14257,7 @@ index d367078..57c6e8a 100644
      });
    }
  
-@@ -1440,7 +1810,15 @@ export default class Spaces extends View {
+@@ -1440,7 +1826,15 @@ export default class Spaces extends View {
    // an agent started) the most specific folder on its computer holding its own:
    // an open space's, or a pinned project's that has none (Not open: { id, folder,
    // machine, project }, its row then lifted into the list, lifted()).
@@ -14041,7 +14273,7 @@ index d367078..57c6e8a 100644
      const p = this.frame.ps.find((x) => x.terminal === address);
      if (p) {
        // One listed under a worktree's row (assign) counts as there.
-@@ -1452,14 +1830,16 @@ export default class Spaces extends View {
+@@ -1452,14 +1846,16 @@ export default class Spaces extends View {
      const m = address.includes("/") ? address.split("/")[0] : null, at = (k?.cwd ?? "").replace(/\/+$/, "");
      if (!at) return null;
      const cwd = m ? at : this.worksIn(address, at);
@@ -14061,7 +14293,7 @@ index d367078..57c6e8a 100644
    }
  
    // Pinned projects with no open space, here (closedProjects) or on computer `m`
-@@ -1529,6 +1909,7 @@ export default class Spaces extends View {
+@@ -1529,6 +1925,7 @@ export default class Spaces extends View {
    // is the space's (a worktree's rows go in further). `rails`: where lines of
    // the agents above go on down past these rows (to their next item).
    subRows(a, p, t, indent, nest = 0, rails = []) {
@@ -14069,7 +14301,7 @@ index d367078..57c6e8a 100644
      const kids = (this.frame.terms ?? []).filter((k) => k.parent === a.address && k.state === "live");
      const inner = this.liveSubs(a);
      const bg = this.bgTasks(a);
-@@ -1543,62 +1924,53 @@ export default class Spaces extends View {
+@@ -1543,62 +1940,56 @@ export default class Spaces extends View {
        ...[...bg.procs, ...bg.crons].map((x) => ({ type: "task", x })),
      ];
      if (!items.length) return [];
@@ -14161,13 +14393,16 @@ index d367078..57c6e8a 100644
 -    // Beside the name, which agent it is (Claude, Codex, Pi: an agent can run
 -    // another kind); a process has only its icon on the line.
 -    const agentIcon = (prog) => progIcon(prog, t, 13);
-+    // A subagent's card: its parent's folder and program, its own name, picture (subPicture) and task.
-+    const subCard = (type, desc, d) => ({ icon: progIcon(a.program, t, z(19)), agentIcon: progIcon(a.program, t, z(15)), name: base(p.cwd || "") || "Subagent", agent: type || "Subagent",
-+      picture: image(this.subPicture(type, p.cwd) || this.defaultPicture(a, true)).size(z(PICTURE)).flex_none(), mission: missionLines(desc || "Subagent", wrapAt), ...d });
++    // A subagent's card: its parent's, with its own numbers, name, picture (or the mirrored default) and task.
++    const subCard = (x, type, mark) => {
++      const i = this.subInfo(x, p.cwd ?? "", this.info[a.address]?.mode), logo = (size) => progIcon(a.program, t, z(size)), cache = this.cacheState(i, `${a.address}-${x.id}`, "", t);
++      return { ...this.usageOf(i), mark, icon: logo(19), agentIcon: logo(15), name: base(p.cwd || "") || "Subagent", agent: type || "Subagent", note: x.at && now - x.at > 60 ? "waiting" : "",
++        picture: image(this.subKind(type, p.cwd)?.picture || this.defaultPicture(a, true)).size(z(PICTURE)), mission: missionLines(x.desc || "Subagent", wrapAt), cache: cache && { ...cache, click: null } };
++    };
      // Its agent, for what has no view of its own (a scheduled prompt, a Codex
      // subagent or command): its pane, or, with none (an agent's agent), shown in place.
      const toAgent = (e) => this.frame.ps.some((x) => x.terminal === a.address) ? this.goTo(p.pane) : this.showSub(a.address, false, pname, e);
-@@ -1608,7 +1980,6 @@ export default class Spaces extends View {
+@@ -1608,7 +1999,6 @@ export default class Spaces extends View {
      const kidRow = (k, last) => {
        // An agent in it: Herdr's agents list has it when it has a pane; else its terminal says.
        const ka = this.frame.ag.find((x) => x.address === k.address) ?? (isAgent(k) ? k : null);
@@ -14175,7 +14410,7 @@ index d367078..57c6e8a 100644
        const name = this.helperTitle(k.address) || k.name || (ka && agentTask(ka, k.cwd)) || appName(ka) || k.program?.name || k.address;
        // The space it works in, only when that isn't where the agent that started it
        // is (workSpace): then a chip goes there.
-@@ -1617,29 +1988,22 @@ export default class Spaces extends View {
+@@ -1617,57 +2007,42 @@ export default class Spaces extends View {
        // Or on another computer (over ssh): the same link, to there (sshRows).
        const sshed = this.sshedTo(k.address);
        const c = (where || sshed) && this.linkColor(k.address);
@@ -14215,9 +14450,10 @@ index d367078..57c6e8a 100644
      // A click: its live transcript (viewSubagent).
      const subRow = (x, last) => {
        const id = `sub-${a.address}-${x.id}`, key = `x:${a.address}|sub|${x.id}`;
-@@ -1647,27 +2011,23 @@ export default class Spaces extends View {
+       const stop = `Stop your subagent "${x.desc}" (agent id ${x.id.replace(/^agent-/, "")}) with TaskStop, then tell me in one line.`;
        // SSH'd to another computer (findSsh): a chip saying where, linked like the agent's.
-       const link = `${a.address}|${x.id}`, sshed = this.sshedTo(a.address, x.id), c = sshed && this.linkColor(link), o = this.frame.options;
+-      const link = `${a.address}|${x.id}`, sshed = this.sshedTo(a.address, x.id), c = sshed && this.linkColor(link), o = this.frame.options;
++      const link = `${a.address}|${x.id}`, sshed = this.sshedTo(a.address, x.id), c = sshed && this.linkColor(link);
        const hover = sshed ? (h) => { if (h) this.hoverLink = { color: c, visitor: link }; else if (this.hoverLink?.visitor === link) this.hoverLink = null; } : null;
 -      return lit(row(id, key, { kind: "ask", agent: a.address, text: `subagent "${x.desc}" (agent id ${x.id.replace(/^agent-/, "")}): TaskStop` }, hover), (this.hoverLink?.source === link || (sshed && this.hoverLink?.parent === a.address)) && { color: c })
 -        .on_mouse_down("left", (e, cx) => this.subClick(e, cx, key, () => this.viewSubagent(a.address, x.id, cx, x.desc || "Subagent", e)))
@@ -14228,11 +14464,8 @@ index d367078..57c6e8a 100644
 -          [facts(now - x.at > 60 && "waiting", o.subModel && x.model && modelName(x.model), o.subEffort && effortName(x.effort),
 -            x.type && x.type.toLowerCase() !== "general-purpose" && x.type.toLowerCase(), o.subContext && x.tokens > 0 && tokensK(x.tokens), o.subTime && x.start && ranFor(now - x.start)),
 -            sshed && linkChip(t, `sub-chip-${a.address}-${x.id}`, { dir: "out", icon: SUB, color: c, to: sshed })].filter(Boolean)));
-+      return child(id, key, { kind: "ask", agent: a.address, text: `subagent "${x.desc}" (agent id ${x.id.replace(/^agent-/, "")}): TaskStop` }, last, () => subCard(x.type, x.desc, {
-+        mark: status(id, () => ask(stop), spinner()), note: now - x.at > 60 ? "waiting" : "",
-+        pct: o.subContext && x.tokens > 0 ? Math.min(100, Math.round((x.tokens / x.window) * 100)) : null, model: x.model ? modelName(x.model) : null, effort: o.subEffort ? x.effort : null,
++      return child(id, key, { kind: "ask", agent: a.address, text: `subagent "${x.desc}" (agent id ${x.id.replace(/^agent-/, "")}): TaskStop` }, last, () => ({ ...subCard(x, x.type, status(id, () => ask(stop), spinner())),
 +        chips: sshed ? linkChip(t, `sub-chip-${a.address}-${x.id}`, { dir: "out", icon: SUB, color: c, to: sshed }, CHIP * z(1)) : null,
-+        left: [["clock", "Running", o.subTime && x.start ? span(now - x.start) : null]], right: [["layers", "Tokens", o.subContext && x.tokens > 0 ? tokensK(x.tokens) : null]],
 +      }), { hover, link: this.hoverLink?.source === link || (sshed && this.hoverLink?.parent === a.address) ? c : null })
 +        .on_mouse_down("left", (e, cx) => this.subClick(e, cx, key, () => this.viewSubagent(a.address, x.id, cx, x.desc || "Subagent", e)));
      };
@@ -14247,14 +14480,13 @@ index d367078..57c6e8a 100644
 -        .child(lead(SUB, last))
 -        .child(agentIcon(a.program))
 -        .child(body(div().text_color(t.muted).child(x.desc || "Subagent"), [facts(x.schedule !== "subagent" && x.schedule, x.start && ranFor(now - x.start))]));
-+      return child(id, key, { kind: "ask", agent: a.address, text: `subagent "${x.desc}": close it` }, last, () => subCard(x.schedule !== "subagent" ? x.schedule : null, x.desc, {
-+        mark: status(id, () => ask(`Close your subagent "${x.desc}", then tell me in one line.`), spinner()),
-+        pct: null, model: null, effort: null, left: [["clock", "Running", x.start ? span(now - x.start) : null]], right: [],
-+      })).on_mouse_down("left", (e, cx) => this.subClick(e, cx, key, () => toAgent(e)));
++      return child(id, key, { kind: "ask", agent: a.address, text: `subagent "${x.desc}": close it` }, last,
++        () => subCard({ desc: x.desc, start: x.start }, x.schedule !== "subagent" ? x.schedule : null, status(id, () => ask(`Close your subagent "${x.desc}", then tell me in one line.`), spinner())))
++        .on_mouse_down("left", (e, cx) => this.subClick(e, cx, key, () => toAgent(e)));
      };
  
      // A Claude Code session's background shell, monitor, scheduled prompt or
-@@ -1684,22 +2044,61 @@ export default class Spaces extends View {
+@@ -1684,22 +2059,61 @@ export default class Spaces extends View {
        const stop = x.kind === "cshell" ? () => exec("kill", [x.id]).catch(() => null) : () => ask(`Stop your ${order}, then tell me in one line.`);
        // Beside its name: a scheduled prompt's schedule, a wakeup's time to go, a
        // command's kind and how long it has run.
@@ -14324,7 +14556,7 @@ index d367078..57c6e8a 100644
      return items.flatMap((it, i) => {
        const last = i === items.length - 1;
        if (it.type === "sub") return [subRow(it.x, last)];
-@@ -1711,7 +2110,7 @@ export default class Spaces extends View {
+@@ -1711,7 +2125,7 @@ export default class Spaces extends View {
        const kidEls = [kidRow(it.k, last)];
        if (!isAgent(it.k)) return kidEls;
        const ka = this.frame.ag.find((x) => x.address === it.k.address) ?? it.k;
@@ -14333,7 +14565,7 @@ index d367078..57c6e8a 100644
      });
    }
  
-@@ -1731,10 +2130,18 @@ export default class Spaces extends View {
+@@ -1731,10 +2145,18 @@ export default class Spaces extends View {
    // Each shell's screen (here or on a connected computer), for its last prompt line. Only what changed is shared.
    readCommands(cx) {
      if (this.reading || !this.frame) return;
@@ -14353,7 +14585,7 @@ index d367078..57c6e8a 100644
      if (!shells.length) return;
      this.reading = true;
      cx.spawn(async (cx) => {
-@@ -1743,13 +2150,16 @@ export default class Spaces extends View {
+@@ -1743,13 +2165,16 @@ export default class Spaces extends View {
          // The screen only: reading history makes herdr-core scroll a full-screen app
          // that takes the mouse (wheel events, ~2 s a read), and typing in it lags (#14).
          // A command whose prompt has scrolled off keeps the name found before.
@@ -14370,7 +14602,7 @@ index d367078..57c6e8a 100644
        if (changed) setShared("terminals.last", { ...this.lastCmd });
        this.reading = false;
        if (changed) cx.notify();
-@@ -1839,12 +2249,13 @@ export default class Spaces extends View {
+@@ -1839,12 +2264,13 @@ export default class Spaces extends View {
      openOverlay({ mod: "over9k-menu", kind: "popup", width: 240, height: 120, props: { tab: "selection", target: picked } });
    }
  
@@ -14389,11 +14621,15 @@ index d367078..57c6e8a 100644
      return div();
    }
  
-@@ -1934,24 +2345,24 @@ export default class Spaces extends View {
+@@ -1933,25 +2359,30 @@ export default class Spaces extends View {
+   // whatever pinned it. Nothing that pins has to test for home (the menus only
    // leave out a Pin that would do nothing).
    dropHome() {
-     const pinned = shared("projects.pinned") ?? [];
+-    const pinned = shared("projects.pinned") ?? [];
 -    if (pinned.some((d) => this.isHome(d))) setShared("projects.pinned", pinned.filter((d) => !this.isHome(d)));
++    const pinned = shared("projects.pinned") ?? [], sig = `${pinned.join("\n")}|${JSON.stringify(shared("projects.on") ?? {})}`;
++    if (sig === this.homeSig) return; // looked at once per list, not in every render
++    this.homeSig = sig;
 +    if (pinned.some((d) => this.isHome(d))) this.later(() => setShared("projects.pinned", pinned.filter((d) => !this.isHome(d))));
      const on = shared("projects.on") ?? {};
      const at = Object.keys(on).filter((m) => (on[m]?.pinned ?? []).some((d) => this.isHome(d, m)));
@@ -14414,11 +14650,14 @@ index d367078..57c6e8a 100644
    // up to date" (autoPin). Open spaces show whatever they are.
    listed() {
 -    return [...new Set(shared("projects.pinned") ?? [])].sort((a, b) => base(a).localeCompare(base(b), undefined, { sensitivity: "base" }));
-+    return [...new Set(shared("projects.pinned") ?? [])].sort((a, b) => BYNAME.compare(base(a), base(b)));
++    // Sorted once per list: sorting a hundred projects took a third of a render.
++    const pinned = shared("projects.pinned") ?? [], sig = pinned.join("\n");
++    if (this.listedKept?.sig !== sig) this.listedKept = { sig, list: [...new Set(pinned)].map((d) => [base(d).toLowerCase(), d]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, d]) => d) };
++    return this.listedKept.list;
    }
  
    // "Keep sidebar up to date" (over9k-options): what a scan found that's new
-@@ -2036,23 +2447,23 @@ export default class Spaces extends View {
+@@ -2036,23 +2467,23 @@ export default class Spaces extends View {
        // On the rail: its avatar (a project's in its colour), then its agents.
        if (collapsed) return [this.avatar(`loose-${name}`, name, t, { color: projects ? MARK[hue(name)] : null, tip: tilde(dir) })
          .on_mouse_down("right", () => this.folderMenu(dir)), ...this.railAgents(key, t)];
@@ -14447,7 +14686,7 @@ index d367078..57c6e8a 100644
            .when(Boolean(g?.web) && this.frame.options.github, (el) => el.child(this.ghLink(g, t)))
            .when(Boolean(g), (el) => el.children(this.counts(g, t, (cx) => this.showChanges({ name, folder: dir }, cx))))
            .child(h_flex().w(FOLD).flex_none().items_center().justify_center()
-@@ -2087,25 +2498,24 @@ export default class Spaces extends View {
+@@ -2087,25 +2518,24 @@ export default class Spaces extends View {
      if (r.w.machine || !r.g || r.g.linked) return [];
      const on = Boolean(this.filter);
      return [...this.busyWorktrees()].filter(([d, main]) => main === r.w.id && (!on || this.spaceMatches(`d:${d}`))).map(([d]) => d)
@@ -14479,7 +14718,7 @@ index d367078..57c6e8a 100644
            // Its own files and commits; the repo's pull requests, issues and stars are on the space's row.
            .when(Boolean(g), (el) => el.children(this.counts({ ...g, slug: null }, t, (cx) => this.showChanges({ name, folder: dir }, cx))))
            .child(h_flex().w(FOLD).flex_none().items_center().justify_center()
-@@ -2153,12 +2563,12 @@ export default class Spaces extends View {
+@@ -2153,12 +2583,12 @@ export default class Spaces extends View {
    }
  
    // The x on a hovered terminal row, in its status slot.
@@ -14495,7 +14734,7 @@ index d367078..57c6e8a 100644
    }
  
    // The + menu for a space not open yet: what's picked there opens it.
-@@ -2171,10 +2581,10 @@ export default class Spaces extends View {
+@@ -2171,10 +2601,10 @@ export default class Spaces extends View {
    // (on hover) opens the + menu, where what's picked opens it.
    // On another computer (m): no git counts or menu (both are this computer's);
    // opening makes its space there.
@@ -14508,7 +14747,7 @@ index d367078..57c6e8a 100644
      // On the rail: an outlined avatar; a click opens it, with a terminal.
      if (collapsed) return this.avatar(`project-${m ?? ""}-${name}`, name, t, { parked: true, tip: m ? `${name} \u00b7 ${m} \u00b7 parked` : `${name} \u00b7 parked` })
        .on_click(() => {
-@@ -2182,11 +2592,11 @@ export default class Spaces extends View {
+@@ -2182,11 +2612,11 @@ export default class Spaces extends View {
          return there ? run("space.select", { id: there.id }) : run("space.new", { name, folder: dir, machine: m ?? "" });
        })
        .on_mouse_down("right", () => (m ? this.folderMenu(dir, m) : this.folderMenu(dir)));
@@ -14522,7 +14761,7 @@ index d367078..57c6e8a 100644
        .on_click((e, cx) => {
          if (multi(e) && !m) return this.pick(key, cx, e);
          // Twice: open it, with a terminal, as the + menu's Terminal does.
-@@ -2198,18 +2608,20 @@ export default class Spaces extends View {
+@@ -2198,18 +2628,20 @@ export default class Spaces extends View {
          }
          this.sel = new Set([key]);
          this.anchor = key;
@@ -14544,7 +14783,7 @@ index d367078..57c6e8a 100644
    }
  
    // One look at a time, each place once however often it was asked for meanwhile.
-@@ -2234,23 +2646,34 @@ export default class Spaces extends View {
+@@ -2234,23 +2666,34 @@ export default class Spaces extends View {
    async check(key, cx) {
      const [on, cwd] = JSON.parse(key);
      this.checked[key] = Date.now();
@@ -14585,7 +14824,7 @@ index d367078..57c6e8a 100644
        for (const line of r.stdout.split("\n")) {
          if (line && !line.startsWith("#")) info.dirty++;
          else if (line.startsWith("# branch.head ")) info.branch = line.slice(14);
-@@ -2261,9 +2684,7 @@ export default class Spaces extends View {
+@@ -2261,9 +2704,7 @@ export default class Spaces extends View {
          }
        }
        // A GitHub or GitLab remote (origin first) becomes a link to the repo's page.
@@ -14596,7 +14835,7 @@ index d367078..57c6e8a 100644
          const m = /github\.com[:/]+([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(url ?? "");
          if (m) { info.web = `https://github.com/${m[1]}`; info.slug = m[1]; info.host = "github"; break; }
          const l = /gitlab\.com[:/]+([^/]+(?:\/[^/]+?)+?)(?:\.git)?\/?$/.exec(url ?? "");
-@@ -2275,9 +2696,34 @@ export default class Spaces extends View {
+@@ -2275,9 +2716,34 @@ export default class Spaces extends View {
        // Couldn't ask (the machine is away): keep what it showed, look again later.
        this.git[key] ??= null;
        this.unsure.add(key);
@@ -14631,7 +14870,7 @@ index d367078..57c6e8a 100644
    watch(repo, cx) {
      if (this.watching.has(repo)) return;
      this.watching.add(repo);
-@@ -2286,7 +2732,7 @@ export default class Spaces extends View {
+@@ -2286,7 +2752,7 @@ export default class Spaces extends View {
          while (this.watching.has(repo)) {
            await watchFolder(repo);
            const mine = JSON.stringify([null, repo]);
@@ -14640,7 +14879,7 @@ index d367078..57c6e8a 100644
          }
        } catch { this.watching.delete(repo); }
      });
-@@ -2334,6 +2780,31 @@ export default class Spaces extends View {
+@@ -2334,6 +2800,31 @@ export default class Spaces extends View {
      return (this.frame.groups.get(id) ?? []).some(({ p }) => this.passes(this.frame.byPane.get(p.pane)));
    }
  
@@ -14672,7 +14911,7 @@ index d367078..57c6e8a 100644
    // The filter at the top: All, or only agents (with how many). A click picks
    // one; picking it again goes back to All. With Agents, at the end: by Space
    // or by State (sections).
-@@ -2346,6 +2817,7 @@ export default class Spaces extends View {
+@@ -2346,6 +2837,7 @@ export default class Spaces extends View {
      const pick = (id) => (_e, cx) => {
        this.filter = this.filter === id || !id ? null : id;
        try { localStorage.setItem("agents.filter", this.filter ?? ""); } catch {}
@@ -14680,7 +14919,7 @@ index d367078..57c6e8a 100644
        cx.notify();
      };
      const chip = (id, label, n, color) => {
-@@ -2366,6 +2838,7 @@ export default class Spaces extends View {
+@@ -2366,6 +2858,7 @@ export default class Spaces extends View {
      return h_flex().flex_none().h(30).px(8).gap(2).items_center().text_size(11.5)
        .child(chip(null, "All", 0, null))
        .children(FILTERS.map((f) => chip(f.id, f.label, ag.filter((a) => f.has(a.status)).length, t[f.color])))
@@ -14688,7 +14927,7 @@ index d367078..57c6e8a 100644
        .when(this.filter === "agents", (el) => el.child(div().flex_1()).child(h_flex().flex_none().gap(1).p(1).rounded(5).border_1().border_color(t.border).text_size(11)
          .child(by("space", "Space")).child(by("state", "Status"))));
    }
-@@ -2391,49 +2864,266 @@ export default class Spaces extends View {
+@@ -2391,49 +2884,267 @@ export default class Spaces extends View {
      const off = (m) => Boolean(m) && !this.machines.some((x) => x.name === m && x.state === "connected");
      const at = new Map(); // pane -> where it's drawn from: its space (or ~'s folder) and what it's called
      for (const r of rows) for (const { p } of this.frame.groups.get(r.w.id) ?? [])
@@ -14773,7 +15012,7 @@ index d367078..57c6e8a 100644
 +      // Sub-sessions can be listed in a space other than their parent's (visitorRows), so they count too.
 +      this.frame.kidSig ??= JSON.stringify((this.frame.terms ?? []).filter((k) => k.parent && k.state === "live").map((k) => [k.address, k.parent, k.cwd]));
 +      return this.frame.kidSig + JSON.stringify([on, this.scale, this.frame.inPlace, this.shownSub?.key, r.w, mine.map((x) => [x.p, this.frame.byPane.get(x.p.pane), this.kidsOf(x.p.terminal)])])
-+        + this.memo(this.git[where(r.w)]) + this.closedT.ghostSig(r.w.id) + mine.map((x) => { const k = x.p.terminal; return this.memo(this.info[k]) + this.memo(this.subs?.[k]) + this.memo(this.tasks?.[k]); }).join("|");
++        + this.memo(this.git[where(r.w)]) + this.closedT.ghostSig(r.w.id) + mine.map((x) => { const k = x.p.terminal; return this.infoSig(k) + this.subsSig(k) + this.memo(this.tasks?.[k]); }).join("|");
 +    });
 +  }
 +
@@ -14837,7 +15076,7 @@ index d367078..57c6e8a 100644
 +    return this.placeCard(c, () => {
 +      const e = (this.frame.groups.get(g.key) ?? []).find((x) => x.p.pane === a.pane), k = e?.p.terminal;
 +      return JSON.stringify([a, g.key, g.color, g.off, g.folder, g.machine, e && [e.p, this.frame.byPane.get(a.pane), this.kidsOf(k), this.isShown(e.p, e.space)], this.scale, this.frame.inPlace, this.shownSub?.key])
-+        + (g.w ? this.memo(this.git[where(g.w)]) : "") + this.memo(this.info[k]) + this.memo(this.subs?.[k]) + this.memo(this.tasks?.[k]);
++        + (g.w ? this.memo(this.git[where(g.w)]) : "") + this.infoSig(k) + this.subsSig(k) + this.memo(this.tasks?.[k]);
 +    });
 +  }
 +
@@ -14860,6 +15099,7 @@ index d367078..57c6e8a 100644
 +    const keepVis = this.vis, keepPicks = this.subPicks;
 +    this.vis = [];
 +    this.subPicks = new Map();
++    c.drawn = Date.now();
 +    setScale(this.scale); // drawn after the list, maybe after another window's
 +    const t0 = Date.now(); // DBG: card render timer (temporary)
 +    startRender(`card ${id}`);
@@ -14924,7 +15164,7 @@ index d367078..57c6e8a 100644
 +      const id = ids[this.cardRound++ % ids.length], c = this.cards.get(id);
 +      if (!c) continue;
 +      if (Date.now() - c.seen > 120000) { c.entity?.release(); this.cards.delete(id); continue; }
-+      if (c.entity && !c.off && !away && Date.now() - c.seen < 20000) { cx.notify(c.entity); done++; }
++      if (c.entity && !c.off && !away && Date.now() - c.seen < 20000 && Date.now() - (c.drawn ?? 0) > 20000) { cx.notify(c.entity); done++; }
 +    }
 +  }
 +
@@ -14973,7 +15213,7 @@ index d367078..57c6e8a 100644
      const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name)])].sort();
      const loading = m => {
        const layout = this.frame.ms.find(k => k.name === m)?.layout;
-@@ -2513,30 +3203,32 @@ export default class Spaces extends View {
+@@ -2513,30 +3224,32 @@ export default class Spaces extends View {
    // it (dirty, sync, prs, issues, stars).
    counts(g, t, show) {
      const out = [], o = this.frame.options;
@@ -15022,7 +15262,7 @@ index d367078..57c6e8a 100644
    }
  
    // A number you can click: `text` says what the click does while the pointer is on it.
-@@ -2548,6 +3240,24 @@ export default class Spaces extends View {
+@@ -2548,6 +3261,24 @@ export default class Spaces extends View {
        .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); });
    }
  
@@ -15047,7 +15287,7 @@ index d367078..57c6e8a 100644
    // A repo you can push to: your own, or your team's off its main branch (a shared
    // repo's main takes PRs).
    canPush(g) {
-@@ -2637,19 +3347,28 @@ export default class Spaces extends View {
+@@ -2637,19 +3368,28 @@ export default class Spaces extends View {
    }
  
    // Each repo in the list, one after another: fetch, then count its open
@@ -15080,7 +15320,7 @@ index d367078..57c6e8a 100644
            try { await (g.host === "gitlab" ? this.gitlabCounts(g) : this.githubCounts(g)); } catch {}
            // After the counts: a fetch that hangs (SSH to the host unreachable) must not hide them.
            try { await exec("env", [...QUIET, "git", "fetch", "--quiet"], { cwd: g.top, on: on ?? undefined, timeout: 20000 }); } catch {}
-@@ -2667,13 +3386,14 @@ export default class Spaces extends View {
+@@ -2667,13 +3407,14 @@ export default class Spaces extends View {
      return el.on_hover((on, cx) => {
        if (on) this.tip = { repo: g.repo, text };
        else if (this.tip?.text === text) this.tip = null;
@@ -15096,7 +15336,7 @@ index d367078..57c6e8a 100644
      const all = agents(), now = all.find((a) => a.focused)?.address;
      const live = new Set(all.map((a) => a.address));
      const next = [...(now ? [now] : []), ...this.recent.filter((x) => x !== now && live.has(x))];
-@@ -2692,7 +3412,7 @@ export default class Spaces extends View {
+@@ -2692,7 +3433,7 @@ export default class Spaces extends View {
        .relative()
        .id(`space-${w.id}`)
        .px(8)
@@ -15105,7 +15345,7 @@ index d367078..57c6e8a 100644
        .flex_none()
        .justify_center()
        .rounded(8)
-@@ -2727,14 +3447,14 @@ export default class Spaces extends View {
+@@ -2727,14 +3468,14 @@ export default class Spaces extends View {
          this.over = null;
          if (from !== null && over === i && from !== i) run("space.move", { id: spaces()[from].id, index: i + 1 });
          else if (from === i && multi(_e)) this.pick(`s:${w.id}`, cx, _e);
@@ -15122,7 +15362,7 @@ index d367078..57c6e8a 100644
        })
        .child(
          h_flex()
-@@ -2743,13 +3463,13 @@ export default class Spaces extends View {
+@@ -2743,13 +3484,13 @@ export default class Spaces extends View {
            .when(Boolean(tree), el => el.pl(16).child(svg("mods/workspace-chrome/branch.svg").size(13).text_color(t.dim)))
            // The name gives way first on a narrow sidebar, then the path: the counts,
            // fold arrow, pin and + keep their room.
@@ -15138,7 +15378,7 @@ index d367078..57c6e8a 100644
        );
    }
  
-@@ -2834,16 +3554,10 @@ export default class Spaces extends View {
+@@ -2834,16 +3575,10 @@ export default class Spaces extends View {
        .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(10).opacity(this.hoverSpace === w.id ? 1 : 0));
    }
  
@@ -15158,7 +15398,7 @@ index d367078..57c6e8a 100644
      localStorage.setItem("agents.folded", JSON.stringify([...this.agentsFolded]));
    }
  
-@@ -2869,20 +3583,68 @@ export default class Spaces extends View {
+@@ -2869,20 +3604,68 @@ export default class Spaces extends View {
  
    // Projects with no space, under one header, folded until opened.
    // On another computer (m): its listed projects with no space open.
@@ -15229,7 +15469,7 @@ index d367078..57c6e8a 100644
        .child(label);
      const head = h_flex().id(`projects-closed-${m ?? "local"}`).h(26).flex_none().mt(6).px(collapsed ? 2 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
        .rounded(8).hover((s) => s.bg(t.hover))
-@@ -2894,15 +3656,15 @@ export default class Spaces extends View {
+@@ -2894,15 +3677,15 @@ export default class Spaces extends View {
            this.closedOpen = !this.closedOpen;
            localStorage.setItem("projects.closedOpen", String(this.closedOpen));
          }
@@ -15249,7 +15489,7 @@ index d367078..57c6e8a 100644
    }
  
    // When a parked project was last worked on (ms; 0: not known): when it was last
-@@ -3002,7 +3764,63 @@ export default class Spaces extends View {
+@@ -3002,9 +3785,66 @@ export default class Spaces extends View {
      });
    }
  
@@ -15296,8 +15536,8 @@ index d367078..57c6e8a 100644
 +
 +  // The cards' scale: the sidebar's own width (less the list's 8 px at each side). Cards off screen keep the place of their
 +  // last height, so that changes with it.
-+  rescale() {
-+    const scale = scaleFor((find(layout(), "sidebar")?.size?.px ?? SBW) - 16);
++  rescale(px) {
++    const scale = scaleFor((px ?? SBW) - 16);
 +    if (scale !== this.scale) {
 +      for (const c of this.cards.values()) if (c.h) c.h *= scale / (this.scale ?? scale);
 +      this.scale = scale;
@@ -15309,11 +15549,15 @@ index d367078..57c6e8a 100644
 +  renderInner() {
 +    let last = Date.now(); const P = (n) => { const x = Date.now(); DBG.ph[n] = (DBG.ph[n] ?? 0) + x - last; last = x; }; // DBG: phase timers
 +    SBW = shared("sidebar.width") ?? 480;
-+    this.rescale();
      const t = theme();
-     const collapsed = narrow();
+-    const collapsed = narrow();
++    const tree = layout(), side = find(tree, "sidebar")?.size?.px; // read once: each read copies the whole layout
++    const collapsed = (side ?? Infinity) < 160;
++    this.rescale(side);
      const sp = spaces();
-@@ -3012,7 +3830,8 @@ export default class Spaces extends View {
+     this.dropHome();
+     const ids = new Set(sp.map(p => p.id));
+@@ -3012,7 +3852,8 @@ export default class Spaces extends View {
      const kept = Object.fromEntries(Object.entries(colors).filter(([id]) => ids.has(id)));
      let changed = Object.keys(kept).length !== Object.keys(colors).length;
      // Only listed projects get a color; any other folder's space stays white.
@@ -15323,7 +15567,7 @@ index d367078..57c6e8a 100644
      for (const p of sp) {
        const want = !p.machine && listedNow.has((p.folder ?? "").replace(/\/+$/, "")) ? hue(project(p)) : p.machine ? hue(project(p)) : null;
        if (kept[p.id] === want || (!want && !kept[p.id])) continue;
-@@ -3020,23 +3839,30 @@ export default class Spaces extends View {
+@@ -3020,23 +3861,30 @@ export default class Spaces extends View {
        else delete kept[p.id];
        changed = true;
      }
@@ -15360,7 +15604,7 @@ index d367078..57c6e8a 100644
      this.visible = this.vis;
      // Agents in the order the list shows them (agent.next / prev follow it).
      const keys = [...(this.drawn ?? []).map((r) => r.w.id), ...this.loose.map((d) => `d:${d}`)];
-@@ -3046,7 +3872,15 @@ export default class Spaces extends View {
+@@ -3046,7 +3894,15 @@ export default class Spaces extends View {
      // Picks of rows that are gone are dropped.
      const alive = new Set([...sp.map((s) => `s:${s.id}`), ...ps.map((p) => `p:${p.pane}`), ...this.loose.map((d) => `d:${d}`), ...this.projects.map((d) => `c:${d}`), ...this.subPicks.keys()]);
      for (const k of this.sel) if (!alive.has(k)) this.sel.delete(k);
@@ -15377,7 +15621,7 @@ index d367078..57c6e8a 100644
      return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
        // Folded on macOS: the header hides its sidebar button there (the window's
        // buttons fill the rail), so the rail gets one, back to the width it had.
-@@ -3055,11 +3889,14 @@ export default class Spaces extends View {
+@@ -3055,13 +3911,16 @@ export default class Spaces extends View {
            .hover((s) => s.bg(t.hover).text_color(t.foreground))
            .on_click(() => { setShared("sidebar.collapsed", false); run("layout.resize", { id: "sidebar", px: shared("sidebar.width") ?? 268 }); })
            .child(svg("mods/workspace-chrome/sidebar.svg").size(15)))))
@@ -15394,8 +15638,11 @@ index d367078..57c6e8a 100644
 -        .children(list))
 +        .child(v_flex().w_full().flex_none().on_scroll_wheel(() => { this.scrollAt = Date.now(); DBG.wheel++; }).children(list))))
        // On its own (no Over9k footer in this window): its help and options here.
-       .when(!collapsed && !hasMod(layout(), "over9k-footer"), (el) => el.child(h_flex().id("over9k-options-row").h(32).flex_none().mx(8).mb(6).px(8).gap(9)
+-      .when(!collapsed && !hasMod(layout(), "over9k-footer"), (el) => el.child(h_flex().id("over9k-options-row").h(32).flex_none().mx(8).mb(6).px(8).gap(9)
++      .when(!collapsed && !hasMod(tree, "over9k-footer"), (el) => el.child(h_flex().id("over9k-options-row").h(32).flex_none().mx(8).mb(6).px(8).gap(9)
          .items_center().rounded(8).cursor_pointer().text_color(t.muted).border_t(1).border_color(t.border)
+         .hover((s) => s.bg(t.hover).text_color(t.foreground))
+         .on_click(() => openOverlay({ mod: "over9k-options", kind: "dialog", width: 740, height: 600 }))
 diff --git a/over9k/mods/over9k/prompt-copy.svg b/over9k/mods/over9k/prompt-copy.svg
 new file mode 100644
 index 0000000..1acd91e
