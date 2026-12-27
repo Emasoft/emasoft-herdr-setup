@@ -236,11 +236,16 @@ def install_over9k(up, home, yes, no_claude):
                     shutil.copy2(safe, src)
 
 
-def apply_saved(home, patched):
+def lay_over(mods, patched):
+    """Put the patched mods over the copies in `mods`, and take out the files the patches removed."""
     for name, (folder, removed) in patched.items():
-        shutil.copytree(folder, home / "mods" / name, dirs_exist_ok=True)
+        shutil.copytree(folder, mods / name, dirs_exist_ok=True)
         for rel in removed:
-            (home / "mods" / name / rel).unlink(missing_ok=True)
+            (mods / name / rel).unlink(missing_ok=True)
+
+
+def apply_saved(home, patched):
+    lay_over(home / "mods", patched)
     if (REPO / "mods").is_dir():
         shutil.copytree(REPO / "mods", home / "mods", dirs_exist_ok=True)
 
@@ -373,7 +378,12 @@ def main():
         patched.update(build_third_party(work))  # also before anything is installed
         backup(args.home)
         (args.home / "mods").mkdir(parents=True, exist_ok=True)
-        install_over9k(up, args.home, args.yes, bool(skip))
+        # The installer deletes what its own copy does not have, so it gets one with our patches in it. With the stock
+        # copy, files of ours (the whole Guardian) were gone for seconds under the running programs that use them.
+        tree = Path(work) / "vendor"
+        shutil.copytree(up, tree)
+        lay_over(tree / "over9k/mods", {name: mod for name, mod in patched.items() if (tree / "over9k/mods" / name).is_dir()})
+        install_over9k(tree, args.home, args.yes, bool(skip))
         print("Applying your patches, mods and settings...")
         apply_saved(args.home, patched)
     install_claude_skills(args.home, skip)
