@@ -4497,10 +4497,10 @@ index 0000000..9bed5b7
 +    main(sys.argv[1:])
 diff --git a/over9k/mods/over9k/guardian/filters.json b/over9k/mods/over9k/guardian/filters.json
 new file mode 100644
-index 0000000..9b2e637
+index 0000000..69df2d9
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/filters.json
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,24 @@
 +{
 +  "// what": "Guardian default noise filter. An event matching a rule is still stored and searchable (evidence.py list --muted) but muted: not in the tab, no evidence folder. Fields: source (exact), title / summary (regex, case-insensitive), every (seconds: keep one event per window, mute the repeats; per_title keys the window by title). Add your own rules under \"mute\" in checks.json; they run after these.",
 +  "// learned": "From the first day on a machine that runs many agents: mostly listening ports, load, process swarms, simulator app installs, and Neural Engine statistics lines reported as memory kills.",
@@ -4512,6 +4512,7 @@ index 0000000..9b2e637
 +    {"source": "load", "title": "^Load average", "every": 21600, "why": "a machine that runs many agents is often loaded: one overload event per 6 hours"},
 +    {"source": "memory", "title": "ANE0: ANE_(de)?init", "why": "Neural Engine statistics lines, not memory kills"},
 +    {"source": "memory", "title": "memorystatus: killing \\(idle\\) .* due to idle-exit", "why": "macOS ends idle background services that way and starts them again when needed: not a program killed while it worked"},
++    {"source": "crash or hang report", "title": "^Removed crash or hang report", "why": "macOS moves old reports to its Retired folder, many at once: not a crash. The report itself was an event when it came"},
 +    {"source": "crash or hang report", "title": "/(finhealthd|intelligencetasksd|AppIntentsLiveEntityService)-[^/]*\\.ips$", "summary": "started by launchd_sim$", "why": "Apple services inside an iOS simulator that crash again and again; an app of the user that crashes in a simulator is still shown"},
 +    {"source": "crashes", "title": "^(finhealthd|intelligencetasksd|AppIntentsLiveEntityService) crashed \\d+ times", "every": 86400, "per_title": false, "why": "the same services: one event a day for the three together. This event does not say whether the simulator or the Mac ran them; the single crash reports do, and those of the Mac stay visible"},
 +    {"source": "macOS installer", "summary": "MIClientConnection _doInstallationForURL", "why": "apps installed into simulators and devices by Xcode test runs"},
@@ -10679,10 +10680,10 @@ index 0000000..3cf2943
 +    unittest.main()
 diff --git a/over9k/mods/over9k/guardian/tests/test_noise_filter.py b/over9k/mods/over9k/guardian/tests/test_noise_filter.py
 new file mode 100644
-index 0000000..1f62557
+index 0000000..1529890
 --- /dev/null
 +++ b/over9k/mods/over9k/guardian/tests/test_noise_filter.py
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,46 @@
 +"""The default noise filter (filters.json): what it hides from the tab, and what it must never hide."""
 +import json, os, sys, types, unittest
 +
@@ -10715,6 +10716,10 @@ index 0000000..1f62557
 +        self.assertTrue(self.muted("crash or hang report", IPS % "finhealthd", "finhealthd · started by launchd_sim"))
 +        self.assertFalse(self.muted("crash or hang report", IPS % "finhealthd", "finhealthd"))  # the one of this Mac
 +        self.assertFalse(self.muted("crash or hang report", IPS % "MyApp", "MyApp · started by launchd_sim"))
++
++    def test_an_old_report_that_macos_retires_is_hidden_and_a_new_one_is_not(self):
++        self.assertTrue(self.muted("crash or hang report", (IPS % "node").replace("Installed", "Removed")))
++        self.assertFalse(self.muted("crash or hang report", IPS % "node"))
 +
 +    def test_repeated_crashes_of_a_simulator_service_show_once_a_day(self):
 +        self.assertFalse(self.muted("crashes", "finhealthd crashed 3 times in an hour", t=0))
