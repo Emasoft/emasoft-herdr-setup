@@ -204,13 +204,18 @@ def backup(home):
     print(f"Your current mods and settings are saved in {dest}")
 
 
+def chat_pictures(mods):
+    """The chat view keeps the pictures of recent chats in this mod's folder, next to the files of the mod."""
+    folder = mods / "over9k-chat-media"
+    return [f for f in folder.iterdir() if f.is_file() and f.suffix not in (".js", ".json", ".ts")
+            and f.name not in KEEP] if folder.is_dir() else []
+
+
 def install_over9k(up, home, yes, no_claude):
     with tempfile.TemporaryDirectory() as held:
         kept = []
         for folder in (home / "mods").glob("over9k*"):
-            # The chat view keeps the pictures of recent chats in this mod's folder.
-            pictures = [f.name for f in folder.iterdir() if f.is_file() and f.suffix not in (".js", ".json", ".ts")
-                        and f.name not in KEEP] if folder.name == "over9k-chat-media" else []
+            pictures = [f.name for f in chat_pictures(home / "mods") if f.parent == folder]
             for name in (*KEEP, *pictures):
                 src = folder / name
                 if not src.exists():
@@ -383,6 +388,8 @@ def main():
         tree = Path(work) / "vendor"
         shutil.copytree(up, tree)
         lay_over(tree / "over9k/mods", {name: mod for name, mod in patched.items() if (tree / "over9k/mods" / name).is_dir()})
+        for picture in chat_pictures(args.home / "mods"):
+            shutil.copy2(picture, tree / "over9k/mods/over9k-chat-media" / picture.name)
         install_over9k(tree, args.home, args.yes, bool(skip))
         print("Applying your patches, mods and settings...")
         apply_saved(args.home, patched)
