@@ -332,6 +332,9 @@ def main():
         for avatar in sorted((USER_HOME / "agent_avatars").glob("robots_*_thumb.png")):
             if avatar.name in {"robots_38_thumb.png", "robots_49_thumb.png", "robots_54_thumb.png"}:
                 shutil.copy2(avatar, snap / "assets/avatars" / avatar.name)
+        # The mirrored ones were made for this repository: they come from here, installed or not.
+        for avatar in sorted((REPO / "assets/avatars").glob("robots_*_child.png")):
+            shutil.copy2(avatar, snap / "assets/avatars" / avatar.name)
         redact(snap)
 
         # 2. Over9k and third-party mods are stored as patches against their pinned upstream, the rest whole.

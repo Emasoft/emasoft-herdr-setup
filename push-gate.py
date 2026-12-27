@@ -33,11 +33,15 @@ def main():
         records = [json.loads(line) for line in out.read_text().splitlines()]
         bad = [f"{r.get('kind')} in {r.get('path')}:{r.get('line')}" for r in records if r.get("type") == "finding"]
         # The scan reads only text, and a picture can show anything: nothing that is not text may go out, by content and
-        # not by ending, except the three known avatars.
+        # not by ending, except the known avatars.
         avatars = {  # by content: another picture under one of their names is refused
             "eab2a7fa6aad5027b4922466199b737d69fea226e6bb821cb73cf945b0928657",
             "d5e13ae33b68bd774ec5aaab8f73bafe7aabd39960b2376237ebfa8a4cd0cb57",
             "968419e2b128409ef173d9e819a6fb47ef81c55d5d0fbaa9169119d38adf3e73",
+            # The same three mirrored, for agents that another one started.
+            "38c7ca645c18462869743c316bf2c010d9b1d1a87d66cdca97940540cbf00994",
+            "efb22a7f36a5c36d2301590df8645ac014da8e238caf48cd7c8c18062a5c83b0",
+            "023ff55739249c00a618dcecc8dbc03aa1e103a7d1bb95b57cbeabed06eb37da",
         }
         for name in [*files, "unpushed-commits.txt"]:
             if not (tree / name).is_file():
