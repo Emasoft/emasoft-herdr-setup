@@ -1,8 +1,8 @@
 diff --git a/over9k/mods/over9k-prompts/main.js b/over9k/mods/over9k-prompts/main.js
-index 774f126..7c1494d 100644
+index 774f126..8157f2b 100644
 --- a/over9k/mods/over9k-prompts/main.js
 +++ b/over9k/mods/over9k-prompts/main.js
-@@ -14,9 +14,18 @@
+@@ -14,12 +14,28 @@
  
  import { View, div, svg } from "gpui-kit";
  import { v_flex, h_flex, TextView } from "gpui-base";
@@ -21,8 +21,19 @@ index 774f126..7c1494d 100644
 +
  // Python 3 runs as "python3", else "python" (as on Windows): found once.
  let PY = null;
- const python = (args) => (PY ??= exec("python3", ["-c", "1"]).then((r) => (r?.code === 0 ? "python3" : "python"), () => "python"))
-@@ -68,7 +77,19 @@ export default class Prompts extends View {
+-const python = (args) => (PY ??= exec("python3", ["-c", "1"]).then((r) => (r?.code === 0 ? "python3" : "python"), () => "python"))
++// Only an answer is kept, never the question: a reload stops the task that asked, and a promise kept from it would never
++// end, for every later use of Python.
++const pythonName = async () => {
++  if (PY) return PY;
++  const r = await exec("python3", ["-c", "1"]).catch(() => null);
++  return r?.code === 0 ? (PY = "python3") : "python"; // not kept: a busy computer can fail to start it once
++};
++const python = (args) => pythonName()
+   .then((p) => exec(p, args));
+ 
+ const READER = () => `${appHome()}/mods/over9k-prompts/prompts.py`;
+@@ -68,7 +84,19 @@ export default class Prompts extends View {
      this.at = 0; // the keyboard's row (newest first)
      this.note = "Open an agent to see its prompts";
      this.follow(cx);
@@ -43,7 +54,7 @@ index 774f126..7c1494d 100644
    }
  
    // The agent you're in (else the last one), its transcript, re-read when it grows.
-@@ -126,7 +147,10 @@ export default class Prompts extends View {
+@@ -126,7 +154,10 @@ export default class Prompts extends View {
        const r = await hc(["read", at, "--lines", "0"]).catch(() => null);
        const lines = (r?.stdout ?? "").split("\n").filter((l) => /\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\s*·\s*↓\s*[\d.]+k?\s*tokens/.test(l));
        const m = /\(\s*(?:(\d+)h\s*)?(?:(\d+)m\s*)?(\d+)s\s*·\s*↓\s*([\d.]+)(k?)\s*tokens/.exec(lines.pop() ?? "");

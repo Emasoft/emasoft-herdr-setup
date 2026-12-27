@@ -1,8 +1,8 @@
 diff --git a/over9k/mods/over9k-todos/main.js b/over9k/mods/over9k-todos/main.js
-index 07e5b27..7a3ce92 100644
+index 07e5b27..822ae8f 100644
 --- a/over9k/mods/over9k-todos/main.js
 +++ b/over9k/mods/over9k-todos/main.js
-@@ -39,7 +39,7 @@
+@@ -39,13 +39,20 @@
  import { View, div, svg, image } from "gpui-kit";
  import { v_flex, h_flex, InputState, Input } from "gpui-base";
  import { agentTask } from "./agent-name.js";
@@ -11,7 +11,21 @@ index 07e5b27..7a3ce92 100644
  // Folders in one form on Windows (paths.js; over9k's, copied).
  import { exec, home, spaces, focused, shared, panes, fix } from "./paths.js";
  
-@@ -422,6 +422,15 @@ function suggest(value, projects) {
+ // Python 3 runs as "python3", else "python" (as on Windows): found once.
+ let PY = null;
+-const python = (args) => (PY ??= exec("python3", ["-c", "1"]).then((r) => (r?.code === 0 ? "python3" : "python"), () => "python"))
++// Only an answer is kept, never the question: a reload stops the task that asked, and a promise kept from it would never
++// end, for every later use of Python.
++const pythonName = async () => {
++  if (PY) return PY;
++  const r = await exec("python3", ["-c", "1"]).catch(() => null);
++  return r?.code === 0 ? (PY = "python3") : "python"; // not kept: a busy computer can fail to start it once
++};
++const python = (args) => pythonName()
+   .then((p) => exec(p, args));
+ 
+ // Where the lists live: the same folder todo.sh uses. Resolved once at start
+@@ -422,6 +429,15 @@ function suggest(value, projects) {
    return [];
  }
  
@@ -27,7 +41,7 @@ index 07e5b27..7a3ce92 100644
  export default class Todos extends View {
    init(_props, cx) {
      cx.spawn(async (cx) => { await loadFormat(); cx.notify(); });
-@@ -449,14 +458,20 @@ export default class Todos extends View {
+@@ -449,14 +465,20 @@ export default class Todos extends View {
        await exec("mkdir", ["-p", DIR()]).catch(() => null);
        await this.load(cx);
        for (;;) {
@@ -53,7 +67,7 @@ index 07e5b27..7a3ce92 100644
      this.ruleOk = true; // agents have the to-do rule (CLAUDE.md); off: a hint offers to set it up
      this.checkRule(cx);
      this.startFor = null; // the to-do whose agent choices show
-@@ -469,6 +484,30 @@ export default class Todos extends View {
+@@ -469,6 +491,30 @@ export default class Todos extends View {
      this.fileStale = {}; // folder -> its list changed since TODO.md was read
    }
  
@@ -84,7 +98,7 @@ index 07e5b27..7a3ce92 100644
    async load(cx) {
      const r = await exec("ls", ["-1", DIR()]).catch(() => null);
      const lists = {};
-@@ -841,7 +880,7 @@ export default class Todos extends View {
+@@ -841,7 +887,7 @@ export default class Todos extends View {
      if (picks.length !== this.sel.size) { this.sel = new Map(picks.map((x) => [`${x.slug}:${x.i}`, x.text])); if (!picks.length) this.unpick(); }
      const now = new Date();
      const focusFolder = this.filter ? this.lists[this.filter]?.folder ?? this.here : this.here;

@@ -53,10 +53,25 @@ index 4726ebb..bc5a8b2 100644
      out = {"installed": installed, "available": hits, "total": total, "marketplaces": markets(mlist), "manage": True}
      if errors:
 diff --git a/over9k/mods/over9k-extensions/main.js b/over9k/mods/over9k-extensions/main.js
-index 3e6b22e..67fad6a 100644
+index 3e6b22e..484905e 100644
 --- a/over9k/mods/over9k-extensions/main.js
 +++ b/over9k/mods/over9k-extensions/main.js
-@@ -701,10 +701,11 @@ export default class Extensions extends View {
+@@ -28,7 +28,13 @@ import { theme, exec, home, appHome, focused, agents, panes, spaces, layout, rea
+ 
+ // Python 3 runs as "python3", else "python" (as on Windows): found once.
+ let PY = null;
+-const pyName = () => (PY ??= exec("python3", ["-c", "1"]).then((r) => (r?.code === 0 ? "python3" : "python"), () => "python"));
++// Only an answer is kept, never the question: a reload stops the task that asked, and a promise kept from it would never
++// end, for every later use of Python.
++const pyName = async () => {
++  if (PY) return PY;
++  const r = await exec("python3", ["-c", "1"]).catch(() => null);
++  return r?.code === 0 ? (PY = "python3") : "python"; // not kept: a busy computer can fail to start it once
++};
+ const python = (args, opts) => pyName().then((p) => exec(p, args, opts));
+ 
+ const SCRIPT = () => `${appHome()}/mods/over9k-extensions/extensions.py`;
+@@ -701,10 +707,11 @@ export default class Extensions extends View {
          else if (!inst.length) kids.push(dim("No installed plugin matches"));
          for (const p of inst) {
            const key = `${agent}:p:${p.id}`, i = reg(key, toggle(key), true), on = this.open === key, what = adds(p.has);
@@ -69,7 +84,7 @@ index 3e6b22e..67fad6a 100644
                .when(Boolean(p.version) && p.version !== "unknown", (el) => el.child(div().flex_shrink(1).min_w(0).max_w(80).truncate().text_size(11).text_color(t.dim).child(p.version)))
                // On or off, as a skill's: Claude Code's plugin enable / disable.
                // Update (an up arrow) and Uninstall (a package, minus), close together;
-@@ -714,8 +715,9 @@ export default class Extensions extends View {
+@@ -714,8 +721,9 @@ export default class Extensions extends View {
                .when(mine && p.marketplace !== "builtin", (el) => el.child(h_flex().flex_none().gap(0).items_center()
                  .child(this.miniIcon(t, `upd-${key}`, this.busy[key] === "Updating…" ? svg(`${ICON}/refresh.svg`).size(13).spin(900) : svg(`${ICON}/update.svg`).size(13), "Update",
                    (cx) => this.act(key, "Updating…", agent, ["plugin", "update", p.id], cx, (cx) => this.pluginChanged(cx))))
