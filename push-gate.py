@@ -42,6 +42,8 @@ def main():
                 (tree / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(f"{REPO}/{name}", tree / name)
         (tree / "unpushed-commits.txt").write_bytes(git("log", "-p", "--text", f"{pushed}..HEAD", "--", ".", *(f":(exclude,literal){name}" for name in known_pictures(pushed))))
+        # Every message and author, by itself: the line above skips commits that touch nothing but known pictures.
+        (tree / "unpushed-messages.txt").write_bytes(git("log", "--format=%an <%ae>%n%cn <%ce>%n%B", f"{pushed}..HEAD"))
         subprocess.run(["git", "init", "-q", str(tree)], check=True)
         out = pathlib.Path(tmp) / "findings.jsonl"
         with open(SHIELD + "/package.json") as f:
@@ -54,7 +56,7 @@ def main():
         bad = [f"{r.get('kind')} in {r.get('path')}:{r.get('line')}" for r in records if r.get("type") == "finding"]
         # The scan reads only text, and a picture can show anything: nothing that is not text may go out, by content and
         # not by ending, except the known avatars.
-        for name in [*files, "unpushed-commits.txt"]:
+        for name in [*files, "unpushed-commits.txt", "unpushed-messages.txt"]:
             if not (tree / name).is_file():
                 continue
             data = (tree / name).read_bytes()
